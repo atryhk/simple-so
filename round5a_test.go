@@ -39,9 +39,9 @@ func TestRound5A404VariantPerDeployment(t *testing.T) {
 	pages := map[string]bool{}
 	for i := 0; i < 12; i++ {
 		e := round5aEngine(fmt.Sprintf("salt-%d-0123456789abcdef0123", i))
-		page := e.notFoundPage()
+		page := e.notFoundPage(true)
 		// Same deployment: identical bytes every render.
-		if page != e.notFoundPage() {
+		if page != e.notFoundPage(true) {
 			t.Fatal("404 page not stable within a deployment")
 		}
 		// No static form element: the login form is script-built.
@@ -65,8 +65,8 @@ func TestRound5A404VariantPerDeployment(t *testing.T) {
 	if len(pages) < 4 {
 		t.Fatalf("404 pages barely vary across deployments: %d distinct of 12", len(pages))
 	}
-	// Handler level: every dead end in one deployment is the
-	// same bytes, and the door is one of them.
+	// Handler level: every dead end is the plain 404; only the
+	// console base is the door page.
 	e := round5aEngine("handler-salt-0123456789abcdef")
 	h := e.handler()
 	get := func(path string) string {
@@ -80,13 +80,19 @@ func TestRound5A404VariantPerDeployment(t *testing.T) {
 		return rec.Body.String()
 	}
 	want := get("/definitely-not-here")
-	if want != e.notFoundPage() {
-		t.Fatal("handler 404 differs from engine 404 page")
+	if want != e.notFoundPage(false) {
+		t.Fatal("handler plain 404 differs from engine plain 404 page")
 	}
-	for _, path := range []string{consoleBase, "/also-not-here", e.wsPath(0)} {
+	if strings.Contains(want, "<script") || strings.Contains(want, "/login") {
+		t.Fatal("plain 404 carries login script")
+	}
+	for _, path := range []string{"/also-not-here", e.wsPath(0)} {
 		if got := get(path); got != want {
 			t.Fatalf("GET %s body differs from plain 404", path)
 		}
+	}
+	if got := get(consoleBase); got != e.notFoundPage(true) {
+		t.Fatal("console base 404 differs from door page")
 	}
 }
 

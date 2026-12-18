@@ -34,7 +34,6 @@ func Test404ByteIdenticalEverywhere(t *testing.T) {
 		t.Fatalf("unknown path -> %d", want.Code)
 	}
 	cases := [][2]string{
-		{"GET", consoleBase},  // the door itself
 		{"GET", e.wsPath(0)},  // bare WS probe
 		{"GET", e.wsPath(1)},  //
 		{"POST", e.wsPath(2)}, // wrong method on WS path
@@ -63,11 +62,15 @@ func Test404ByteIdenticalEverywhere(t *testing.T) {
 	if rec.Code != 404 || rec.Body.String() != want.Body.String() {
 		t.Fatalf("OPTIONS * -> %d, body differs", rec.Code)
 	}
-	// The login form rides on every 404, so the door still works.
-	if strings.Contains(want.Body.String(), "<form") ||
-		!strings.Contains(want.Body.String(), "createElement") ||
-		!strings.Contains(want.Body.String(), "/login") {
-		t.Fatal("404 page lost the JS-built hidden login form")
+	door := get("GET", consoleBase)
+	if door.Code != 404 || !strings.Contains(door.Body.String(), "/login") {
+		t.Fatal("console base must carry the login script")
+	}
+	// Plain 404s carry no login script; only the console base does.
+	if strings.Contains(want.Body.String(), "<script") ||
+		strings.Contains(want.Body.String(), "createElement") ||
+		strings.Contains(want.Body.String(), "/login") {
+		t.Fatal("plain 404 must not carry the login script")
 	}
 }
 

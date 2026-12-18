@@ -85,7 +85,7 @@ import (
 // default here must match version.txt and the launcher's copy.
 // The launcher only replaces the local library with a strictly
 // newer manifest version, so this number must rise every release.
-var buildVersion = "2026121809"
+var buildVersion = "2026121810"
 
 // ---------- state ----------
 
@@ -1538,7 +1538,7 @@ func (st errorStyle) errorBody(headingHTML, intro string) string {
 // script when the heading is clicked (posting to
 // <current-path>/login), so the served bytes show an ordinary
 // error page and only the console base answers the post.
-func (e *engine) notFoundPage() string {
+func (e *engine) notFoundPage(door bool) string {
 	st := e.errorStyle()
 	title := e.variantPick("404-title", []string{
 		"Not found", "Page not found", "404 Not Found", "Not Found",
@@ -1557,6 +1557,12 @@ func (e *engine) notFoundPage() string {
 		"The link may be broken, or the page may have been removed.",
 		"",
 	})
+	if !door {
+		return `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+			`<meta name="viewport" content="width=device-width,initial-scale=1">` +
+			`<title>` + title + `</title><style>` + st.css(false) + `</style></head>` +
+			`<body>` + st.errorBody("<h1>"+heading+"</h1>", intro) + `</body></html>`
+	}
 	button := e.variantPick("404-button", []string{
 		"Sign in", "Log in", "Continue", "Submit", "Enter",
 	})
@@ -1650,21 +1656,23 @@ func (e *engine) badRequestPage() string {
 // pages come from its own salt via the methods above; a
 // stateless engine renders exactly these bytes.
 var (
-	notFoundPage   = (&engine{}).notFoundPage()
+	notFoundPage   = (&engine{}).notFoundPage(false)
 	badRequestPage = (&engine{}).badRequestPage()
 )
 
-func (e *engine) notFound(w http.ResponseWriter) {
-	page := e.notFoundPage()
+func (e *engine) notFound(w http.ResponseWriter) { e.write404(w, false) }
+
+func (e *engine) write404(w http.ResponseWriter, door bool) {
+	page := e.notFoundPage(door)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Length", strconv.Itoa(len(page)))
 	w.WriteHeader(http.StatusNotFound)
 	_, _ = io.WriteString(w, page)
 }
 
-// notFoundDoor is kept as a name for the console-base call site;
-// it serves exactly the same bytes as every other 404.
-func (e *engine) notFoundDoor(w http.ResponseWriter) { e.notFound(w) }
+// notFoundDoor serves the console-base 404: the only 404 that
+// carries the login script. Every other path gets the plain 404.
+func (e *engine) notFoundDoor(w http.ResponseWriter) { e.write404(w, true) }
 
 // badRequestResponse is the raw 400 answer for bytes that never
 // reach the HTTP server (front-door garbage, missing Host). The
@@ -1884,7 +1892,7 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 func (e *engine) serveLogin(w http.ResponseWriter, r *http.Request, cp string) {
 	key := loginKey(r)
 	if loginLocked(key) {
-		e.notFound(w)
+		e.notFoundDoor(w)
 		return
 	}
 	_ = r.ParseForm()
@@ -1895,7 +1903,7 @@ func (e *engine) serveLogin(w http.ResponseWriter, r *http.Request, cp string) {
 		// throttle; failure, lockout and unknown path all answer
 		// the same 404 at the same speed.
 		recordLoginFailure(key)
-		e.notFound(w)
+		e.notFoundDoor(w)
 		return
 	}
 	clearLoginFailures(key)

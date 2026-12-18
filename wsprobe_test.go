@@ -91,7 +91,7 @@ func TestWSProbeHandlerClose(t *testing.T) {
 		t.Fatalf("ordinary 404 changed: %d Connection=%q",
 			plain.Code, plain.Header().Get("Connection"))
 	}
-	for _, path := range []string{"/definitely-not-here", consoleBase, e.wsPath(0)} {
+	for _, path := range []string{"/definitely-not-here", e.wsPath(0)} {
 		// wsPath(0) here is a valid upgrade shape but no inbound
 		// is registered in the test engine, so it too must
 		// answer the plain 404 and close.

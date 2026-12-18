@@ -89,8 +89,8 @@ func Test404ScriptSkeletonVariantsRound6(t *testing.T) {
 	skeletons := map[string]bool{}
 	for i := 0; i < 24; i++ {
 		e := &engine{st: &state{VariantSalt: fmt.Sprintf("round6-404-%d-0123456789abcdef", i)}}
-		page := e.notFoundPage()
-		if page != e.notFoundPage() {
+		page := e.notFoundPage(true)
+		if page != e.notFoundPage(true) {
 			t.Fatal("404 page not stable within a deployment")
 		}
 		start := strings.Index(page, "<script>")

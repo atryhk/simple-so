@@ -43,10 +43,9 @@ func TestConsoleAuthAndSave(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec
 	}
-	// Unknown paths, legacy secret path, direct login page,
-	// console subpaths and the console base itself are one
-	// byte-identical 404; every copy carries the same hidden
-	// login form, so the door cannot be told from a dead end.
+	// Unknown paths, legacy secret path, direct login page and
+	// console subpaths are one plain 404 with no login script;
+	// only the console base carries the hidden login form.
 	want := get("/nope-unknown", nil)
 	for _, path := range []string{"/c-testsecret", "/c-testsecret/login",
 		consoleBase + "/login", consoleBase + "/", consoleBase + "/api/state"} {
@@ -57,18 +56,22 @@ func TestConsoleAuthAndSave(t *testing.T) {
 	}
 	if !strings.Contains(want.Body.String(), "404") ||
 		strings.Contains(want.Body.String(), "<form") ||
-		!strings.Contains(want.Body.String(), "createElement") ||
-		!strings.Contains(want.Body.String(), "/login") {
-		t.Fatal("404 page must carry the JS-built hidden login form")
+		strings.Contains(want.Body.String(), "<script") ||
+		strings.Contains(want.Body.String(), "createElement") ||
+		strings.Contains(want.Body.String(), "/login") ||
+		strings.Contains(want.Body.String(), "password") {
+		t.Fatal("plain 404 must not carry any login script")
 	}
 	door := get(consoleBase, nil)
-	if door.Code != 404 || door.Body.String() != want.Body.String() {
-		t.Fatal("console base 404 must be byte-identical to a plain 404")
+	if door.Code != 404 || door.Body.String() == want.Body.String() ||
+		!strings.Contains(door.Body.String(), "createElement") ||
+		!strings.Contains(door.Body.String(), "/login") {
+		t.Fatal("console base 404 must carry the JS-built hidden login form")
 	}
 	// Legacy random password and wrong password: same 404.
 	for _, pw := range []string{"pw123456", "wrong-password"} {
-		if rec := login(pw); rec.Code != 404 || rec.Body.String() != want.Body.String() {
-			t.Fatalf("bad login -> %d, want identical 404", rec.Code)
+		if rec := login(pw); rec.Code != 404 || rec.Body.String() != door.Body.String() {
+			t.Fatalf("bad login -> %d, want door 404 for retry", rec.Code)
 		}
 	}
 	// Built-in default password (via the transplanted variable,
