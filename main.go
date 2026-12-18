@@ -89,7 +89,7 @@ import (
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121906"
+var buildVersion = "2026121907"
 
 // ---------- state ----------
 
@@ -715,7 +715,7 @@ func loadState(sni string) (*state, error) {
 	if !validCertPair(st.CertPEM, st.KeyPEM) {
 		certSNI := cleanHostCandidate(sni)
 		if certSNI == "" {
-			certSNI = "www.microsoft.com"
+			certSNI = "www.iij.ad.jp"
 		}
 		cert, key, err := selfSigned(certSNI)
 		if err != nil {
@@ -1453,7 +1453,7 @@ func startEngine() error {
 	probe := &engine{saved: saved, launcher: launcher}
 	sni := cleanHostCandidate(probe.cfg("sni"))
 	if sni == "" {
-		sni = "www.microsoft.com"
+		sni = "www.iij.ad.jp"
 	}
 	st, err := loadState(sni)
 	if err != nil {
@@ -1561,7 +1561,7 @@ func (e *engine) buildBoxConfig() []byte {
 	st := e.st
 	sni := e.cfg("sni")
 	if sni == "" {
-		sni = "www.microsoft.com"
+		sni = "www.iij.ad.jp"
 	}
 	e.mu.Lock()
 	e.sni = sni
@@ -3878,7 +3878,7 @@ func (e *engine) nodesFrom(s publishSnapshot) []string {
 	}
 	sni := cleanHostCandidate(e.cfg("sni"))
 	if sni == "" {
-		sni = "www.microsoft.com"
+		sni = "www.iij.ad.jp"
 	}
 	// HY2 bandwidth in the link is client-perspective, so the
 	// directions swap: client up is bounded by server down and

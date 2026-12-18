@@ -284,7 +284,7 @@ func TestTunnelNodeFields(t *testing.T) {
 			"v": "2", "port": "443", "id": testUUID, "aid": "0",
 			"scy": "auto", "net": "ws", "type": "none",
 			"host": testHost, "sni": testHost, "tls": "tls",
-			"path": "/ws", "alpn": "http/1.1", "fp": "firefox",
+			"path": "/ws", "alpn": "http/1.1", "fp": "chrome",
 		} {
 			if m[k] != want {
 				t.Fatalf("%s node field %s = %v, want %v (full: %v)", name, k, m[k], want, m)
