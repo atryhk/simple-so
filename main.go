@@ -21,6 +21,7 @@ package main
 
 import "C"
 
+
 import (
 	"bufio"
 	"context"
@@ -38,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	stdlog "log"
 	"math/big"
 	"net"
 	"net/http"
@@ -83,13 +85,20 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
+// Upstream libraries (quic-go's UDP buffer warning is the known
+// one) write straight to the std logger, which lands in the
+// panel log with tell-tale wording and a github.com link. Our
+// own log lines go through fmt, so the std logger is discarded
+// wholesale at load time.
+func init() { stdlog.SetOutput(io.Discard) }
+
 // buildVersion is the release build number (YYYYMMDDNN, single
 // source: version.txt). build.sh stamps it via -ldflags -X; the
 // default here must match version.txt and the launcher's copy.
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121907"
+var buildVersion = "2026121908"
 
 // ---------- state ----------
 
@@ -1571,7 +1580,7 @@ func (e *engine) buildBoxConfig() []byte {
 		"servers": []map[string]any{{"type": "local", "tag": "local"}},
 		"final":   "local", "strategy": "prefer_ipv4",
 	}
-	if ds := e.cfg("dns"); ds != "" {
+	if ds := e.cfg("dns"); ds != "" && !strings.EqualFold(ds, "system") {
 		dnsCfg = map[string]any{
 			"servers": []map[string]any{{"type": "udp", "tag": "local", "server": ds}},
 			"final":   "local", "strategy": "prefer_ipv4",

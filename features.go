@@ -376,6 +376,10 @@ func (e *engine) cfg(key string) string {
 		return "50"
 	case "hy2_down":
 		return "100"
+	case "dns":
+		// Never the panel's system resolver by default: it may
+		// be broken or filtered. Saving "system" opts back in.
+		return "1.1.1.1"
 	}
 	return ""
 }
@@ -1595,7 +1599,7 @@ func (e *engine) consolePage() string {
 <label>HY2 下行带宽 Mbps</label><input id="hy2_down" inputmode="numeric" placeholder="没填默认 100，填 0 关">
 <label>REALITY 借用域名 <code>SNI</code></label><input id="sni" placeholder="没填默认 www.iij.ad.jp">
 <label>客户端指纹 <code>fp</code></label><input id="fp" placeholder="没填默认 chrome">
-<label>DNS 服务器</label><input id="dns" placeholder="没填用系统解析">
+<label>DNS 服务器</label><input id="dns" placeholder="没填默认 1.1.1.1，填 system 用系统解析">
 <label>最大连接数 <small>直连与隧道长连接上限，重启生效</small></label><input id="max_conn" inputmode="numeric" placeholder="没填按内存档自动">
 </div>
 <div class="card"><h2>日志</h2><div class="log" id="log"></div></div>
