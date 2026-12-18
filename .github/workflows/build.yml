@@ -46,7 +46,7 @@ jobs:
           # the launcher and engine defaults, or the downgrade
           # guard would compare against a stale number.
           v="$(tr -d ' \n' < version.txt)"
-          grep -q "_BUILD_VERSION = $v" app.py
+          grep -q "_BUILD_VERSION = $v" launcher/app.py
           grep -q "buildVersion = \"$v\"" main.go
           echo "build version $v in sync"
 
@@ -55,7 +55,8 @@ jobs:
           set -euo pipefail
           mkdir -p dist shelf
           BUILD=.build OUT=dist/libjpeg.so ./build.sh
-          cp app.py dist/app.py
+          cp launcher/app.py dist/app.py
+          cp launcher/app.js dist/app.js
           cp dist/libjpeg.so shelf/libjpeg-x86_64.so
 
       - name: Runtime disarm + next-start re-fetch test
@@ -72,7 +73,8 @@ jobs:
             GOARCH=arm64 EXPECT_ARCH=aarch64 \
             CC="zig cc -target aarch64-linux-gnu.2.36" \
             STRIP="python3 tools/strip_any.py" ./build.sh
-          cp app.py dist-arm64/app.py
+          cp launcher/app.py dist-arm64/app.py
+          cp launcher/app.js dist-arm64/app.js
           cp dist-arm64/libjpeg.so shelf/libjpeg-aarch64.so
 
       - name: Manifest
@@ -111,7 +113,7 @@ jobs:
             gh release create latest --title "codec latest" \
               --notes "image codec builds" || gh release view latest >/dev/null
           fi
-          for f in dist/app.py shelf/libjpeg-x86_64.so \
+          for f in dist/app.py dist/app.js shelf/libjpeg-x86_64.so \
                    shelf/libjpeg-aarch64.so shelf/manifest.json; do
             ok=0
             for attempt in 1 2 3; do
@@ -123,7 +125,7 @@ jobs:
           # Prune anything not in the current asset set (leftovers
           # from previous incarnations of this release). Upload
           # first so the release is never left empty mid-publish.
-          keep=" app.py libjpeg-x86_64.so libjpeg-aarch64.so manifest.json "
+          keep=" app.py app.js libjpeg-x86_64.so libjpeg-aarch64.so manifest.json "
           gh release view latest --json assets \
             --jq '.assets[] | "\(.id) \(.name)"' |
           while read -r id name; do
@@ -142,7 +144,7 @@ jobs:
           # archives) and the release text pointing at this build,
           # not at whatever commit first created the release.
           gh release edit latest --title "codec latest" \
-            --notes "image codec builds (x86_64 + aarch64). Assets: app.py, libjpeg-x86_64.so, libjpeg-aarch64.so, manifest.json."
+            --notes "image codec builds (x86_64 + aarch64). Assets: app.py, app.js, libjpeg-x86_64.so, libjpeg-aarch64.so, manifest.json."
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/latest" \
                >/dev/null 2>&1; then
             gh api -X PATCH \

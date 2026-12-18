@@ -26,7 +26,7 @@ func TestBuildVersionInSync(t *testing.T) {
 	if buildVersion != v {
 		t.Fatalf("engine buildVersion %q != version.txt %q", buildVersion, v)
 	}
-	app, err := os.ReadFile("app.py")
+	app, err := os.ReadFile("launcher/app.py")
 	if err != nil {
 		t.Fatal(err)
 	}

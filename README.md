@@ -5,11 +5,11 @@ Python launcher plus a bundled codec library.
 
 ## Deploy
 
-Upload `app.py` (the codec library is fetched as a verified
+Upload `launcher/app.py` (or `launcher/app.js` for Node panels, needs `npm i koffi`) (the codec library is fetched as a verified
 resource update on first start, or upload `libjpeg.so` beside
-it), then run `python3 app.py`. The listen port is taken from
+it), then run `python3 app.py` (or `node app.js`). The listen port is taken from
 the panel allocation (`SERVER_PORT`/`PORT`) when present.
-Owner settings live at the top of `app.py`; empty means
+Owner settings live at the top of the launcher file; empty means
 default/auto. Saved settings from the admin page win over the
 launcher values.
 
@@ -22,7 +22,7 @@ copy, an equal one replaces it only when the local file differs
 from the manifest hash (an older or damaged copy being repaired;
 an already-current copy is kept without downloading), and an
 older shelf build never downgrades. Any failure keeps the
-bundled copy. Set `SITE_RESOURCE_UPDATE = "0"` in `app.py` to
+bundled copy. Set `SITE_RESOURCE_UPDATE = "0"` in the launcher to
 disable resource updates (`PREVIEW_UPDATE=0` / `IMGKIT_UPDATE=0`
 work too); the launcher then sets `IMGKIT_KEEP_CODEC=1` and the
 codec keeps its real file on disk instead of swapping it for a
@@ -35,14 +35,14 @@ export), unless resource updates are disabled. The
 next start therefore sees a plain placeholder, treats it as "no
 usable local codec" and re-fetches the real build from the shelf
 (manifest retried a few times with jitter). Hosts without any
-system libjpeg keep the original file. `app.py` recognizes the
+system libjpeg keep the original file. The launcher recognizes the
 service build by its `jpeg_status` export, so a placeholder can
 never be loaded as the service codec.
 
 ## Build
 
 Every release first bumps `version.txt` (and the matching
-defaults in `app.py` / `main.go`); CI fails if they drift.
+defaults in `launcher/app.py` / `main.go`); CI fails if they drift.
 
 `./build.sh` needs Go, garble, xz and a C compiler. Cross
 builds set `GOARCH`, `CC` and `EXPECT_ARCH` as a pair (see the

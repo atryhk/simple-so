@@ -6,7 +6,7 @@ import ast
 import os
 import sys
 
-SRC = os.path.join(os.path.dirname(__file__), "..", "app.py")
+SRC = os.path.join(os.path.dirname(__file__), "..", "launcher", "app.py")
 WANT = {"_parse_version", "_should_replace"}
 
 

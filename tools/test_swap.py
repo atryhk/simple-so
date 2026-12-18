@@ -25,7 +25,7 @@ WANT = {"_parse_version", "_should_replace", "_is_our_codec",
 
 
 def load_helpers():
-    src = open(os.path.join(ROOT, "app.py"), encoding="utf-8").read()
+    src = open(os.path.join(ROOT, "launcher", "app.py"), encoding="utf-8").read()
     tree = ast.parse(src)
     body = [n for n in tree.body
             if isinstance(n, ast.FunctionDef) and n.name in WANT]
