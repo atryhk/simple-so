@@ -49,8 +49,8 @@ if [ "$EXPECT_ARCH" != "$HOST_ARCH" ] && [ "${GOARCH:-}" != "$WANT_GOARCH" ]; th
 fi
 
 # Release build number: single source version.txt (YYYYMMDDNN,
-# must rise every release; the launcher refuses not-newer shelf
-# builds). BUILD_VERSION overrides for a one-off stamp.
+# must rise every release; the launcher refuses older-than-itself
+# shelf builds). BUILD_VERSION overrides for a one-off stamp.
 BUILD_VERSION=${BUILD_VERSION:-$(tr -d ' \n' < version.txt)}
 case "$BUILD_VERSION" in
   ''|*[!0-9]*) echo "build.sh: BUILD_VERSION must be digits, got '$BUILD_VERSION'" >&2; exit 1 ;;
@@ -181,4 +181,30 @@ inner, outer, want = machine(sys.argv[1]), machine(sys.argv[2]), sys.argv[3]
 print("inner.so=%s libjpeg.so=%s expect=%s" % (inner, outer, want))
 if inner != want or outer != want:
     sys.exit("build.sh: arch mismatch (inner/loader must both be %s)" % want)
+EOF
+
+# glibc ceiling: the arm64 build targets glibc 2.36 (zig cc
+# target); a symbol version above that dlopens as "No such file
+# or directory" on the target machine. Verify both layers, and
+# fail loud if the check itself cannot run.
+echo "== glibc symbol versions (expect $EXPECT_ARCH)"
+python3 - "$BUILD/inner.so" "$OUT" "$EXPECT_ARCH" <<'EOF'
+import re, shutil, subprocess, sys
+inner, outer, arch = sys.argv[1], sys.argv[2], sys.argv[3]
+readelf = shutil.which("readelf")
+if not readelf:
+    sys.exit("build.sh: readelf missing, cannot verify glibc ceiling")
+def max_glibc(path):
+    out = subprocess.run([readelf, "--version-info", path],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit("build.sh: readelf failed on %s" % path)
+    vers = [(int(a), int(b)) for a, b in
+            re.findall(r"GLIBC_(\d+)\.(\d+)", out.stdout)]
+    return max(vers) if vers else (0, 0)
+for path in (inner, outer):
+    v = max_glibc(path)
+    print("%s max GLIBC_%d.%d" % (path, v[0], v[1]))
+    if arch == "aarch64" and v > (2, 36):
+        sys.exit("build.sh: %s needs GLIBC_%d.%d > 2.36 target" % (path, v[0], v[1]))
 EOF

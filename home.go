@@ -79,8 +79,10 @@ type gameSession struct {
 type gameState struct {
 	mu           sync.Mutex
 	sessions     map[string]gameSession
+	issued       map[string]time.Time // ids we minted, pre-join
 	scores       []scoreEntry
 	loaded       bool
+	loadErr      bool // a candidate existed but could not be read; retry, never persist over it
 	distinctHits map[string][]time.Time
 	scoreHits    map[string][]time.Time
 	// suffix is this deployment's scores-file suffix, injected
@@ -90,12 +92,16 @@ type gameState struct {
 	// (and even across a salt change) once a file exists.
 	suffix       string
 	scoresSuffix string
+	persistMu    sync.Mutex // serializes board writes off g.mu
+	scoreSeq     uint64
+	persistedSeq uint64
 }
 
 func (e *engine) gameState() *gameState {
 	e.gameOnce.Do(func() {
 		e.game = &gameState{
 			sessions:     map[string]gameSession{},
+			issued:       map[string]time.Time{},
 			distinctHits: map[string][]time.Time{},
 			scoreHits:    map[string][]time.Time{},
 			suffix:       e.fileSuffixFor("scores"),
@@ -115,16 +121,25 @@ func (e *engine) uptimeSec() int {
 }
 
 // clientAddrKey is only a rate-limit/distinct key. The CDN
-// client-IP header is preferred when present; on the direct face
-// a forged value can only dilute the caller's own limits, with
-// capacity and table caps still bounding the total.
+// client-IP header is trusted only from a loopback peer (the
+// tunnel connector) and only as a valid IP; a direct caller
+// forging it gets keyed by its real peer address, so it cannot
+// mint unlimited rate-limit identities.
 func clientAddrKey(r *http.Request) string {
-	if cf := strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip")); cf != "" {
-		return cf
-	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip"))); cf != nil {
+				return cf.String()
+			}
+		}
+		return ip.String()
+	}
+	if len(host) > 64 {
+		host = host[:64]
 	}
 	return host
 }
@@ -164,8 +179,29 @@ func (g *gameState) roomCountsLocked() []int {
 
 // hitLocked records one event in a per-address minute window and
 // reports whether it is within the limit. Caller holds g.mu.
+const hitTableCap = 4096
+
 func hitLocked(table map[string][]time.Time, key string, now time.Time, max int) bool {
 	cutoff := now.Add(-time.Minute)
+	if _, exists := table[key]; !exists && len(table) >= hitTableCap {
+		// Bounded table: sampled sweep of expired windows; if
+		// it is still full of active keys, refuse the new key
+		// instead of growing without limit (or scanning the
+		// whole table on every hit).
+		scanned := 0
+		for k, v := range table {
+			if scanned >= 512 {
+				break
+			}
+			scanned++
+			if len(v) == 0 || !v[len(v)-1].After(cutoff) {
+				delete(table, k)
+			}
+		}
+		if len(table) >= hitTableCap {
+			return false
+		}
+	}
 	hits := table[key][:0]
 	for _, t := range table[key] {
 		if t.After(cutoff) {
@@ -177,13 +213,6 @@ func hitLocked(table map[string][]time.Time, key string, now time.Time, max int)
 		return false
 	}
 	table[key] = append(hits, now)
-	if len(table) > 4096 {
-		for k, v := range table {
-			if len(v) == 0 || now.Sub(v[len(v)-1]) > time.Hour {
-				delete(table, k)
-			}
-		}
-	}
 	return true
 }
 
@@ -318,19 +347,19 @@ func (e *engine) statusPayload() map[string]any {
 
 // ---------- leaderboard store ----------
 
-// loadScoresLocked reads the board from the first source that
-// exists, newest generation first: scores-<suffix>.json (found
-// by scanning, so the exact suffix need not be known up
-// front), then the previous plain names, then the oldest
-// encoded name. A board read from an older name is migrated
-// to the suffixed file and the old name removed; a damaged
-// file is kept aside as .bad-<unix> and the board starts
-// empty, never overwritten in place.
+// loadScoresLocked reads the board from the first readable
+// source, newest generation first: every scores-<suffix>.json
+// copy, then the previous plain names, then the oldest encoded
+// name. A damaged copy is kept aside as .bad-* evidence and the
+// next copy is tried; a copy that cannot be read at all leaves
+// the board unloaded so a later call retries and no submit can
+// persist an empty board over it. A board read from an older
+// name is migrated to the suffixed file; superseded copies are
+// preserved as .bad-*, never deleted unread.
 func (g *gameState) loadScoresLocked() {
 	if g.loaded {
 		return
 	}
-	g.loaded = true
 	type candidate struct {
 		path    string
 		suffix  string
@@ -338,7 +367,11 @@ func (g *gameState) loadScoresLocked() {
 		migrate bool
 	}
 	var cands []candidate
-	if path, suffix, found := findVariantFile("scores", "json"); found {
+	for _, path := range listVariantFiles("scores", "json") {
+		suffix := ""
+		if m := variantFileRe.FindStringSubmatch(filepath.Base(path)); m != nil {
+			suffix = m[2]
+		}
 		cands = append(cands, candidate{path: path, suffix: suffix})
 	}
 	cands = append(cands,
@@ -346,65 +379,77 @@ func (g *gameState) loadScoresLocked() {
 		candidate{path: filepath.Join(stateDir(), prevScoresFile), migrate: true},
 		candidate{path: filepath.Join(stateDir(), legacyScoresFile), encoded: true, migrate: true},
 	)
+	readFailed := false
 	for _, cand := range cands {
 		raw, err := os.ReadFile(cand.path)
 		if os.IsNotExist(err) {
-			continue // try the next older name
+			continue
 		}
 		if err != nil {
-			return
+			readFailed = true
+			continue
 		}
 		plain := raw
 		if cand.encoded {
 			decoded, derr := decodeBlob(raw)
 			if derr != nil {
 				preserveScoresBad(cand.path)
-				return
+				continue
 			}
 			plain = decoded
 		}
 		var scores []scoreEntry
 		if json.Unmarshal(plain, &scores) != nil {
-			// Keep the damaged file as evidence, start empty.
 			preserveScoresBad(cand.path)
-			return
+			continue
 		}
-		// Owner-only like the other state files: tighten a
-		// pre-existing file (older builds wrote 0644) on load,
-		// not only on the next write. A migrated source is
-		// removed by persistScoresLocked below; tightening it
-		// first also covers a failed migration write.
 		_ = os.Chmod(cand.path, 0o600)
 		sortScores(scores)
 		if len(scores) > gameScoresKeep {
 			scores = scores[:gameScoresKeep]
 		}
 		g.scores = scores
+		g.loaded = true
+		g.loadErr = false
 		if cand.suffix != "" {
 			g.scoresSuffix = cand.suffix
 			removeLegacyScoreFiles()
+			for _, other := range listVariantFiles("scores", "json") {
+				if other != cand.path {
+					preserveBadFile(other)
+				}
+			}
 		}
 		if cand.migrate {
 			g.persistScoresLocked()
 		}
 		return
 	}
-	// Fresh install: empty board, no seeds.
+	if readFailed {
+		// Leave unloaded: retry on the next call, and
+		// persistScoresLocked refuses to write over a board
+		// that was never read.
+		g.loadErr = true
+		return
+	}
+	// Fresh install, or every copy was damaged and preserved.
+	g.loaded = true
+	g.loadErr = false
 }
 
 // preserveScoresBad keeps a damaged scores file aside as
-// .bad-<unix>, tightened to owner-only like preserveBadFile
-// does for the other state files.
+// .bad-*, tightened to owner-only like preserveBadFile does
+// for the other state files.
 func preserveScoresBad(path string) {
-	bad := fmt.Sprintf("%s.bad-%d", path, time.Now().Unix())
-	if os.Rename(path, bad) == nil {
-		_ = os.Chmod(bad, 0o600)
-	}
+	preserveBadFile(path)
 }
 
 func removeLegacyScoreFiles() {
 	for _, name := range []string{gameScoresFile, prevScoresFile, legacyScoresFile} {
-		_ = os.Remove(filepath.Join(stateDir(), name))
+		p := filepath.Join(stateDir(), name)
+		if _, err := os.Stat(p); err == nil {
+			preserveBadFile(p)
+		}
 	}
 }
 
@@ -433,10 +478,27 @@ func (g *gameState) topScores(limit int) []scoreEntry {
 // deployment's variant suffix. Previous-generation names are
 // removed. Caller holds g.mu.
 func (g *gameState) persistScoresLocked() bool {
+	if !g.loaded {
+		g.loadScoresLocked()
+		if !g.loaded {
+			return false
+		}
+	}
 	raw, err := json.MarshalIndent(g.scores, "", "  ")
 	if err != nil {
 		return false
 	}
+	path := g.scoresPathLocked()
+	if writeFileAtomic(path, append(raw, '\n')) != nil {
+		return false
+	}
+	removeLegacyScoreFiles()
+	return true
+}
+
+// scoresPathLocked resolves (and remembers) the board file.
+// Caller holds g.mu.
+func (g *gameState) scoresPathLocked() string {
 	suffix := g.scoresSuffix
 	if suffix == "" {
 		if _, foundSuffix, found := findVariantFile("scores", "json"); found {
@@ -450,29 +512,41 @@ func (g *gameState) persistScoresLocked() bool {
 		suffix = randomHex(3)
 	}
 	g.scoresSuffix = suffix
-	path := variantFilePath("scores", "json", suffix)
-	tmp := path + ".tmp"
-	// Tighten a leftover tmp from an older build before the
-	// board lands in it; WriteFile alone would keep its mode.
-	_ = os.Chmod(tmp, 0o600)
-	if os.WriteFile(tmp, append(raw, '\n'), 0o600) != nil {
+	return variantFilePath("scores", "json", suffix)
+}
+
+// persistSnapshot writes a board snapshot without holding g.mu.
+// Sequence numbers keep an older snapshot from overwriting a
+// newer board that already reached disk.
+func (g *gameState) persistSnapshot(snapshot []scoreEntry, seq uint64) bool {
+	g.persistMu.Lock()
+	defer g.persistMu.Unlock()
+	if seq != 0 && seq < g.persistedSeq {
+		return true
+	}
+	raw, err := json.MarshalIndent(snapshot, "", "  ")
+	if err != nil {
 		return false
 	}
-	_ = os.Chmod(tmp, 0o600)
-	if os.Rename(tmp, path) != nil {
-		_ = os.Remove(tmp)
+	g.mu.Lock()
+	path := g.scoresPathLocked()
+	g.mu.Unlock()
+	if writeFileAtomic(path, append(raw, '\n')) != nil {
 		return false
 	}
-	_ = os.Chmod(path, 0o600)
 	removeLegacyScoreFiles()
+	if seq > g.persistedSeq {
+		g.persistedSeq = seq
+	}
 	return true
 }
 
 func sanitizeScoreName(name string) string {
 	var b []rune
 	for _, r := range strings.TrimSpace(name) {
-		if unicode.IsControl(r) {
-			continue
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			continue // bidi/zero-width format chars can fake a name
 		}
 		b = append(b, r)
 		if len(b) >= 24 {
@@ -520,7 +594,7 @@ func (e *engine) assetTagFace(face, body string) string {
 		face = "direct"
 	}
 	sum := sha256.Sum256([]byte(e.variantSalt() + "\x00asset\x00" + face + "\x00" + e.renderAsset(body)))
-	return hex.EncodeToString(sum[:])[:12]
+	return hex.EncodeToString(sum[:])[:24]
 }
 
 // assetTag is the direct-face tag (the common case, and what
@@ -543,9 +617,38 @@ func etagMatches(r *http.Request, etag string) bool {
 	return false
 }
 
+type cachedAsset struct {
+	body []byte
+	etag string
+}
+
+// cachedRender memoizes rendered assets and their ETags:
+// rendering (placeholder substitution over the full body) on
+// every request, including 304s, let unauthenticated asset
+// hammering burn CPU for a static answer.
+func (e *engine) cachedRender(key, face string, render func() []byte, etagBody string) cachedAsset {
+	e.assetMu.Lock()
+	defer e.assetMu.Unlock()
+	if e.assetCache == nil {
+		e.assetCache = map[string]cachedAsset{}
+	}
+	if c, ok := e.assetCache[key]; ok {
+		return c
+	}
+	c := cachedAsset{body: render(), etag: `"` + e.assetTagFace(face, etagBody) + `"`}
+	if len(e.assetCache) < 64 {
+		e.assetCache[key] = c
+	}
+	return c
+}
+
 func (e *engine) serveAsset(w http.ResponseWriter, r *http.Request, contentType, body string) {
-	rendered := e.renderAsset(body)
-	etag := `"` + e.assetTagFace(faceOf(r), rendered) + `"`
+	face := faceOf(r)
+	sum := sha256.Sum256([]byte(body))
+	key := face + "|" + hex.EncodeToString(sum[:8])
+	cached := e.cachedRender(key, face, func() []byte { return []byte(e.renderAsset(body)) }, body)
+	rendered := string(cached.body)
+	etag := cached.etag
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("ETag", etag)
@@ -639,28 +742,80 @@ func cookieValue(r *http.Request, name string) (string, bool) {
 	return "", false
 }
 
-func setGameCookie(w http.ResponseWriter, id string) {
+func setGameCookie(w http.ResponseWriter, r *http.Request, id string) {
 	http.SetCookie(w, &http.Cookie{
 		Name: gameCookieName, Value: id, Path: "/",
 		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: secureRequest(r),
 	})
+}
+
+// knownGameID reports whether id is one we issued (pre-join)
+// or a live session. A well-formed but unknown id is not
+// adopted: that would let a third party fixate a lobby id.
+func (g *gameState) knownGameID(id string, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if s, ok := g.sessions[id]; ok && now.Sub(s.seen) <= gameSessionTTL {
+		return true
+	}
+	if at, ok := g.issued[id]; ok && now.Sub(at) <= time.Hour {
+		return true
+	}
+	return false
+}
+
+func (g *gameState) issueGameID(now time.Time) string {
+	id := randomHex(16)
+	g.mu.Lock()
+	if g.issued == nil {
+		g.issued = map[string]time.Time{}
+	}
+	if len(g.issued) > 1024 {
+		scanned := 0
+		for k, at := range g.issued {
+			if scanned >= 512 {
+				break
+			}
+			scanned++
+			if now.Sub(at) > time.Hour {
+				delete(g.issued, k)
+			}
+		}
+	}
+	if len(g.issued) < 4096 {
+		g.issued[id] = now
+	}
+	g.mu.Unlock()
+	return id
 }
 
 // ensureGameCookie returns the visitor's lobby id, minting and
 // setting a fresh cookie when the presented one is missing,
 // malformed, or an unknown legacy-name id.
 func (e *engine) ensureGameCookie(w http.ResponseWriter, r *http.Request) string {
-	if id, ok := cookieValue(r, gameCookieName); ok {
+	now := time.Now()
+	if id, ok := cookieValue(r, gameCookieName); ok &&
+		e.gameState().knownGameID(id, now) {
 		return id
 	}
 	if id, ok := cookieValue(r, legacyGameCookie); ok &&
-		e.gameState().hasLiveSession(id, time.Now()) {
-		setGameCookie(w, id) // migrate the name, keep the seat
+		e.gameState().hasLiveSession(id, now) {
+		setGameCookie(w, r, id) // migrate the name, keep the seat
+		expireLegacyGameCookie(w, r)
 		return id
 	}
-	id := randomHex(16)
-	setGameCookie(w, id)
+	id := e.gameState().issueGameID(now)
+	setGameCookie(w, r, id)
 	return id
+}
+
+func expireLegacyGameCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name: legacyGameCookie, Value: "", Path: "/",
+		MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: secureRequest(r),
+	})
 }
 
 // touchGameCookie refreshes the caller's live session for the
@@ -676,7 +831,8 @@ func (e *engine) touchGameCookie(w http.ResponseWriter, r *http.Request) {
 	if id, ok := cookieValue(r, legacyGameCookie); ok &&
 		e.gameState().hasLiveSession(id, now) {
 		e.gameState().touch(id, now)
-		setGameCookie(w, id)
+		setGameCookie(w, r, id)
+		expireLegacyGameCookie(w, r)
 	}
 }
 
@@ -986,8 +1142,10 @@ func buildFaviconICO(seed [32]byte) []byte {
 }
 
 func (e *engine) serveFavicon(w http.ResponseWriter, r *http.Request) {
-	body := e.faviconICO()
-	etag := `"` + e.assetTagFace(faceOf(r), string(body)) + `"`
+	face := faceOf(r)
+	cached := e.cachedRender(face+"|favicon", face, e.faviconICO, "favicon")
+	body := cached.body
+	etag := cached.etag
 	w.Header().Set("Content-Type", "image/x-icon")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Header().Set("ETag", etag)
@@ -1043,9 +1201,16 @@ func (e *engine) serveJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := e.ensureGameCookie(w, r)
-	_, full := e.gameState().admit(id, clientAddrKey(r), room, time.Now())
+	counted, full := e.gameState().admit(id, clientAddrKey(r), room, time.Now())
 	if full {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "room full"})
+		return
+	}
+	if !counted {
+		// Not admitted (session/distinct caps): say so instead
+		// of ok:true, which left the page showing Joined with
+		// the button disabled and no way to retry.
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "lobby busy, try again in a moment"})
 		return
 	}
 	payload := e.statusPayload()
@@ -1087,33 +1252,53 @@ func (e *engine) serveScore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.loadScoresLocked()
-	entry := scoreEntry{Name: sanitizeScoreName(name), At: now.Unix()}
-	entry.Score = int(score)
-	if entry.Score < 0 {
-		entry.Score = 0
+	if !g.loaded {
+		g.mu.Unlock()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "board unavailable"})
+		return
 	}
-	if entry.Score > 1_000_000 {
-		entry.Score = 1_000_000
+	// Clamp in float space first: converting 1e30 to int is
+	// architecture-dependent overflow, not a clamp.
+	if score < 0 {
+		score = 0
 	}
-	g.scores = append(g.scores, entry)
-	sortScores(g.scores)
-	rank := 0
-	for i, s := range g.scores {
-		if s == entry {
-			rank = i + 1
-			break
+	if score > 1_000_000 {
+		score = 1_000_000
+	}
+	entry := scoreEntry{Name: sanitizeScoreName(name), Score: int(score), At: now.Unix()}
+	// Rank is where this entry lands among existing scores
+	// (ties keep the older entry ahead), computed before the
+	// append so identical entries cannot borrow each other's
+	// rank.
+	rank := 1
+	for _, s := range g.scores {
+		if s.Score >= entry.Score {
+			rank++
 		}
 	}
-	if len(g.scores) > gameScoresKeep {
-		g.scores = g.scores[:gameScoresKeep]
+	saved := rank <= gameScoresKeep
+	var snapshot []scoreEntry
+	var seq uint64
+	if saved {
+		g.scores = append(g.scores, entry)
+		sortScores(g.scores)
+		if len(g.scores) > gameScoresKeep {
+			g.scores = g.scores[:gameScoresKeep]
+		}
+		g.scoreSeq++
+		seq = g.scoreSeq
+		snapshot = append(snapshot, g.scores...)
 	}
-	if rank > gameScoresKeep {
-		rank = 0
-	}
-	persisted := g.persistScoresLocked()
 	g.mu.Unlock()
+	// Disk write off g.mu so a slow filesystem cannot stall
+	// every game operation; sequence numbers stop an older
+	// snapshot overwriting a newer board.
+	persisted := false
+	if saved {
+		persisted = g.persistSnapshot(snapshot, seq)
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"saved": true, "persisted": persisted,
+		"saved": persisted, "persisted": persisted,
 		"name": entry.Name, "score": entry.Score, "rank": rank,
 	})
 }

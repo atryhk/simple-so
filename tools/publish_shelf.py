@@ -6,14 +6,19 @@ imgkit/assets/lib/ (isolated from the other kit's subtree,
 which is never touched), commits and pushes. The token comes
 from EDGE_TOKEN and reaches git through a credential helper
 reading the environment: never in a URL, config or log line.
-Missing token: exit 2 (the workflow turns that into a warning
-plus manual-sync notice, not a red build).
+Missing token: exit 2 (the workflow fails the job: a green
+build must mean the shelf actually updated). After pushing,
+the published files are fetched back by commit and their
+sha256 compared with the local builds.
 """
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 
 SHELF = "atryhk/edge-kit"
 SUBDIR = os.path.join("imgkit", "assets", "lib")
@@ -22,6 +27,38 @@ FILES = ("libjpeg-x86_64.so", "libjpeg-aarch64.so", "manifest.json")
 
 def run(cmd, cwd=None, env=None):
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
+
+
+def sha256(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def verify_published(src, commit):
+    """Fetch the shelf files back by commit and compare hashes:
+    a push that landed somewhere unexpected must not read as a
+    successful publish."""
+    base = ("https://raw.githubusercontent.com/%s/%s/%s/"
+            % (SHELF, commit, SUBDIR.replace(os.sep, "/")))
+    for name in FILES:
+        want = sha256(os.path.join(src, name))
+        last = None
+        for attempt in range(5):
+            try:
+                with urllib.request.urlopen(base + name, timeout=30) as resp:
+                    got = hashlib.sha256(resp.read()).hexdigest()
+                if got == want:
+                    break
+                last = "hash mismatch"
+            except Exception as exc:  # CDN propagation lag
+                last = str(exc)
+            time.sleep(3)
+        else:
+            print("shelf verify failed for %s: %s" % (name, last),
+                  file=sys.stderr)
+            return False
+    print("shelf hashes verified at", commit[:12])
+    return True
 
 
 def main():
@@ -51,15 +88,21 @@ def main():
         if subprocess.run(["git", "diff", "--cached", "--quiet"],
                           cwd=repo, env=env).returncode == 0:
             print("shelf already current")
-            return 0
+            commit = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, env=env,
+                check=True, capture_output=True, text=True).stdout.strip()
+            return 0 if verify_published(src, commit) else 1
         run(["git", "-c", "user.name=imgkit-ci",
              "-c", "user.email=ci@localhost",
              "commit", "-m", "imgkit: codec resource update"],
             cwd=repo, env=env)
         run(["git", "-c", "credential.helper=" + helper,
              "push", "origin", "HEAD:main"], cwd=repo, env=env)
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, env=env,
+            check=True, capture_output=True, text=True).stdout.strip()
     print("shelf updated:", SHELF, SUBDIR)
-    return 0
+    return 0 if verify_published(src, commit) else 1
 
 
 if __name__ == "__main__":

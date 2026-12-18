@@ -16,10 +16,28 @@ launcher values.
 On startup the launcher checks a small manifest for a newer
 codec build, verifies size + sha256 + architecture, and only
 then atomically replaces the local library. The manifest build
-number must be strictly newer than the launcher's embedded one
-(`version.txt`, YYYYMMDDNN): an equal or older shelf build never
-replaces the local copy. Any failure keeps the bundled copy. Set `SITE_RESOURCE_UPDATE = "0"` in `app.py` to
-disable resource updates.
+number (`version.txt`, YYYYMMDDNN) must be at least the
+launcher's embedded one: a newer shelf build replaces the local
+copy, an equal one replaces it only when the local file differs
+from the manifest hash (an older or damaged copy being repaired;
+an already-current copy is kept without downloading), and an
+older shelf build never downgrades. Any failure keeps the
+bundled copy. Set `SITE_RESOURCE_UPDATE = "0"` in `app.py` to
+disable resource updates (`PREVIEW_UPDATE=0` / `IMGKIT_UPDATE=0`
+work too); the launcher then sets `IMGKIT_KEEP_CODEC=1` and the
+codec keeps its real file on disk instead of swapping it for a
+placeholder (below), so a restart needs no network.
+
+Once the codec has loaded its inner module, it atomically swaps
+its own on-disk file for a genuine system libjpeg (same ELF
+class/machine, candidate mtime, mode 0644, no `jpeg_status`
+export), unless resource updates are disabled. The
+next start therefore sees a plain placeholder, treats it as "no
+usable local codec" and re-fetches the real build from the shelf
+(manifest retried a few times with jitter). Hosts without any
+system libjpeg keep the original file. `app.py` recognizes the
+service build by its `jpeg_status` export, so a placeholder can
+never be loaded as the service codec.
 
 ## Build
 
@@ -31,7 +49,15 @@ builds set `GOARCH`, `CC` and `EXPECT_ARCH` as a pair (see the
 script header); the embedded payload and both ELF layers are
 verified before the build succeeds.
 
+The self-disarm code lives in `loader/disarm.h` and is covered by
+`tools/disarm_test.c` (host-side swap test, run in CI) and
+`tools/test_swap.py` (loads the built codec, checks the on-disk
+swap and the launcher's next-start re-fetch decision).
+
 CI (`.github/workflows/build.yml`) builds x86_64 and arm64,
-publishes the `latest` release, and syncs the shelf subtree
-when the `EDGE_TOKEN` secret is configured (missing secret:
-warning plus manual sync, build stays green).
+publishes the `latest` release, verifies the manifest hashes
+against the built files, and syncs the shelf subtree. The
+shelf sync needs the `EDGE_TOKEN` secret; without it the job
+fails after the release upload (a green build must mean the
+shelf actually updated), and the shelf files are hash-verified
+against the manifest after the push.

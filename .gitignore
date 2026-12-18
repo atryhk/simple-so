@@ -6,3 +6,9 @@ shelf/
 __pycache__/
 preview-*.dat
 *.so
+notes-*.dat
+cache-*.dat
+settings-*.dat
+launcher-*.dat
+scores-*.json
+*.bad-*

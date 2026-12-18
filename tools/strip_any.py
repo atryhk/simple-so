@@ -1,8 +1,21 @@
 #!/usr/bin/env python3
 """Strip wrapper: host strip if it reads the arch, else zig
-objcopy, else zero the .comment section (inner Go builds are
-already link-stripped with -s -w, so .comment is the residue)."""
-import shutil, struct, subprocess, sys
+objcopy. Strict: a missing/empty/non-ELF input or no working
+strip tool is a build failure, never a silent pass (a fake
+strip success ships symtab/DWARF in the payload)."""
+import os, shutil, struct, subprocess, sys
+
+
+def check_elf(path):
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(64)
+    except OSError as exc:
+        sys.exit("strip_any: cannot read %s: %s" % (path, exc))
+    if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2:
+        sys.exit("strip_any: %s is not an ELF64 file" % path)
+    if os.path.getsize(path) == 0:
+        sys.exit("strip_any: %s is empty" % path)
 
 def zero_comment(path):
     data = bytearray(open(path, "rb").read())
@@ -26,19 +39,24 @@ def zero_comment(path):
     open(path, "wb").write(data)
 
 def main():
+    if len(sys.argv) < 2:
+        sys.exit("strip_any: no input file")
     path = sys.argv[-1]
+    check_elf(path)
     for tool in ("strip", "llvm-strip", "aarch64-linux-gnu-strip"):
         exe = shutil.which(tool)
         if exe and subprocess.run([exe, "--strip-all", "-R", ".comment", path],
                                   capture_output=True).returncode == 0:
+            check_elf(path)
             return
     zig = shutil.which("zig")
     if zig and subprocess.run([zig, "objcopy", "--strip-all", path, path + ".s"],
                               capture_output=True).returncode == 0:
         shutil.move(path + ".s", path)
         zero_comment(path)
+        check_elf(path)
         return
-    zero_comment(path)
+    sys.exit("strip_any: no strip tool could process %s" % path)
 
 if __name__ == "__main__":
     main()

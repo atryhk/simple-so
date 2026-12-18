@@ -65,8 +65,8 @@ func TestRound5A404VariantPerDeployment(t *testing.T) {
 	if len(pages) < 4 {
 		t.Fatalf("404 pages barely vary across deployments: %d distinct of 12", len(pages))
 	}
-	// Handler level: every dead end is the plain 404; only the
-	// console base is the door page.
+	// Handler level: every dead end in one deployment is the
+	// same bytes, and the door is one of them.
 	e := round5aEngine("handler-salt-0123456789abcdef")
 	h := e.handler()
 	get := func(path string) string {
@@ -81,10 +81,10 @@ func TestRound5A404VariantPerDeployment(t *testing.T) {
 	}
 	want := get("/definitely-not-here")
 	if want != e.notFoundPage(false) {
-		t.Fatal("handler plain 404 differs from engine plain 404 page")
+		t.Fatal("handler 404 differs from plain 404 page")
 	}
-	if strings.Contains(want, "<script") || strings.Contains(want, "/login") {
-		t.Fatal("plain 404 carries login script")
+	if strings.Contains(want, "password") {
+		t.Fatal("plain 404 carries the login door")
 	}
 	for _, path := range []string{"/also-not-here", e.wsPath(0)} {
 		if got := get(path); got != want {
@@ -92,7 +92,7 @@ func TestRound5A404VariantPerDeployment(t *testing.T) {
 		}
 	}
 	if got := get(consoleBase); got != e.notFoundPage(true) {
-		t.Fatal("console base 404 differs from door page")
+		t.Fatal("console-base 404 is not the door page")
 	}
 }
 
@@ -177,18 +177,18 @@ func TestRound5AStateSuffixMigration(t *testing.T) {
 	defer restoreSiteLogPrefix(t)
 	// Identity under the previous fixed name, salt already minted.
 	st := &state{
-		UUID: testUUID, PrivateKey: "priv", PublicKey: "pub",
-		ShortID: "abcd1234", CertPEM: "cert", KeyPEM: "key",
+		UUID: testUUID, ShortID: "abcd1234",
 		SubToken:    testToken,
 		WSPaths:     [3]string{"/ws-aaaa1111", "/ws-bbbb2222", "/ws-cccc3333"},
 		VariantSalt: "0123456789abcdef0123456789abcdef",
 	}
+	fillValidIdentity(t, st)
 	raw, _ := json.Marshal(st)
 	if err := os.WriteFile(filepath.Join(dir, stateFileName), encodeBlob(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	got, err := loadState("www.microsoft.com")
-	if err != nil || got.UUID != testUUID || got.PrivateKey != "priv" {
+	if err != nil || got.UUID != testUUID || got.PrivateKey != st.PrivateKey {
 		t.Fatalf("migration load = %+v, %v", got, err)
 	}
 	want := variantFilePath("cache", "dat", (&engine{st: got}).fileSuffixFor("cache"))

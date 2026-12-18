@@ -62,15 +62,14 @@ func Test404ByteIdenticalEverywhere(t *testing.T) {
 	if rec.Code != 404 || rec.Body.String() != want.Body.String() {
 		t.Fatalf("OPTIONS * -> %d, body differs", rec.Code)
 	}
-	door := get("GET", consoleBase)
-	if door.Code != 404 || !strings.Contains(door.Body.String(), "/login") {
-		t.Fatal("console base must carry the login script")
-	}
-	// Plain 404s carry no login script; only the console base does.
-	if strings.Contains(want.Body.String(), "<script") ||
-		strings.Contains(want.Body.String(), "createElement") ||
+	// Plain 404s carry no door; only the console base does.
+	if strings.Contains(want.Body.String(), "createElement") ||
 		strings.Contains(want.Body.String(), "/login") {
-		t.Fatal("plain 404 must not carry the login script")
+		t.Fatal("plain 404 carries the login door signature")
+	}
+	door := get("GET", consoleBase)
+	if door.Code != 404 || !strings.Contains(door.Body.String(), "createElement") {
+		t.Fatal("console-base 404 lost the JS-built hidden login form")
 	}
 }
 

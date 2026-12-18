@@ -168,8 +168,8 @@ func TestGameRoomFullAndDistinctLimit(t *testing.T) {
 		_ = gameReq(h2, "POST", "/api/join", `{"room":"arena-1"}`, nil, "198.51.100.77:1000")
 	}
 	rec = gameReq(h2, "POST", "/api/join", `{"room":"arena-1"}`, nil, "198.51.100.77:1000")
-	if rec.Code != 200 {
-		t.Fatalf("over-limit join -> %d, want 200", rec.Code)
+	if rec.Code != 429 {
+		t.Fatalf("over-limit join -> %d, want 429 (not admitted, retryable)", rec.Code)
 	}
 	if got := statusOf(t, h2, nil)["players_online"]; got != float64(gameDistinctMax) {
 		t.Fatalf("online = %v, want capped at %d", got, gameDistinctMax)

@@ -143,7 +143,7 @@ func (c *tgCapture) waitCount(t *testing.T, want int) {
 func tgEngine() *engine {
 	e := testEngine()
 	e.saved = settings{BotToken: "test-bot", ChatID: "test-chat"}
-	e.tunnelRestart = make(chan struct{}, 1)
+	e.tunnelRestart = make(chan uint64, 1)
 	return e
 }
 
@@ -409,7 +409,7 @@ func TestConsolePasswordLayers(t *testing.T) {
 	// Env override: console change is refused, not silently saved.
 	dir := t.TempDir()
 	t.Setenv("STATE_DIR", dir)
-	e.tunnelRestart = make(chan struct{}, 1)
+	e.tunnelRestart = make(chan uint64, 1)
 	h := e.handler()
 	form := url.Values{"password": {"env-pw"}}
 	req := httptest.NewRequest("POST", consoleBase+"/login", strings.NewReader(form.Encode()))
@@ -493,10 +493,10 @@ func TestUpgradeKeepsIdentity(t *testing.T) {
 	t.Setenv("STATE_DIR", dir)
 	t.Setenv("UUID", "")
 	old := &state{
-		UUID: testUUID, PrivateKey: "priv", PublicKey: "pubkey",
-		ShortID: "abcd1234", CertPEM: "cert", KeyPEM: "key",
+		UUID: testUUID, ShortID: "abcd1234",
 		SubToken: testToken, ConsolePath: "/c-legacy", ConsolePass: "legacy-pw",
 	}
+	fillValidIdentity(t, old)
 	raw, _ := json.Marshal(old)
 	if err := os.WriteFile(filepath.Join(dir, stateFileName), encodeBlob(raw), 0o600); err != nil {
 		t.Fatal(err)
@@ -505,7 +505,7 @@ func TestUpgradeKeepsIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.UUID != testUUID || st.PrivateKey != "priv" || st.PublicKey != "pubkey" ||
+	if st.UUID != testUUID || st.PrivateKey != old.PrivateKey || st.PublicKey != old.PublicKey ||
 		st.ShortID != "abcd1234" || st.SubToken != testToken ||
 		st.ConsolePath != "/c-legacy" || st.ConsolePass != "legacy-pw" {
 		t.Fatalf("identity changed on upgrade: %+v", st)

@@ -26,10 +26,11 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xz-utils
+          sudo apt-get install -y -qq xz-utils libjpeg-turbo8
           go install mvdan.cc/garble@v0.18.0
           curl -fsSL -o /tmp/zig.tar.xz \
             https://ziglang.org/download/0.15.1/zig-x86_64-linux-0.15.1.tar.xz
+          echo "c61c5da6edeea14ca51ecd5e4520c6f4189ef5250383db33d01848293bfafe05  /tmp/zig.tar.xz" | sha256sum -c -
           tar -xJf /tmp/zig.tar.xz -C /tmp
           echo "/tmp/zig-x86_64-linux-0.15.1" >> "$GITHUB_PATH"
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
@@ -38,6 +39,9 @@ jobs:
         run: |
           go vet ./...
           go test ./...
+          gcc -O2 -Wall -Wextra -o /tmp/disarm_test tools/disarm_test.c
+          /tmp/disarm_test
+          python3 tools/test_update_guard.py
           # Build number single source: version.txt must match
           # the launcher and engine defaults, or the downgrade
           # guard would compare against a stale number.
@@ -53,6 +57,12 @@ jobs:
           BUILD=.build OUT=dist/libjpeg.so ./build.sh
           cp app.py dist/app.py
           cp dist/libjpeg.so shelf/libjpeg-x86_64.so
+
+      - name: Runtime disarm + next-start re-fetch test
+        run: |
+          set -euo pipefail
+          EXPECT_SWAP=1 python3 tools/test_swap.py dist/libjpeg.so
+          python3 tools/test_swap.py --keep-check dist/libjpeg.so
 
       - name: Build arm64
         run: |
@@ -71,6 +81,17 @@ jobs:
             shelf/libjpeg-x86_64.so shelf/libjpeg-aarch64.so \
             shelf/manifest.json "$(tr -d ' \n' < version.txt)"
           cat shelf/manifest.json
+          python3 - <<'PYEOF'
+          import hashlib, json, pathlib
+          m = json.load(open("shelf/manifest.json"))
+          assert str(m["version"]) == pathlib.Path("version.txt").read_text().strip(), m
+          for arch, name in (("x86_64", "libjpeg-x86_64.so"), ("aarch64", "libjpeg-aarch64.so")):
+              data = pathlib.Path("shelf", name).read_bytes()
+              e = m["files"][arch]
+              assert e["file"] == name and e["size"] == len(data) > 0, (arch, e)
+              assert e["sha256"] == hashlib.sha256(data).hexdigest(), arch
+          print("manifest hashes verified")
+          PYEOF
 
       - uses: actions/upload-artifact@v4
         with:

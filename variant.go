@@ -4,9 +4,11 @@ package main
 // persisted with the state (independent of the identity secrets:
 // UUID/SubToken never feed public-facing tags any more) and every
 // cosmetic surface -- 404 template, room display names, asset
-// tags, favicon, outbound UA, log prefix, on-disk file suffixes,
-// blob wrapping -- derives its variant from it by domain-separated
-// hashing. Same deployment: stable across restarts and identical
+// tags, favicon, on-disk file suffixes, blob wrapping -- derives
+// its variant from it by domain-separated hashing. The outbound
+// UA and log prefix are the exceptions: both components emit
+// them, so they seed from the data directory + deployment suffix
+// the launcher shares, keeping one face across components. Same deployment: stable across restarts and identical
 // on every path (no differential). Different deployments: no
 // shared face to fingerprint.
 
@@ -109,13 +111,33 @@ func faceOf(r *http.Request) string {
 // outboundUA is a plain tool-style agent string, consistent with
 // a Go/Python HTTP client's TLS fingerprint (no browser costume),
 // with the correct architecture and a per-deployment pick from a
-// small pool of plausible client names.
+// small pool of plausible client names. Seeded exactly like the
+// launcher's _outbound_ua (data directory + deployment suffix,
+// same pool, same arch spelling) so the manifest fetch and the
+// engine's outbound requests present one agent, not two that
+// expose the dual-component shape.
 func (e *engine) outboundUA() string {
-	name := e.variantPick("ua", []string{
+	// Stable per process: the seed reads on-disk suffixes that
+	// appear as state files are first written, and the UA must
+	// not change identity mid-run.
+	e.uaOnce.Do(func() { e.ua = computeOutboundUA() })
+	return e.ua
+}
+
+func computeOutboundUA() string {
+	pool := []string{
 		"webfetch/1.2", "http-client/2.0", "sitefetch/1.0",
 		"netcheck/1.1", "fetchlib/0.9", "urlget/1.4",
-	})
+	}
+	h := sha256.Sum256([]byte(fmt.Sprintf("ua|%s|%s", stateDir(), existingDeploymentSuffix())))
+	name := pool[int(binary.BigEndian.Uint32(h[:4])%uint32(len(pool)))]
 	arch := runtime.GOARCH
+	switch arch {
+	case "amd64":
+		arch = "x86_64"
+	case "arm64":
+		arch = "aarch64"
+	}
 	return name + " (" + arch + "; linux)"
 }
 
@@ -126,6 +148,21 @@ var (
 	logPrefix   = "site"
 )
 
+// existingDeploymentSuffix is deploymentSuffix without the mint:
+// it only reports a suffix already present on disk. The launcher
+// writes its file before loading the codec, so both components
+// seed their variants from the same stable value even while the
+// library on disk is temporarily a plain placeholder (whose size
+// differs from the real build).
+func existingDeploymentSuffix() string {
+	for _, base := range []string{launcherBase, settingsBase, "misc", "cache"} {
+		if _, suffix, found := findVariantFile(base, "dat"); found {
+			return suffix
+		}
+	}
+	return ""
+}
+
 // setLogVariant picks this deployment's log prefix/wording pool
 // entry from the salt. Called once the state is loaded; lines
 // logged before that keep the neutral default.
@@ -133,16 +170,11 @@ func setLogVariant(salt string) {
 	if salt == "" {
 		return
 	}
-	// Pick with the same seed the launcher uses (install dir +
-	// library size) so both components print one prefix; two
+	// Pick with the same seed the launcher uses (data directory +
+	// deployment suffix) so both components print one prefix; two
 	// different prefixes would expose the dual-component shape.
-	dir, _ := os.Getwd()
-	var size int64
-	if fi, err := os.Stat(filepath.Join(dir, "libjpeg.so")); err == nil {
-		size = fi.Size()
-	}
 	pool := []string{"site", "web", "home", "portal", "www", "host"}
-	h := sha256.Sum256([]byte(fmt.Sprintf("logprefix|%s|%d", dir, size)))
+	h := sha256.Sum256([]byte(fmt.Sprintf("logprefix|%s|%s", stateDir(), existingDeploymentSuffix())))
 	p := pool[int(binary.BigEndian.Uint32(h[:4])%uint32(len(pool)))]
 	logPrefixMu.Lock()
 	logPrefix = p
@@ -175,6 +207,12 @@ func (e *engine) encodeBlobVariantFor(domain string, plain []byte) []byte {
 }
 
 func encodeBlobWidth(plain []byte, width, pad int) []byte {
+	if len(plain) == 0 {
+		// Sentinel: a nonce-only blob is indistinguishable
+		// from a short legacy payload, so empty round-trips
+		// as one zero byte (never a real JSON/notes payload).
+		plain = []byte{0}
+	}
 	if width <= 0 {
 		width = 76
 	}
@@ -240,7 +278,12 @@ func findVariantFile(base, ext string) (path, suffix string, found bool) {
 	if len(cands) == 0 {
 		return "", "", false
 	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].mtime > cands[j].mtime })
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].mtime != cands[j].mtime {
+			return cands[i].mtime > cands[j].mtime
+		}
+		return cands[i].path < cands[j].path
+	})
 	return cands[0].path, cands[0].suffix, true
 }
 

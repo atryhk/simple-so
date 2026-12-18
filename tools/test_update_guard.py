@@ -31,7 +31,7 @@ def main():
         # (manifest_version, have_usable_local, expected)
         (local + 1, True, True),          # strictly newer replaces
         (str(local + 1), True, True),     # digit string form
-        (local, True, False),             # equal never replaces
+        (local, True, True),              # equal repairs a differing local file (sha match returns earlier)
         (local - 1, True, False),         # older never downgrades
         ("20261218-cat-round1", True, False),  # legacy format: no
         (None, True, False),              # missing: no

@@ -93,8 +93,17 @@ func TestOutboundUANoChromeArchRound5c(t *testing.T) {
 	if strings.Contains(ua, "Chrome") || strings.Contains(ua, "Mozilla") {
 		t.Fatalf("outbound UA still wears a browser costume: %q", ua)
 	}
-	if !strings.Contains(ua, runtime.GOARCH) {
-		t.Fatalf("outbound UA %q missing arch %q", ua, runtime.GOARCH)
+	// Arch spelling matches the launcher's _outbound_ua
+	// (x86_64/aarch64), not the Go runtime names (amd64/arm64).
+	wantArch := runtime.GOARCH
+	switch wantArch {
+	case "amd64":
+		wantArch = "x86_64"
+	case "arm64":
+		wantArch = "aarch64"
+	}
+	if !strings.Contains(ua, "("+wantArch+"; linux)") {
+		t.Fatalf("outbound UA %q missing arch %q", ua, wantArch)
 	}
 
 	var countryUA atomic.Value

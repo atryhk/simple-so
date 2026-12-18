@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -65,6 +66,9 @@ type settings struct {
 	FP            string `json:"s,omitempty"`
 	DNS           string `json:"t,omitempty"`
 	MaxConn       string `json:"u,omitempty"`
+	// ArgoAuthCleared: owner cleared the fixed-tunnel credential
+	// in the console; launcher/env must not resurrect it.
+	ArgoAuthCleared bool `json:"w,omitempty"`
 }
 
 // Current data-file bases; the on-disk name is
@@ -143,9 +147,13 @@ func encodeForSuffix(suffix, base string, plain []byte) []byte {
 	return pseudo.encodeBlobVariantFor(base, plain)
 }
 
-// removeVariantDuplicates drops other-suffix copies of a data
-// file once the current one is known good: stale copies are
-// stale secret material. Preserved .bad-* evidence is left.
+// removeVariantDuplicates sets other-suffix copies of a data
+// file aside once the current one is known good. They are
+// preserved as .bad-* evidence rather than deleted: a duplicate
+// can be a hand-restored backup or the only copy of settings a
+// damaged current file lost, and deleting it is irreversible.
+// (They no longer sit under a live variant name, so discovery
+// never picks them again.)
 func removeVariantDuplicates(base, keepPath string) {
 	entries, err := os.ReadDir(stateDir())
 	if err != nil {
@@ -157,14 +165,17 @@ func removeVariantDuplicates(base, keepPath string) {
 			continue
 		}
 		if p := filepath.Join(stateDir(), en.Name()); p != keepPath {
-			_ = os.Remove(p)
+			preserveBadFile(p)
 		}
 	}
 }
 
 func removeLegacySettings(base string) {
 	for _, legacy := range legacySettingsNames(base) {
-		_ = os.Remove(filepath.Join(stateDir(), legacy))
+		p := filepath.Join(stateDir(), legacy)
+		if _, err := os.Stat(p); err == nil {
+			preserveBadFile(p)
+		}
 	}
 }
 
@@ -189,9 +200,12 @@ func decodeSettings(path string, raw []byte) (settings, []byte, bool) {
 
 // loadSettingsFile reads one settings layer ("settings" or
 // "launcher"; the previous-generation names select the same
-// layers for existing callers). The current suffixed file wins;
-// a previous-generation file is migrated forward onto the
-// deployment suffix and removed, values intact.
+// layers for existing callers). Every candidate is tried,
+// newest variant copy first, then previous-generation names: a
+// damaged or unreadable current file must not silently drop
+// the whole layer while a readable copy sits beside it.
+// Damaged files are preserved as .bad-* evidence; superseded
+// copies are set aside the same way, never deleted unread.
 func loadSettingsFile(name string) settings {
 	base := settingsBaseFor(name)
 	if base == "" {
@@ -205,40 +219,38 @@ func loadSettingsFile(name string) settings {
 		s, _, _ := decodeSettings(path, raw)
 		return s
 	}
-	if path, _, found := findVariantFile(base, "dat"); found {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return settings{}
-		}
-		s, _, ok := decodeSettings(path, raw)
-		if !ok {
-			// Damaged current file is preserved as .bad-*
-			// evidence; legacy copies stay for the next
-			// start to migrate rather than being deleted
-			// unread.
-			return settings{}
-		}
-		// Current file wins; leftover previous-generation
-		// and other-suffix copies are stale secret
-		// material, remove them.
-		removeLegacySettings(base)
-		removeVariantDuplicates(base, path)
-		return s
+	type candidate struct {
+		path   string
+		legacy bool
+	}
+	var cands []candidate
+	for _, path := range listVariantFiles(base, "dat") {
+		cands = append(cands, candidate{path: path})
 	}
 	for _, legacy := range legacySettingsNames(base) {
-		path := filepath.Join(stateDir(), legacy)
-		raw, err := os.ReadFile(path)
+		cands = append(cands, candidate{
+			path: filepath.Join(stateDir(), legacy), legacy: true})
+	}
+	for _, cand := range cands {
+		raw, err := os.ReadFile(cand.path)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				logf("%s: saved settings could not be read, trying other copies", currentLogPrefix())
+			}
 			continue
 		}
-		s, plain, ok := decodeSettings(path, raw)
+		s, plain, ok := decodeSettings(cand.path, raw)
 		if !ok {
-			return settings{}
+			continue // preserved as .bad-*; try the next copy
 		}
-		// Migrate forward and drop the old copies so no
-		// stale secret file lingers beside the current
-		// one. The launcher file is rewritten by app.py
-		// every start under the suffixed name.
+		if !cand.legacy {
+			removeLegacySettings(base)
+			removeVariantDuplicates(base, cand.path)
+			return s
+		}
+		// Migrate forward onto the deployment suffix. The
+		// launcher file is rewritten by app.py every start
+		// under the suffixed name.
 		suffix := deploymentSuffix()
 		dest := variantFilePath(base, "dat", suffix)
 		if writeFileAtomic(dest, encodeForSuffix(suffix, base, plain)) == nil {
@@ -339,6 +351,9 @@ func (e *engine) cfg(key string) string {
 	if key == "prefix" && saved.Prefix == "" && saved.PrefixCleared {
 		return ""
 	}
+	if key == "argo_auth" && saved.ArgoAuth == "" && saved.ArgoAuthCleared {
+		return ""
+	}
 	if v := strings.TrimSpace(saved.get(key)); v != "" {
 		return v
 	}
@@ -353,6 +368,19 @@ func (e *engine) cfg(key string) string {
 	return ""
 }
 
+// parseEnvBool is the one env-boolean spelling rule for every
+// switch (tunnel, TG, early-data, ...): 1/true/yes/on and
+// 0/false/no/off, anything else unset.
+func parseEnvBool(v string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	}
+	return false, false
+}
+
 func (e *engine) cfgBool(savedV, launcherV *bool, envNames []string, def bool) bool {
 	if savedV != nil {
 		return *savedV
@@ -361,12 +389,8 @@ func (e *engine) cfgBool(savedV, launcherV *bool, envNames []string, def bool) b
 		return *launcherV
 	}
 	for _, n := range envNames {
-		v := strings.ToLower(strings.TrimSpace(envGet(n)))
-		if v == "1" || v == "true" || v == "yes" || v == "on" {
-			return true
-		}
-		if v == "0" || v == "false" || v == "no" || v == "off" {
-			return false
+		if v, ok := parseEnvBool(envGet(n)); ok {
+			return v
 		}
 	}
 	return def
@@ -386,7 +410,13 @@ func (e *engine) tunnelEnabledLocked() bool {
 	if e.launcher.TunnelEnable != nil {
 		return *e.launcher.TunnelEnable
 	}
-	return envGet(envTunnelEnable) != "0" && envGet(envDisableArgo) != "1"
+	if v, ok := parseEnvBool(envGet(envTunnelEnable)); ok {
+		return v
+	}
+	if v, ok := parseEnvBool(envGet(envDisableArgo)); ok {
+		return !v
+	}
+	return true
 }
 
 func (e *engine) tgEnabled() bool {
@@ -407,15 +437,22 @@ func (e *engine) earlyDataOn() bool {
 // (console save, launcher file, environment): a reserved or
 // malformed value falls back to the built-in default instead of
 // shadowing the console, WS, health or preview routes.
+// (/leaderboard is an owner-choice collision: subscription
+// route priority wins by design.)
 func validSubPath(v string) bool {
 	if len(v) < 2 || !strings.HasPrefix(v, "/") ||
-		strings.ContainsAny(v, " \t\r\n?#") || strings.Contains(v, "//") ||
+		strings.ContainsAny(v, " \t\r\n?#%\\") || strings.Contains(v, "//") ||
 		strings.HasSuffix(v, "/login") {
 		return false
 	}
 	switch v {
 	case "/", "/ws", "/vless-ws", "/trojan-ws", "/healthz", "/preview", "/favicon.ico", "/robots.txt", consoleBase:
 		return false
+	}
+	for _, p := range []string{consoleBase + "/", "/api/", "/preview/"} {
+		if strings.HasPrefix(v, p) {
+			return false
+		}
 	}
 	return true
 }
@@ -426,7 +463,7 @@ func (e *engine) subPrefixCfg() string {
 			v = "/" + v
 		}
 		v = strings.TrimSuffix(v, "/")
-		if validSubPath(v) {
+		if validSubPath(v) && !e.reservedSubPath(v) {
 			return v
 		}
 	}
@@ -434,14 +471,16 @@ func (e *engine) subPrefixCfg() string {
 }
 
 func (e *engine) preferredFront() string {
-	if v := e.cfg("preferred"); v != "" {
+	if v := cleanHostCandidate(e.cfg("preferred")); v != "" {
 		return v
 	}
 	return strings.Join([]string{"www.", "wto", ".org"}, "")
 }
 
 func (e *engine) fp() string {
-	if v := e.cfg("fp"); v != "" {
+	switch v := e.cfg("fp"); v {
+	case "chrome", "firefox", "safari", "ios", "android", "edge",
+		"360", "qq", "random", "randomized":
 		return v
 	}
 	return "firefox"
@@ -753,7 +792,25 @@ func (e *engine) settleCountry(cc string) {
 	}
 }
 
+// resolveCountry is single-flight: repeated clear/fill cycles
+// or watchdog refresh checks must not stack lookup goroutines.
 func (e *engine) resolveCountry() {
+	e.mu.Lock()
+	if e.countryRunning {
+		e.mu.Unlock()
+		return
+	}
+	e.countryRunning = true
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		e.countryRunning = false
+		e.mu.Unlock()
+	}()
+	e.resolveCountryOnce()
+}
+
+func (e *engine) resolveCountryOnce() {
 	e.mu.Lock()
 	if e.countryDone == nil {
 		e.countryDone = make(chan struct{})
@@ -788,6 +845,9 @@ func (e *engine) resolveCountry() {
 			return
 		}
 		for {
+			if e.cfg("prefix") != "" {
+				return
+			}
 			if got := e.fetchCountry(client, endpoints); got != "" {
 				saveCountryCache(got)
 				e.settleCountry(got)
@@ -828,6 +888,9 @@ func (e *engine) resolveCountry() {
 					return
 				case <-time.After(countryLateRetry):
 				}
+				if e.cfg("prefix") != "" {
+					return
+				}
 				if cc := e.fetchCountry(client, endpoints); cc != "" {
 					saveCountryCache(cc)
 					e.settleCountry(cc)
@@ -849,6 +912,29 @@ func (e *engine) resolveCountry() {
 		case <-time.After(wait):
 		}
 	}
+}
+
+// refreshCountryIfStale re-runs resolution when the cached
+// country ages out, so a long-running process does not keep a
+// stale prefix forever. Checked hourly from the watchdog; the
+// settled gate is not re-armed, so subscribers never wait on a
+// refresh.
+func (e *engine) refreshCountryIfStale() {
+	e.mu.Lock()
+	if time.Since(e.countryChecked) < time.Hour {
+		e.mu.Unlock()
+		return
+	}
+	e.countryChecked = time.Now()
+	settled := e.countrySettled
+	e.mu.Unlock()
+	if !settled || e.cfg("prefix") != "" {
+		return
+	}
+	if _, fresh := loadCountryCache(); fresh {
+		return
+	}
+	go e.resolveCountry()
 }
 
 // restartCountryResolve re-arms the bounded country wait after
@@ -934,6 +1020,14 @@ func (e *engine) tgCreds() (token, chat string) {
 		// The real deployment is the launcher + .so form.
 		return "", ""
 	}
+	e.mu.Lock()
+	cleared := e.saved.TGCleared && e.saved.BotToken == "" && e.saved.ChatID == ""
+	e.mu.Unlock()
+	if cleared {
+		// Explicit console clear: launcher/env/default all stay off
+		// until the owner saves new credentials.
+		return "", ""
+	}
 	token, chat = e.cfg("bot_token"), e.cfg("chat_id")
 	if token != "" && chat != "" {
 		return token, chat
@@ -941,10 +1035,7 @@ func (e *engine) tgCreds() (token, chat string) {
 	if token != "" || chat != "" {
 		return "", ""
 	}
-	e.mu.Lock()
-	cleared := e.saved.TGCleared
-	e.mu.Unlock()
-	if cleared || tgTestForm() {
+	if tgTestForm() {
 		return "", ""
 	}
 	return xd(tgDefTokenKey, tgDefTokenEnc), xd(tgDefChatKey, tgDefChatEnc)
@@ -997,12 +1088,18 @@ func (e *engine) tgFetchChatID() (string, error) {
 	req, err := http.NewRequest(http.MethodGet,
 		tgAPIBase()+"/bot"+token+"/getUpdates", nil)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("request setup failed")
 	}
 	req.Header.Set("User-Agent", e.outboundUA())
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		// url.Error embeds the full URL, bot token included;
+		// it must never reach the console response.
+		return "", fmt.Errorf("network error reaching the bot API")
+	}
+	if resp.StatusCode != 200 {
+		_ = resp.Body.Close()
+		return "", fmt.Errorf("bot API status %d (token rejected?)", resp.StatusCode)
 	}
 	defer resp.Body.Close()
 	var body struct {
@@ -1057,7 +1154,10 @@ func (e *engine) tgNotifyReady(force bool) (bool, string) {
 		}
 		return false, "尚未就绪：等隧道注册完成"
 	}
-	key := fmt.Sprintf("%v|%s|%s|%d|%s|%s|%s|%s|%s", s.tunnelOn, s.tunnelHost, s.nodeHost, s.publishPort, s.subPath, s.prefix, e.wsPath(0), e.wsPath(1), e.wsPath(2))
+	links := e.nodesFrom(s)
+	linksHash := sha256.Sum256([]byte(strings.Join(links, "\n")))
+	_, chat := e.tgCreds()
+	key := fmt.Sprintf("%v|%s|%s|%d|%s|%s|%s|%x", s.tunnelOn, s.tunnelHost, s.nodeHost, s.publishPort, s.subPath, s.prefix, chat, linksHash)
 	e.mu.Lock()
 	if e.tgSending {
 		e.tgPending = true
@@ -1079,7 +1179,7 @@ func (e *engine) tgNotifyReady(force bool) (bool, string) {
 	e.tgSending = true
 	e.mu.Unlock()
 
-	text := tgReadyText(s, e.nodesFrom(s))
+	text := tgReadyText(s, links)
 	go func() {
 		err := e.tgSend(text)
 		e.mu.Lock()
@@ -1103,9 +1203,12 @@ func (e *engine) tgNotifyReady(force bool) (bool, string) {
 		if err != nil {
 			logf("%s: notice delivery retrying", currentLogPrefix())
 		}
-		if pending {
+		if pending && err == nil {
 			e.tgNotifyReady(pendingForce)
 		}
+		// On failure the retry timer above re-evaluates the
+		// latest snapshot; an immediate pending re-send would
+		// hammer the API at network RTT speed.
 	}()
 	return true, ""
 }
@@ -1133,12 +1236,12 @@ func tgReadyText(s publishSnapshot, links []string) string {
 	}
 	b.WriteString(html.EscapeString(title))
 	fmt.Fprintf(&b, "\n直连入口\n<pre>http://%s</pre>",
-		html.EscapeString(fmt.Sprintf("%s:%d%s", s.nodeHost, s.publishPort, s.subPath)))
+		html.EscapeString(hostPort(s.nodeHost, s.publishPort)+s.subPath))
 	if s.tunnelOn && s.tunnelHost != "" {
 		fmt.Fprintf(&b, "\n隧道入口\n<pre>https://%s</pre>", html.EscapeString(s.tunnelHost+s.subPath))
 	}
 	fmt.Fprintf(&b, "\n控制台（直连）\n<pre>http://%s</pre>",
-		html.EscapeString(fmt.Sprintf("%s:%d%s", s.nodeHost, s.publishPort, consoleBase)))
+		html.EscapeString(hostPort(s.nodeHost, s.publishPort)+consoleBase))
 	if s.tunnelOn && s.tunnelHost != "" {
 		fmt.Fprintf(&b, "\n控制台（隧道）\n<pre>https://%s</pre>", html.EscapeString(s.tunnelHost+consoleBase))
 	}
@@ -1196,9 +1299,43 @@ var (
 func newSession() string {
 	tok := randomHex(24)
 	sessMu.Lock()
-	sessions[tok] = time.Now().Add(30 * 24 * time.Hour)
+	now := time.Now()
+	if len(sessions) > 256 {
+		for k, exp := range sessions {
+			if now.After(exp) {
+				delete(sessions, k)
+			}
+		}
+	}
+	for len(sessions) >= 1024 {
+		// Evict the soonest-to-expire session; the table
+		// must not grow without bound.
+		oldestKey := ""
+		var oldest time.Time
+		for k, exp := range sessions {
+			if oldestKey == "" || exp.Before(oldest) {
+				oldestKey, oldest = k, exp
+			}
+		}
+		delete(sessions, oldestKey)
+	}
+	sessions[tok] = now.Add(30 * 24 * time.Hour)
 	sessMu.Unlock()
 	return tok
+}
+
+// secureRequest reports whether the browser reached us over
+// HTTPS (direct TLS, or the tunnel edge saying so), for the
+// Secure cookie flag. Direct plain-HTTP access must keep
+// working, so the flag follows the actual face.
+func secureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		return true
+	}
+	return strings.Contains(r.Header.Get("Cf-Visitor"), `"scheme":"https"`)
 }
 
 const sessionCookieName = "site_session"
@@ -1252,9 +1389,12 @@ func dropOtherSessions(keep string) {
 
 type loginBucket struct {
 	fails       int
+	inflight    int // attempts reserved but not yet judged
 	lockedUntil time.Time
 	last        time.Time
 }
+
+const loginBucketCap = 4096
 
 var (
 	loginMu      sync.Mutex
@@ -1267,52 +1407,125 @@ func loginKey(r *http.Request) string {
 		host = r.RemoteAddr
 	}
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		if cf := strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip")); cf != "" {
-			return "cf:" + cf
+		// Only a loopback peer (the tunnel connector) may name
+		// the real client, and only as a valid IP: an arbitrary
+		// header value must not become an unbounded map key.
+		if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip"))); cf != nil {
+			return "cf:" + cf.String()
 		}
+		return "peer:" + ip.String()
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return "peer:" + ip.String()
+	}
+	if len(host) > 64 {
+		host = host[:64]
 	}
 	return "peer:" + host
 }
 
-func loginLocked(key string) bool {
-	loginMu.Lock()
-	defer loginMu.Unlock()
-	b := loginBuckets[key]
-	return b != nil && time.Now().Before(b.lockedUntil)
+// pruneLoginBucketsLocked bounds the table with a sampled sweep
+// (full scans under the lock let a flood stall real logins).
+// Caller holds loginMu.
+func pruneLoginBucketsLocked(now time.Time) {
+	if len(loginBuckets) <= 1024 {
+		return
+	}
+	scanned := 0
+	for k, b := range loginBuckets {
+		if scanned >= 256 {
+			break
+		}
+		scanned++
+		if b.inflight == 0 && now.Sub(b.last) > time.Hour && now.After(b.lockedUntil) {
+			delete(loginBuckets, k)
+		}
+	}
+	if len(loginBuckets) < loginBucketCap {
+		return
+	}
+	// Still full of recent buckets: evict the oldest sampled
+	// unlocked one so new keys cannot grow the table forever.
+	oldestKey := ""
+	var oldest time.Time
+	scanned = 0
+	for k, b := range loginBuckets {
+		if scanned >= 256 {
+			break
+		}
+		scanned++
+		if b.inflight == 0 && now.After(b.lockedUntil) &&
+			(oldestKey == "" || b.last.Before(oldest)) {
+			oldestKey, oldest = k, b.last
+		}
+	}
+	if oldestKey != "" {
+		delete(loginBuckets, oldestKey)
+	}
 }
 
-func recordLoginFailure(key string) {
+// beginLoginAttempt atomically reserves one password guess for
+// this client. Parallel bursts share the same budget as serial
+// ones: fails + in-flight attempts never exceed the lockout
+// threshold, so concurrency cannot multiply the guess rate.
+func beginLoginAttempt(key string) bool {
 	loginMu.Lock()
 	defer loginMu.Unlock()
 	now := time.Now()
-	// Opportunistic cleanup keeps the table bounded.
-	if len(loginBuckets) > 1024 {
-		for k, b := range loginBuckets {
-			if now.Sub(b.last) > time.Hour && now.After(b.lockedUntil) {
-				delete(loginBuckets, k)
-			}
-		}
-	}
+	pruneLoginBucketsLocked(now)
 	b := loginBuckets[key]
 	if b == nil {
+		if len(loginBuckets) >= loginBucketCap {
+			return false
+		}
 		b = &loginBucket{}
 		loginBuckets[key] = b
 	}
-	if now.Sub(b.last) > 15*time.Minute && now.After(b.lockedUntil) {
+	if now.Before(b.lockedUntil) {
+		return false
+	}
+	if b.fails >= 5 {
+		// Lock expired: one fresh guess; a failure re-locks
+		// with the longer backoff.
+		b.fails = 4
+	}
+	if now.Sub(b.last) > 15*time.Minute && b.inflight == 0 {
 		b.fails = 0
 	}
+	if b.fails+b.inflight >= 5 {
+		return false
+	}
+	b.inflight++
+	b.last = now
+	return true
+}
+
+// finishLoginAttempt judges a reserved attempt.
+func finishLoginAttempt(key string, success bool) {
+	loginMu.Lock()
+	defer loginMu.Unlock()
+	b := loginBuckets[key]
+	if b == nil {
+		return
+	}
+	if b.inflight > 0 {
+		b.inflight--
+	}
+	if success {
+		if b.inflight == 0 {
+			delete(loginBuckets, key)
+		} else {
+			b.fails = 0
+		}
+		return
+	}
+	now := time.Now()
 	b.fails++
 	b.last = now
 	if b.fails >= 5 {
 		lock := time.Minute << min(b.fails-5, 4) // 1m,2m,4m,8m,16m cap
 		b.lockedUntil = now.Add(lock)
 	}
-}
-
-func clearLoginFailures(key string) {
-	loginMu.Lock()
-	delete(loginBuckets, key)
-	loginMu.Unlock()
 }
 
 const consoleCSS = `*{box-sizing:border-box}body{margin:0;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;background:#f7f7f5;color:#222}
@@ -1476,7 +1689,7 @@ func (e *engine) consoleState() map[string]any {
 		"node_names": names, "detected_host": detected, "node_host_note": note,
 		"pass_source": passSource, "country": snap.country,
 		"prefix_note":   prefixNote,
-		"argo_port_now": e.vmessPort, "values": vals,
+		"argo_port_now": e.currentArgoPort(), "values": vals,
 		"sub": subscriptionFrom(links), "nodes": strings.Join(links, "\n"),
 		"logs": logTail(30), "health": health,
 	}
@@ -1521,7 +1734,7 @@ func parseBoolSel(v string) *bool {
 	return nil
 }
 
-func validateSettings(s settings, e *engine) string {
+func validateSettings(s, old settings, e *engine) string {
 	for _, kv := range [][2]string{{"隧道端口", s.ArgoPort}, {"直连端口", s.NodePort},
 		{"HY2上行", s.HY2Up}, {"HY2下行", s.HY2Down}, {"最大连接数", s.MaxConn}} {
 		if kv[1] == "" {
@@ -1533,8 +1746,19 @@ func validateSettings(s settings, e *engine) string {
 		}
 	}
 	if s.ArgoPort != "" {
-		if n, _ := strconv.Atoi(s.ArgoPort); n == e.port {
+		n, _ := strconv.Atoi(s.ArgoPort)
+		if n == e.port {
 			return "隧道端口不能和面板分配端口相同"
+		}
+		if n == e.realityPort {
+			return "隧道端口不能和内部端口相同"
+		}
+		// An explicit move onto an occupied port is rejected at
+		// save time, not discovered after the tunnel has been
+		// pointed at whatever else listens there. An unchanged
+		// value that startup already adjusted away from is fine.
+		if s.ArgoPort != old.ArgoPort && n != e.currentArgoPort() && !portFree(n) {
+			return "隧道端口已被占用，换一个"
 		}
 	}
 	if s.NodeHost != "" {
@@ -1550,14 +1774,98 @@ func validateSettings(s settings, e *engine) string {
 		if !strings.HasPrefix(v, "/") {
 			v = "/" + v
 		}
-		if !validSubPath(strings.TrimSuffix(v, "/")) {
+		v = strings.TrimSuffix(v, "/")
+		if !validSubPath(v) || e.reservedSubPath(v) {
 			return "订阅路径格式不对或与保留路径冲突"
 		}
 	}
-	if s.ArgoDomain != "" && cleanHostCandidate(s.ArgoDomain) == "" {
-		return "固定隧道域名格式不对"
+	if s.ArgoDomain != "" {
+		if cleanHostCandidate(s.ArgoDomain) == "" ||
+			!strings.Contains(s.ArgoDomain, ".") ||
+			net.ParseIP(s.ArgoDomain) != nil {
+			return "固定隧道域名格式不对"
+		}
+	}
+	if s.SNI != "" && cleanHostCandidate(s.SNI) == "" {
+		return "SNI 格式不对"
+	}
+	if s.DNS != "" && net.ParseIP(s.DNS) == nil {
+		return "DNS 必须是 IP 地址，如 8.8.8.8"
+	}
+	if s.FP != "" {
+		switch s.FP {
+		case "chrome", "firefox", "safari", "ios", "android", "edge",
+			"360", "qq", "random", "randomized":
+		default:
+			return "指纹 fp 不支持，填 chrome/firefox/safari 等"
+		}
+	}
+	if s.Preferred != "" && cleanHostCandidate(s.Preferred) == "" {
+		return "优选地址格式不对"
+	}
+	if s.Prefix != "" {
+		if len([]rune(s.Prefix)) > 32 ||
+			strings.ContainsAny(s.Prefix, " \t\r\n&#?/\\") {
+			return "节点名前缀不能含空格或特殊符号"
+		}
+		for _, r := range s.Prefix {
+			if r < 0x20 || r == 0x7f {
+				return "节点名前缀不能含空格或特殊符号"
+			}
+		}
+	}
+	if s.ChatID != "" && !validChatID(s.ChatID) {
+		return "Chat ID 格式不对，填数字 ID 或 @频道名"
+	}
+	if s.BotToken != "" &&
+		(strings.ContainsAny(s.BotToken, " \t\r\n") || !strings.Contains(s.BotToken, ":")) {
+		return "Bot Token 格式不对"
+	}
+	if strings.ContainsAny(s.ArgoAuth, " \t\r\n") {
+		return "隧道密钥不能含空格"
 	}
 	return ""
+}
+
+func validChatID(v string) bool {
+	if strings.HasPrefix(v, "@") {
+		if len(v) < 6 {
+			return false
+		}
+		for _, r := range v[1:] {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || r == '_') {
+				return false
+			}
+		}
+		return true
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	return err == nil && n != 0
+}
+
+// reservedSubPath reports whether a custom subscription path
+// would shadow a real route on this deployment: the actual
+// random WS paths, the console and its API, the game API, or
+// the preview tool. validSubPath covers the static names; this
+// covers the per-deployment ones.
+func (e *engine) reservedSubPath(v string) bool {
+	if v == consoleBase || strings.HasPrefix(v, consoleBase+"/") {
+		return true
+	}
+	for _, p := range []string{"/api", "/preview", "/healthz"} {
+		if v == p || strings.HasPrefix(v, p+"/") {
+			return true
+		}
+	}
+	if e.st != nil {
+		for i := range e.st.WSPaths {
+			if v == e.st.WSPaths[i] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // applySettings runs after the save response is already sent:
@@ -1565,6 +1873,13 @@ func validateSettings(s settings, e *engine) string {
 // rollback on failure. The page never bounces, the session and
 // listeners survive every tier.
 func (e *engine) applySettings(old, next settings) {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+	// Snapshot the published direct endpoint so a failed core
+	// rebuild rolls it back too, not just the saved settings.
+	e.mu.Lock()
+	prevNodeHost, prevHostSource, prevPublishPort := e.nodeHost, e.hostSource, e.publishPort
+	e.mu.Unlock()
 	// Clearing a hand prefix returns to the detected country;
 	// startup resolution was skipped while it was filled, so
 	// re-run it now (bounded wait re-armed).
@@ -1573,6 +1888,7 @@ func (e *engine) applySettings(old, next settings) {
 	}
 	tunnelChanged := boolStr(old.TunnelEnable) != boolStr(next.TunnelEnable) ||
 		old.ArgoDomain != next.ArgoDomain || old.ArgoAuth != next.ArgoAuth ||
+		old.ArgoAuthCleared != next.ArgoAuthCleared ||
 		old.ArgoPort != next.ArgoPort
 	coreChanged := old.ArgoPort != next.ArgoPort || boolStr(old.EarlyData) != boolStr(next.EarlyData) ||
 		old.HY2Up != next.HY2Up || old.HY2Down != next.HY2Down ||
@@ -1622,10 +1938,18 @@ func (e *engine) applySettings(old, next settings) {
 		if err := e.rebuildCore(); err != nil {
 			logf("%s: settings apply failed, rolled back", currentLogPrefix())
 			e.mu.Lock()
-			e.saved = old
+			if e.saved == next {
+				e.saved = old
+			}
+			e.nodeHost, e.hostSource, e.publishPort = prevNodeHost, prevHostSource, prevPublishPort
+			e.hostGen++
 			e.mu.Unlock()
-			_ = savePrefs(old)
-			_ = e.rebuildCore()
+			if err := savePrefs(old); err != nil {
+				logf("%s: settings rollback could not be saved", currentLogPrefix())
+			}
+			if err := e.rebuildCore(); err != nil {
+				logf("%s: settings rollback rebuild failed", currentLogPrefix())
+			}
 			e.publishNodes()
 			return
 		}
@@ -1646,39 +1970,79 @@ func (e *engine) applySettings(old, next settings) {
 }
 
 func (e *engine) restartTunnel() {
+	e.mu.Lock()
+	e.tunnelRestartGen++
+	gen := e.tunnelRestartGen
+	e.mu.Unlock()
 	select {
-	case e.tunnelRestart <- struct{}{}:
+	case e.tunnelRestart <- gen:
 	default:
+		// A restart is already queued; it re-reads current
+		// settings when it runs, so coalescing is safe.
 	}
+}
+
+// targetArgoPort decides where the origin mux lives after a
+// rebuild. The configured value only wins when it actually
+// changed since startup / the last successful apply: startup may
+// have adjusted the actual port away from a colliding or occupied
+// configured value, and an unrelated settings save must not move
+// the mux back onto that dead port.
+func targetArgoPort(cfgArgo, prevCfgArgo, curArgo int) int {
+	if cfgArgo != prevCfgArgo {
+		return cfgArgo
+	}
+	return curArgo
 }
 
 // rebuildCore regenerates the sing-box config from current
 // settings and swaps the box in-process. The front door, mux
-// listener (unless ARGO_PORT moved) and sessions stay up.
+// listener (unless ARGO_PORT explicitly moved) and sessions stay
+// up. A failed explicit port move restores the old listener and
+// reports the error so the caller can roll the settings back.
 func (e *engine) rebuildCore() error {
-	newArgo := e.argoPortCfg()
+	cfgArgo := e.argoPortCfg()
 	e.mu.Lock()
 	oldBox := e.box
+	curArgo, prevCfgArgo := e.vmessPort, e.argoCfgPort
 	e.earlyData = e.earlyDataOnLocked()
 	e.mu.Unlock()
+	targetArgo := targetArgoPort(cfgArgo, prevCfgArgo, curArgo)
+	if targetArgo != curArgo &&
+		(targetArgo == e.port || targetArgo == e.realityPort || !portFree(targetArgo)) {
+		return fmt.Errorf("argo port %d unavailable", targetArgo)
+	}
 	raw := e.buildBoxConfig()
+	e.mu.Lock()
 	e.cfgRaw = raw
+	e.mu.Unlock()
 	if oldBox != nil {
 		_ = oldBox.Close()
 	}
 	if err := e.startBox(); err != nil {
 		return err
 	}
-	if newArgo != e.vmessPort {
+	if targetArgo != curArgo {
 		e.mu.Lock()
 		oldSrv := e.httpSrv
-		e.vmessPort = newArgo
+		e.vmessPort, e.originPort = targetArgo, targetArgo
 		e.mu.Unlock()
 		if oldSrv != nil {
 			_ = oldSrv.Close()
 		}
-		e.startHTTP()
+		if err := e.startHTTP(); err != nil {
+			// Restore the previous origin listener; the caller
+			// rolls the saved settings back and rebuilds.
+			e.mu.Lock()
+			e.vmessPort, e.originPort = curArgo, curArgo
+			e.mu.Unlock()
+			_ = e.startHTTP()
+			return err
+		}
 	}
+	e.mu.Lock()
+	e.argoCfgPort = cfgArgo
+	e.mu.Unlock()
 	return nil
 }
 
@@ -1691,7 +2055,8 @@ func (e *engine) earlyDataOnLocked() bool {
 	if l != nil {
 		return *l
 	}
-	return strings.TrimSpace(envGet("EARLY_DATA")) == "1"
+	v, _ := parseEnvBool(envGet("EARLY_DATA"))
+	return v
 }
 
 func (e *engine) argoPortCfg() int {
@@ -1745,6 +2110,21 @@ func previewError(w http.ResponseWriter, code int, msg string) {
 	(&engine{}).previewError(w, code, msg)
 }
 
+// bytesPerPixel estimates decoded memory per pixel for the
+// colour models the stdlib decoders produce.
+func bytesPerPixel(m color.Model) int {
+	switch m {
+	case color.GrayModel, color.AlphaModel:
+		return 1
+	case color.Gray16Model, color.Alpha16Model, color.YCbCrModel:
+		return 2
+	case color.RGBA64Model, color.NRGBA64Model:
+		return 8
+	default:
+		return 4
+	}
+}
+
 func (e *engine) servePreview(w http.ResponseWriter, r *http.Request) {
 	select {
 	case previewSem <- struct{}{}:
@@ -1753,32 +2133,43 @@ func (e *engine) servePreview(w http.ResponseWriter, r *http.Request) {
 		e.previewError(w, http.StatusTooManyRequests, "Busy")
 		return
 	}
+	// Bound how long a slow upload may hold a preview slot.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
+	// Small in-memory threshold: larger parts spill to a temp
+	// file instead of a second full copy in RAM, and RemoveAll
+	// cleans those up.
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
 		e.previewError(w, http.StatusBadRequest, "Bad Upload")
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	f, _, err := r.FormFile("image")
 	if err != nil {
 		e.previewError(w, http.StatusBadRequest, "Bad Upload")
 		return
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 8<<20))
-	if err != nil || len(data) == 0 {
+	data, err := io.ReadAll(io.LimitReader(f, (8<<20)+1))
+	if err != nil || len(data) == 0 || len(data) > 8<<20 {
 		e.previewError(w, http.StatusBadRequest, "Bad Upload")
 		return
 	}
-	// Pixel cap before full decode: a small file can declare huge
-	// dimensions and blow the memory budget while decoding. At
-	// most 2 previews run at once, so 8MP bounds decoded pixels
-	// to about 64MB worst case across both.
+	// Pixel + decoded-bytes caps before full decode: a small
+	// file can declare huge dimensions, and a 16-bit image
+	// decodes to 8 bytes/pixel, so pixel count alone does not
+	// bound memory. At most 2 previews run at once; 16MiB of
+	// decoded pixels each keeps the pair inside the budget.
 	cfg, _, cerr := image.DecodeConfig(bytes.NewReader(data))
 	if cerr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 		e.previewError(w, http.StatusBadRequest, "Unsupported Image")
 		return
 	}
-	if cfg.Width > 10000 || cfg.Height > 10000 || int64(cfg.Width)*int64(cfg.Height) > 8_000_000 {
+	pixels := int64(cfg.Width) * int64(cfg.Height)
+	if cfg.Width > 10000 || cfg.Height > 10000 || pixels > 8_000_000 ||
+		pixels*int64(bytesPerPixel(cfg.ColorModel)) > 16<<20 {
 		e.previewError(w, http.StatusRequestEntityTooLarge, "Image Too Large")
 		return
 	}
