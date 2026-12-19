@@ -1752,14 +1752,19 @@ func parseBoolSel(v string) *bool {
 }
 
 func validateSettings(s, old settings, e *engine) string {
-	for _, kv := range [][2]string{{"隧道端口", s.ArgoPort}, {"直连端口", s.NodePort},
-		{"HY2客户端上行", s.HY2Up}, {"HY2客户端下行", s.HY2Down}, {"最大连接数", s.MaxConn}} {
-		if kv[1] == "" {
+	// HY2 bandwidth sides accept 0 = off (placeholder promise);
+	// ports and max_conn start at 1.
+	for _, kv := range []struct {
+		name, val string
+		min       int
+	}{{"隧道端口", s.ArgoPort, 1}, {"直连端口", s.NodePort, 1},
+		{"HY2客户端上行", s.HY2Up, 0}, {"HY2客户端下行", s.HY2Down, 0}, {"最大连接数", s.MaxConn, 1}} {
+		if kv.val == "" {
 			continue
 		}
-		n, err := strconv.Atoi(kv[1])
-		if err != nil || n < 1 || n > 65535 {
-			return kv[0] + " 必须是 1-65535 的数字"
+		n, err := strconv.Atoi(kv.val)
+		if err != nil || n < kv.min || n > 65535 {
+			return kv.name + " 必须是 " + strconv.Itoa(kv.min) + "-65535 的数字"
 		}
 	}
 	if s.ArgoPort != "" {

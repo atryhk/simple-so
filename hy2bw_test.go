@@ -119,3 +119,17 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 		t.Fatalf("env 150/100 must ship up150/down100: %s", got)
 	}
 }
+
+// Console save path must accept 0 = off for HY2 sides (the
+// placeholder promises it) while ports still reject 0.
+func TestHY2ZeroValidates(t *testing.T) {
+	e := testEngine()
+	s := settings{HY2Up: "0", HY2Down: "0"}
+	if msg := validateSettings(s, settings{}, e); msg != "" {
+		t.Fatalf("HY2 0/0 must validate, got %q", msg)
+	}
+	s = settings{ArgoPort: "0"}
+	if msg := validateSettings(s, settings{}, e); msg == "" {
+		t.Fatal("port 0 must still be rejected")
+	}
+}
