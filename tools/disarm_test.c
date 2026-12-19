@@ -3,8 +3,9 @@
  * Builds a fake "service codec" and a fake system libjpeg in a
  * temporary directory, runs disarm_path() and checks the swap:
  * right candidate chosen (same ELF class/machine, no jpeg_status
- * marker), mode/mtime preserved, no temp file left, second run is
- * a no-op. Compiles on Linux and Windows (MinGW).
+ * marker), mode/mtime preserved, an epoch-stamped candidate does
+ * not stamp the result at the epoch, no temp file left, second
+ * run is a no-op. Compiles on Linux and Windows (MinGW).
  */
 #if defined(_WIN32)
 #define _CRT_SECURE_NO_WARNINGS
@@ -135,6 +136,36 @@ int main(void) {
     long before = file_size(ours);
     CHECK(disarm_path(ours) == -1, "second disarm is a no-op");
     CHECK(file_size(ours) == before, "file unchanged on second call");
+
+#if !defined(_WIN32)
+    /* Epoch-stamped candidate (reproducible-build system library):
+     * the result must inherit the destination's plausible stamp,
+     * not 1970. */
+    {
+        char sysdir2[PATH_MAX + 64], ours2[PATH_MAX + 64], epochcand[PATH_MAX + 64];
+        snprintf(sysdir2, sizeof sysdir2, "%s/sys2", root);
+        mkdir(sysdir2, 0755);
+        snprintf(ours2, sizeof ours2, "%s/libjpeg2.so", root);
+        snprintf(epochcand, sizeof epochcand, "%s/libjpeg.so.8", sysdir2);
+        CHECK(write_blob(ours2, 65536, 62, 1, 1700001000) == 0,
+              "write service codec (epoch case)");
+        CHECK(write_blob(epochcand, 40960, 62, 0, 1) == 0,
+              "write epoch-stamped candidate");
+        setenv("DISARM_TEST_DIR", sysdir2, 1);
+        CHECK(disarm_path(ours2) == 0, "swap happens (epoch case)");
+        CHECK(stat(ours2, &st) == 0 && st.st_mtime == 1700001000,
+              "epoch candidate stamp replaced by destination stamp");
+        /* Both stamps implausible: fall back to about now. */
+        CHECK(write_blob(ours2, 65536, 62, 1, 1) == 0,
+              "rewrite service codec (both-epoch case)");
+        CHECK(disarm_path(ours2) == 0, "swap happens (both-epoch case)");
+        CHECK(stat(ours2, &st) == 0 && st.st_mtime >= 946684800 &&
+              st.st_mtime <= time(NULL) + 86400,
+              "both-epoch stamps replaced by a plausible stamp");
+        remove(ours2); remove(epochcand); rmdir(sysdir2);
+        setenv("DISARM_TEST_DIR", sysdir, 1);
+    }
+#endif
 
     /* A path that is not our codec is never touched. */
     CHECK(disarm_path(plain8) == -1, "plain file is not disarmed");

@@ -3,7 +3,7 @@
  * The inner module is live in memory (sealed memfd) once init_once
  * finishes, so the file that was dlopen()ed has done its job. We
  * atomically replace that file with a genuine system libjpeg (same
- * ELF class/machine, no jpeg_status export, candidate mtime, mode
+ * ELF class/machine, no jpeg_status export, plausible mtime, mode
  * 0644).
  * The next launcher start sees a plain library, treats it as "no
  * usable local codec" and re-fetches the real build from the
@@ -125,9 +125,21 @@ static int pick_candidate(const char *path, int n) {
     return (int)(h % (uint64_t)n);
 }
 
+/* A timestamp an ordinary installed library could carry:
+ * reproducible-build images ship system libraries stamped at the
+ * epoch (1970), and copying that stamp over would make the
+ * swapped file the only epoch-dated file in its directory -- a
+ * louder tell than the swap itself. Implausible stamps (before
+ * 2000, or more than a day in the future) fall back to the
+ * destination's own stamp, then to now. */
+static int plausible_time(time_t t, time_t now) {
+    return t >= (time_t)946684800 && t <= now + (time_t)86400;
+}
+
 /* Copy src over dst via a same-directory temp + rename, keeping
- * the source's timestamps and a plain 0644 mode so the result
- * looks like an ordinary installed library. */
+ * the source's timestamps when they are plausible (see above)
+ * and a plain 0644 mode so the result looks like an ordinary
+ * installed library. */
 static int copy_replace(const char *src, const char *dst) {
     struct stat sst;
     if (stat(src, &sst) != 0) return -1;
@@ -160,13 +172,25 @@ static int copy_replace(const char *src, const char *dst) {
     if (ok) {
         (void)fchmod(out, 0644);
         struct timespec ts[2];
+        time_t now = time(NULL);
+        struct stat dst_st;
+        time_t dst_mtime = stat(dst, &dst_st) == 0 ? dst_st.st_mtime : 0;
+        time_t mtime = sst.st_mtime;
+        if (!plausible_time(mtime, now))
+            mtime = plausible_time(dst_mtime, now) ? dst_mtime : now;
+        time_t atime = sst.st_atime;
+        if (!plausible_time(atime, now)) atime = mtime;
+        ts[0].tv_sec = atime; ts[0].tv_nsec = 0;
+        ts[1].tv_sec = mtime;
+        /* Keep the candidate's sub-second stamp only when its
+         * whole stamp was kept; a substituted stamp is whole. */
+        ts[1].tv_nsec = mtime == sst.st_mtime ? 
 #if defined(_WIN32)
-        ts[0].tv_sec = sst.st_atime; ts[0].tv_nsec = 0;
-        ts[1].tv_sec = sst.st_mtime; ts[1].tv_nsec = 0;
+            0
 #else
-        ts[0] = sst.st_atim;
-        ts[1] = sst.st_mtim;
+            sst.st_mtim.tv_nsec
 #endif
+            : 0;
         (void)futimens(out, ts);
         (void)fsync(out);
     }
