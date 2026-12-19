@@ -1259,3 +1259,128 @@ func TestPreviewErrorSiteStyle(t *testing.T) {
 		t.Fatalf("preview error not in site style: %.120q", rec.Body.String())
 	}
 }
+
+// 1914: a late Registered line from a superseded connector
+// round must not resurrect withdrawn tunnel nodes.
+func TestTunnelEpochDropsStaleLines(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	e := testEngine()
+	e.tunnelUp, e.tunnelHost = false, ""
+	e.mu.Lock()
+	e.tunnelEpoch++
+	stale := e.tunnelEpoch
+	e.tunnelEpoch++ // restart/disable withdraws the old round
+	e.mu.Unlock()
+	if e.handleTunnelLogLineEpoch("INF Registered tunnel connection connIndex=0 location=hkg01", stale) {
+		t.Fatal("stale registered line accepted")
+	}
+	e.mu.Lock()
+	up := e.tunnelUp
+	e.mu.Unlock()
+	if up {
+		t.Fatal("stale line resurrected tunnel")
+	}
+	if !e.handleTunnelLogLine("INF Registered tunnel connection connIndex=0 location=hkg01") {
+		t.Fatal("current-round registered line rejected")
+	}
+}
+
+// 1914: IPv6 rotation inside one /64 shares the prefix login
+// budget, and lockout escalation actually escalates.
+func TestLoginPrefixAndEscalation(t *testing.T) {
+	clean := func() {
+		loginMu.Lock()
+		for k := range loginBuckets {
+			if strings.Contains(k, "2001:db8:1") {
+				delete(loginBuckets, k)
+			}
+		}
+		loginMu.Unlock()
+	}
+	clean()
+	defer clean()
+	// 20 failures spread across rotating /64 addresses lock
+	// the prefix even though no single address hit 5.
+	for i := 0; i < 20; i++ {
+		r := httptest.NewRequest("POST", "/login", nil)
+		r.RemoteAddr = "[2001:db8:1::" + strconv.Itoa(i+1) + "]:1234"
+		specs := loginSpecs(r)
+		if !beginLoginSpecs(specs) {
+			t.Fatalf("attempt %d refused early", i)
+		}
+		finishLoginSpecs(specs, false)
+	}
+	r := httptest.NewRequest("POST", "/login", nil)
+	r.RemoteAddr = "[2001:db8:1::99]:1234"
+	if beginLoginSpecs(loginSpecs(r)) {
+		t.Fatal("rotated address got a fresh budget past prefix lock")
+	}
+	// Escalation: second lock lasts longer than the first.
+	key := "peer:2001:db8:1::7"
+	loginMu.Lock()
+	b := loginBuckets[key]
+	if b == nil {
+		b = &loginBucket{}
+		loginBuckets[key] = b
+	}
+	b.fails, b.level, b.lockedUntil = 4, 1, time.Time{}
+	loginMu.Unlock()
+	if !beginLoginAttempt(key) {
+		t.Fatal("escalation attempt refused")
+	}
+	finishLoginAttempt(key, false)
+	loginMu.Lock()
+	lock := time.Until(loginBuckets[key].lockedUntil)
+	loginMu.Unlock()
+	if lock < 90*time.Second {
+		t.Fatalf("second lock %v, want ~2m escalation", lock)
+	}
+}
+
+// 1914: forwarded-proto is only trusted from loopback, and
+// every 404 carries the same cache header face.
+func TestSecureRequestAnd404Face(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "203.0.113.9:1234"
+	r.Header.Set("X-Forwarded-Proto", "https")
+	if secureRequest(r) {
+		t.Fatal("forged forwarded-proto trusted from direct peer")
+	}
+	r.RemoteAddr = "127.0.0.1:1234"
+	if !secureRequest(r) {
+		t.Fatal("loopback connector forwarded-proto ignored")
+	}
+	e := testEngine()
+	rec := httptest.NewRecorder()
+	rec.Header().Set("Cache-Control", "public")
+	e.notFound(rec)
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("404 cache face %q, want no-store", got)
+	}
+}
+
+// 1914: identical publish content does not rewrite the notes
+// file; a real change does.
+func TestPublishDedupe(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	e := testEngine()
+	e.publishNodes()
+	st1, err := os.Stat(e.notesPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	e.publishNodes()
+	st2, _ := os.Stat(e.notesPath())
+	if !st1.ModTime().Equal(st2.ModTime()) {
+		t.Fatal("identical publish rewrote notes file")
+	}
+	e.mu.Lock()
+	e.nodeHost = "203.0.113.8"
+	e.mu.Unlock()
+	e.publishNodes()
+	st3, _ := os.Stat(e.notesPath())
+	if st3.ModTime().Equal(st2.ModTime()) {
+		t.Fatal("changed publish did not rewrite notes file")
+	}
+}

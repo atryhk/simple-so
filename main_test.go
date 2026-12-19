@@ -2556,26 +2556,60 @@ func TestPreviewPixelCap(t *testing.T) {
 	}
 }
 
-// P1: the connection cap is really wired (acquire/release).
+// P1: the connection cap is really wired (acquire/release),
+// per-source and HTTP sub-pool caps hold, loopback probe slots
+// survive a full house, and max_conn is read live.
 func TestConnCapWired(t *testing.T) {
 	e := testEngine()
-	e.connSem = make(chan struct{}, 1)
-	if !e.acquireConn() {
+	e.connGov = newConnGovernor()
+	e.saved.MaxConn = "1"
+	if !e.acquireConnKey("peer:203.0.113.1") {
 		t.Fatal("first acquire must succeed")
 	}
-	if e.acquireConn() {
+	if e.acquireConnKey("peer:203.0.113.2") {
 		t.Fatal("second acquire past cap must fail")
 	}
-	e.releaseConn()
-	if !e.acquireConn() {
+	// Watchdog reserve: loopback still gets in at full house.
+	if !e.acquireConnKey("loop") {
+		t.Fatal("loopback probe must bypass a full house")
+	}
+	e.releaseConnKey("loop", false)
+	e.releaseConnKey("peer:203.0.113.1", false)
+	if !e.acquireConnKey("peer:203.0.113.1") {
 		t.Fatal("acquire after release must succeed")
 	}
-	e.releaseConn()
-	e.releaseConn() // over-release must not panic or go negative
-	if !e.acquireConn() || e.acquireConn() {
+	e.releaseConnKey("peer:203.0.113.1", false)
+	e.releaseConnKey("peer:203.0.113.1", false) // over-release must not go negative
+	if !e.acquireConnKey("peer:203.0.113.1") || e.acquireConnKey("peer:203.0.113.2") {
 		t.Fatal("cap must still hold after over-release")
 	}
-	e.releaseConn()
+	e.releaseConnKey("peer:203.0.113.1", false)
+	// Live limit: raising max_conn applies without restart.
+	e.saved.MaxConn = "128"
+	for i := 0; i < 64; i++ {
+		if !e.acquireConnKey("peer:198.51.100.1") {
+			t.Fatalf("per-source acquire %d must succeed", i)
+		}
+	}
+	if e.acquireConnKey("peer:198.51.100.1") {
+		t.Fatal("per-source cap must stop one source taking all slots")
+	}
+	if !e.acquireConnKey("peer:198.51.100.2") {
+		t.Fatal("another source must still get a slot")
+	}
+	// HTTP sub-pool reserves a quarter for proxy classes.
+	e2 := testEngine()
+	e2.connGov = newConnGovernor()
+	e2.saved.MaxConn = "8"
+	for i := 0; i < 6; i++ {
+		key := "peer:192.0.2." + strconv.Itoa(i+1)
+		if !e2.acquireConnKey(key) || !e2.markConnHTTP(key) {
+			t.Fatalf("http acquire %d must succeed", i)
+		}
+	}
+	if e2.markConnHTTP("peer:192.0.2.99") {
+		t.Fatal("http sub-pool must reserve proxy capacity")
+	}
 }
 
 // ===== merged from wsprobe_test.go =====
