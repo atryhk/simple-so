@@ -487,11 +487,123 @@ func (e *engine) subPrefixCfg() string {
 	return subPrefix
 }
 
-func (e *engine) preferredFront() string {
-	if v := cleanHostCandidate(e.cfg("preferred")); v != "" {
-		return v
+// cfHTTPSPorts is the only port set a Cloudflare-proxied
+// hostname answers HTTPS on; a preferred front on any other
+// port can never carry the tunnel nodes.
+var cfHTTPSPorts = map[int]bool{
+	443: true, 2053: true, 2083: true,
+	2087: true, 2096: true, 8443: true,
+}
+
+// parsePreferred is the single parse rule for the preferred
+// front (console validation, save normalization, link
+// generation and env/launcher values all go through it).
+// Accepted forms: "" (caller applies the default), a bare
+// host/IP (port 443, the legacy form), host:port, IPv4:port
+// and [IPv6]:port. A pasted scheme/path is stripped like
+// cleanHostCandidate does for other host fields. ok=false for
+// anything else, including a port outside cfHTTPSPorts, so a
+// typo is rejected at save time instead of shipping dead
+// links. explicit reports whether a port was written, so the
+// saved value can echo back in the form the owner typed.
+func parsePreferred(raw string) (host string, port int, explicit, ok bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", 443, false, true
 	}
-	return strings.Join([]string{"www.", "wto", ".org"}, "")
+	if idx := strings.Index(v, "://"); idx != -1 {
+		v = v[idx+3:]
+	}
+	v = strings.SplitN(v, "/", 2)[0]
+	if v == "" || strings.ContainsAny(v, " \t\r\n\\@,;#?") {
+		return "", 0, false, false
+	}
+	port = 443
+	if strings.HasPrefix(v, "[") {
+		end := strings.Index(v, "]")
+		if end == -1 {
+			return "", 0, false, false
+		}
+		var rest string
+		host, rest = v[1:end], v[end+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") {
+				return "", 0, false, false
+			}
+			p, good := parseCFPort(rest[1:])
+			if !good {
+				return "", 0, false, false
+			}
+			port, explicit = p, true
+		}
+		if ip := net.ParseIP(host); ip == nil || !strings.Contains(host, ":") {
+			return "", 0, false, false
+		}
+	} else if strings.Count(v, ":") == 1 {
+		h, ps, _ := strings.Cut(v, ":")
+		p, good := parseCFPort(ps)
+		if !good {
+			return "", 0, false, false
+		}
+		host, port, explicit = h, p, true
+	} else {
+		// Bare host, IPv4, or bare IPv6 (legacy values were
+		// stored bracketless); a multi-colon non-IP is a typo.
+		host = v
+		if strings.Count(v, ":") > 1 && net.ParseIP(v) == nil {
+			return "", 0, false, false
+		}
+	}
+	if clean := cleanHostCandidate(host); clean == "" {
+		return "", 0, false, false
+	} else {
+		host = clean
+	}
+	return host, port, explicit, true
+}
+
+func parseCFPort(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || !cfHTTPSPorts[n] {
+		return 0, false
+	}
+	return n, true
+}
+
+// normalizePreferred canonicalizes a valid preferred value for
+// storage, preserving whether the owner wrote a port. Invalid
+// values pass through untouched so validateSettings can reject
+// them with a message instead of the save silently mangling
+// them into a different front.
+func normalizePreferred(raw string) string {
+	host, port, explicit, ok := parsePreferred(raw)
+	if !ok || host == "" {
+		return strings.TrimSpace(raw)
+	}
+	if explicit {
+		return bracketHost(host) + ":" + strconv.Itoa(port)
+	}
+	return bracketHost(host)
+}
+
+// preferredFront resolves the Argo node entry host+port:
+// saved > launcher > env (CF_PREFERRED/CFIP), defaulting to
+// the standing front on 443. An invalid configured value
+// falls back to the default rather than publishing dead
+// links; console saves reject invalid values up front.
+func (e *engine) preferredFront() (string, int) {
+	if host, port, _, ok := parsePreferred(e.cfg("preferred")); ok && host != "" {
+		return host, port
+	}
+	return strings.Join([]string{"www.", "wto", ".org"}, ""), 443
 }
 
 func (e *engine) fp() string {
@@ -1580,7 +1692,8 @@ func (e *engine) consolePage() string {
 <label>直连地址 <code>NODE_HOST</code></label><input id="node_host" placeholder="留空自动探测">
 <div class="hint" id="detected"></div>
 <label>直连端口 <code>NODE_PORT</code></label><input id="node_port" inputmode="numeric" placeholder="留空用面板分配端口">
-<label>优选域名</label><input id="preferred" placeholder="没填用默认">
+<label>优选域名</label><input id="preferred" placeholder="没填用默认，可填域名:端口">
+<div class="hint">Argo 节点入口，可填域名、IP 或域名:端口；端口只支持 443/2053/2083/2087/2096/8443，不填端口默认 443。</div>
 <label>订阅路径</label><input id="sub_path" placeholder="没填用默认">
 <div class="row" style="margin-top:10px"><span>重启隧道</span><button style="padding:7px 14px" onclick="act('refresh')">重启</button></div>
 <div class="row"><span>TG 通知</span><select id="tg_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
@@ -1825,8 +1938,10 @@ func validateSettings(s, old settings, e *engine) string {
 			return "指纹 fp 不支持，填 chrome/firefox/safari 等"
 		}
 	}
-	if s.Preferred != "" && cleanHostCandidate(s.Preferred) == "" {
-		return "优选地址格式不对"
+	if s.Preferred != "" {
+		if _, _, _, ok := parsePreferred(s.Preferred); !ok {
+			return "优选地址格式不对，可填域名或域名:端口，端口只支持 443/2053/2083/2087/2096/8443"
+		}
 	}
 	if s.Prefix != "" {
 		if len([]rune(s.Prefix)) > 32 ||

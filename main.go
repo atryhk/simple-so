@@ -97,7 +97,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121910"
+var buildVersion = "2026121911"
 
 // ---------- state ----------
 
@@ -2274,7 +2274,11 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 			next.NodeHost = cleanHostCandidate(next.NodeHost)
 		}
 		if next.Preferred != "" {
-			next.Preferred = cleanHostCandidate(next.Preferred)
+			// Preferred may carry a :port; normalize through
+			// its own parser, never cleanHostCandidate (which
+			// would strip the port). Invalid values survive
+			// to validateSettings and are rejected there.
+			next.Preferred = normalizePreferred(next.Preferred)
 		}
 		if next.SNI != "" {
 			next.SNI = cleanHostCandidate(next.SNI)
@@ -3976,7 +3980,7 @@ func (e *engine) nodesFrom(s publishSnapshot) []string {
 	}
 	if s.tunnelHost != "" && s.tunnelUp {
 		host := s.tunnelHost
-		front := e.preferredFront()
+		front, frontPort := e.preferredFront()
 		ed := ""
 		e.mu.Lock()
 		earlyData := e.earlyData
@@ -3985,7 +3989,7 @@ func (e *engine) nodesFrom(s publishSnapshot) []string {
 			ed = fmt.Sprintf("?ed=%d", earlyDataMax)
 		}
 		vmessJSON, _ := json.Marshal(map[string]any{
-			"v": "2", "ps": name("Argo-VMess"), "add": front, "port": "443",
+			"v": "2", "ps": name("Argo-VMess"), "add": front, "port": strconv.Itoa(frontPort),
 			"id": st.UUID, "aid": "0", "scy": "auto", "net": "ws",
 			"type": "none", "host": host, "path": e.wsPath(0) + ed,
 			"tls": "tls", "sni": host, "alpn": "http/1.1", "fp": e.fp(),
@@ -4000,8 +4004,8 @@ func (e *engine) nodesFrom(s publishSnapshot) []string {
 			return v.Encode()
 		}
 		links = append(links,
-			fmt.Sprintf("vless://%s@%s:443?encryption=none&%s#%s", st.UUID, bracketHost(front), q(e.wsPath(1)), name("Argo-VLESS")),
-			fmt.Sprintf("trojan://%s@%s:443?%s#%s", st.UUID, bracketHost(front), q(e.wsPath(2)), name("Argo-Trojan")),
+			fmt.Sprintf("vless://%s@%s?encryption=none&%s#%s", st.UUID, hostPort(front, frontPort), q(e.wsPath(1)), name("Argo-VLESS")),
+			fmt.Sprintf("trojan://%s@%s?%s#%s", st.UUID, hostPort(front, frontPort), q(e.wsPath(2)), name("Argo-Trojan")),
 		)
 	}
 	return links
