@@ -1582,7 +1582,7 @@ func (e *engine) consolePage() string {
 <label>直连端口 <code>NODE_PORT</code></label><input id="node_port" inputmode="numeric" placeholder="留空用面板分配端口">
 <label>优选域名</label><input id="preferred" placeholder="没填用默认">
 <label>订阅路径</label><input id="sub_path" placeholder="没填用默认">
-<div class="row" style="margin-top:10px"><span>只刷隧道</span><button style="padding:7px 14px" onclick="act('refresh')">刷新</button></div>
+<div class="row" style="margin-top:10px"><span>重启隧道</span><button style="padding:7px 14px" onclick="act('refresh')">重启</button></div>
 <div class="row"><span>TG 通知</span><select id="tg_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
 <label>TG 机器人 <code>BOT_TOKEN</code></label><input id="bot_token" type="password" placeholder="没填用默认机器人">
 <label>TG 接收 <code>CHAT_ID</code></label><input id="chat_id" placeholder="没填用默认">
@@ -1614,9 +1614,11 @@ const S=['tunnel_enable','tg_enable','early_data'];
 function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none'}
 function copyFallback(s){const ta=document.createElement('textarea');ta.value=s;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.left='0';ta.style.opacity='0';ta.style.fontSize='16px';document.body.appendChild(ta);try{ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);return document.execCommand('copy')}catch(e){return false}finally{ta.remove()}}
 async function copyText(t,name){const s=t||'';try{if(window.isSecureContext&&navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(s)}else if(!copyFallback(s)){throw 0}msg(name+'已复制')}catch(e){if(copyFallback(s))msg(name+'已复制');else msg('复制失败，请长按手动复制')}}
-async function load(){const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)});if(!r.ok){msg('状态获取失败');return}
-state=await r.json();
-document.getElementById('sub').textContent='运行 '+state.uptime+' · 内存 '+state.mem_mb+' MB · '+(state.tunnel_up?'隧道已注册':'隧道未注册');
+async function load(n){n=n||0;let r;try{r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)})}catch(e){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
+if(!r.ok){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
+state=await r.json();msg('');
+const tloc=(state.tunnel_locations&&state.tunnel_locations.length)?' · 节点 '+state.tunnel_locations.join('/'):'';
+document.getElementById('sub').textContent='运行 '+state.uptime+' · 内存 '+state.mem_mb+' MB · '+(state.tunnel_up?'隧道已注册'+tloc:'隧道未注册');
 document.getElementById('nodes').innerHTML=state.node_names.length?state.node_names.map(n=>'<div class="row"><span>'+n+'</span><span class="badge on">已公布</span></div>').join(''):'<div class="row"><span>暂无可公布节点（等公网地址/隧道注册）</span></div>';
 document.getElementById('thost').textContent=state.tunnel_host||'未注册';
 document.getElementById('detected').textContent=state.node_host_note||('当前公布地址：'+state.detected_host+'。不对就填手动的盖掉。');
@@ -1632,7 +1634,7 @@ try{const r=await fetch(location.pathname+'/api/'+'sa'+'ve',{method:'POST',heade
 const j=await r.json();if(!r.ok||j.error){msg(j.error||'保存失败')}else{btn.textContent='已保存 ✓';setTimeout(()=>{btn.textContent='保存并生效';load()},1500)}}
 catch(e){msg('保存请求失败，配置未改动')}btn.disabled=false;if(btn.textContent==='保存中…')btn.textContent='保存并生效';}
 async function act(a){msg('处理中…');try{const r=await fetch(location.pathname+'/api/'+a,{method:'POST',signal:AbortSignal.timeout(15000)});const j=await r.json();
-if(j.chat_id){document.getElementById('chat_id').value=j.chat_id;msg('Chat ID 已填入，记得保存')}else msg(j.error||j.ok||'完成')}
+if(j.chat_id){document.getElementById('chat_id').value=j.chat_id;msg('Chat ID 已填入，记得保存')}else{msg(j.error||j.ok||'完成');if(a==='refresh')setTimeout(load,4000)}}
 catch(e){msg('请求失败')}}
 load();
 </script></body></html>`
@@ -1703,7 +1705,8 @@ func (e *engine) consoleState() map[string]any {
 	return map[string]any{
 		"uptime": fmt.Sprintf("%d 小时 %d 分", int(uptime.Hours()), int(uptime.Minutes())%60),
 		"mem_mb": rssMB(), "tunnel_up": snap.tunnelUp, "tunnel_host": snap.tunnelHost,
-		"node_names": names, "detected_host": detected, "node_host_note": note,
+		"tunnel_locations": e.tunnelLocationsList(),
+		"node_names":       names, "detected_host": detected, "node_host_note": note,
 		"pass_source": passSource, "country": snap.country,
 		"prefix_note":   prefixNote,
 		"argo_port_now": e.currentArgoPort(), "values": vals,
@@ -1983,6 +1986,7 @@ func (e *engine) applySettings(old, next settings) {
 		// (or fires the direct-only form when now disabled).
 		e.mu.Lock()
 		e.tunnelUp, e.tunnelHost, e.tunnelDomain = false, "", ""
+		e.clearTunnelLocationsLocked()
 		e.mu.Unlock()
 		e.publishNodes()
 		e.restartTunnel()
@@ -1995,6 +1999,10 @@ func (e *engine) restartTunnel() {
 	e.mu.Lock()
 	e.tunnelRestartGen++
 	gen := e.tunnelRestartGen
+	// Show unregistered immediately; the supervisor round
+	// withdraws and republishes nodes as before.
+	e.tunnelUp = false
+	e.clearTunnelLocationsLocked()
 	e.mu.Unlock()
 	select {
 	case e.tunnelRestart <- gen:
@@ -2002,6 +2010,21 @@ func (e *engine) restartTunnel() {
 		// A restart is already queued; it re-reads current
 		// settings when it runs, so coalescing is safe.
 	}
+}
+
+// restartTunnelManual is the console button path: throttled so
+// repeated taps cannot churn the connector, while the queued
+// generation mechanism already coalesces restarts. Settings
+// changes call restartTunnel directly and are never throttled.
+func (e *engine) restartTunnelManual() {
+	e.mu.Lock()
+	if time.Since(e.lastManualTunnelRestart) < 5*time.Second {
+		e.mu.Unlock()
+		return
+	}
+	e.lastManualTunnelRestart = time.Now()
+	e.mu.Unlock()
+	e.restartTunnel()
 }
 
 // targetArgoPort decides where the origin mux lives after a

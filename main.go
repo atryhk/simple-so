@@ -21,7 +21,6 @@ package main
 
 import "C"
 
-
 import (
 	"bufio"
 	"context"
@@ -98,7 +97,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121909"
+var buildVersion = "2026121910"
 
 // ---------- state ----------
 
@@ -920,8 +919,16 @@ type engine struct {
 	tunnelDomain string
 	tunnelErr    string
 	tunnelUp     bool
-	tunnelFixed  bool
-	fixedFailed  bool // fixed attempt died unregistered: next try is quick
+	// tunnelLocations: edge data-center codes (hkg01 shape) from
+	// Registered lines, deduplicated; console-state only, never
+	// logged. Cleared on disconnect/restart/form switch so the
+	// console never shows a stale registration point.
+	tunnelLocations map[string]bool
+	// lastManualTunnelRestart throttles the console restart
+	// button only; settings-driven restarts never consult it.
+	lastManualTunnelRestart time.Time
+	tunnelFixed             bool
+	fixedFailed             bool // fixed attempt died unregistered: next try is quick
 	// jsonConfigUsed records that a JSON-credentials run populated
 	// upstream's package-level config cache; later quick/token runs
 	// must explicitly clear it (see runTunnel).
@@ -958,9 +965,13 @@ var (
 	nodeLinkRe  = regexp.MustCompile(`(?i)\b(vless|vmess|hysteria2|hy2|trojan)://\S+`)
 	protoWordRe = regexp.MustCompile(`(?i)\b(sing-cloudflared|sing-box|cloudflared|cloudflare|trycloudflare|hysteria2|hysteria|reality|vless|vmess|argo|tunnel|hy2|simple-so|connector|dashboard|registered|registration|quick|edge)\b`)
 	quickURLRe  = regexp.MustCompile(`[a-z0-9-]+\.trycloudflare\.com`)
-	subPathRe   = regexp.MustCompile(subPrefix + `(/[A-Za-z0-9_-]+)?([^A-Za-z0-9_-]|$)`)
-	consoleRe   = regexp.MustCompile(consoleBase + `(/[^\s"']*)?`)
-	secretKVRe  = regexp.MustCompile(`(?i)\b(pbk|sid|k|token|password|uuid)=[^&\s"']+`)
+	// tunnelLocationRe accepts only the exact data-center code
+	// shape (hkg01) as a whole field, so a malformed or injected
+	// log line cannot plant arbitrary text in the console.
+	tunnelLocationRe = regexp.MustCompile(`(?:^|\s)location=([a-z]{3}[0-9]{2})(?:\s|$)`)
+	subPathRe        = regexp.MustCompile(subPrefix + `(/[A-Za-z0-9_-]+)?([^A-Za-z0-9_-]|$)`)
+	consoleRe        = regexp.MustCompile(consoleBase + `(/[^\s"']*)?`)
+	secretKVRe       = regexp.MustCompile(`(?i)\b(pbk|sid|k|token|password|uuid)=[^&\s"']+`)
 )
 
 func redact(s string) string {
@@ -2354,8 +2365,8 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		_ = enc.Encode(map[string]string{"ok": "已保存"})
 		go e.applySettings(old, next)
 	case path == cp+consoleAPIRefresh && r.Method == http.MethodPost:
-		e.restartTunnel()
-		_ = enc.Encode(map[string]string{"ok": "隧道刷新中，域名可能变化"})
+		e.restartTunnelManual()
+		_ = enc.Encode(map[string]string{"ok": "隧道重启中，稍后刷新状态看注册节点"})
 	case path == cp+consoleAPIChatID && r.Method == http.MethodPost:
 		id, err := e.tgFetchChatID()
 		if err != nil {
@@ -3157,6 +3168,7 @@ func (e *engine) tunnelSupervisor() {
 			e.mu.Lock()
 			wasUp := e.tunnelUp || e.tunnelHost != ""
 			e.tunnelUp, e.tunnelHost, e.tunnelDomain = false, "", ""
+			e.clearTunnelLocationsLocked()
 			e.mu.Unlock()
 			if wasUp {
 				// Withdraw tunnel nodes and let the direct-only
@@ -3181,6 +3193,7 @@ func (e *engine) tunnelSupervisor() {
 		e.mu.Lock()
 		wasUp := e.tunnelUp
 		e.tunnelUp = false
+		e.clearTunnelLocationsLocked()
 		e.tunnelRestarts++
 		terr := e.tunnelErr
 		e.mu.Unlock()
@@ -3523,6 +3536,48 @@ func (e *engine) writeJSONTunnelConfig(credJSON, domain string) (configPath stri
 	return configPath, cleanup, nil
 }
 
+// parseTunnelLocation extracts the edge data-center code from a
+// Registered line, or "" when absent/malformed.
+func parseTunnelLocation(line string) string {
+	m := tunnelLocationRe.FindStringSubmatch(line)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// addTunnelLocationLocked records one registration point.
+// Caller holds e.mu. Location changes never publish nodes or
+// notify: they only feed the console state line.
+func (e *engine) addTunnelLocationLocked(loc string) {
+	if loc == "" {
+		return
+	}
+	if e.tunnelLocations == nil {
+		e.tunnelLocations = map[string]bool{}
+	}
+	e.tunnelLocations[loc] = true
+}
+
+// clearTunnelLocationsLocked drops every recorded registration
+// point. Caller holds e.mu.
+func (e *engine) clearTunnelLocationsLocked() {
+	e.tunnelLocations = nil
+}
+
+// tunnelLocationsList returns the sorted registration points
+// for the console state (empty slice, never nil).
+func (e *engine) tunnelLocationsList() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]string, 0, len(e.tunnelLocations))
+	for loc := range e.tunnelLocations {
+		out = append(out, loc)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // handleTunnelLogLine folds one upstream connector log line into
 // engine state. registered reports whether this line confirmed a
 // registered edge connection.
@@ -3552,6 +3607,7 @@ func (e *engine) handleTunnelLogLine(line string) (registered bool) {
 		wasUp, prevHost := e.tunnelUp, e.tunnelHost
 		e.tunnelUp = true
 		e.tunnelErr = ""
+		e.addTunnelLocationLocked(parseTunnelLocation(line))
 		if e.tunnelDomain != "" {
 			e.tunnelHost = e.tunnelDomain
 		}
@@ -3571,6 +3627,7 @@ func (e *engine) handleTunnelLogLine(line string) (registered bool) {
 		e.mu.Lock()
 		wasUp := e.tunnelUp
 		e.tunnelUp = false
+		e.clearTunnelLocationsLocked()
 		e.tunnelErr = redact(line)
 		e.mu.Unlock()
 		if wasUp {
@@ -3607,6 +3664,7 @@ func (e *engine) runTunnel() (manualRestart bool) {
 	e.tunnelFixed = fixed
 	hadLive := e.tunnelUp || e.tunnelHost != ""
 	e.tunnelUp = false
+	e.clearTunnelLocationsLocked()
 	e.tunnelDomain = ""
 	e.tunnelHost = ""
 	if fixed {
