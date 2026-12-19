@@ -487,13 +487,9 @@ func (e *engine) subPrefixCfg() string {
 	return subPrefix
 }
 
-// cfHTTPSPorts is the only port set a Cloudflare-proxied
-// hostname answers HTTPS on; a preferred front on any other
-// port can never carry the tunnel nodes.
-var cfHTTPSPorts = map[int]bool{
-	443: true, 2053: true, 2083: true,
-	2087: true, 2096: true, 8443: true,
-}
+// A preferred front is whatever reverse-proxy entry the
+// owner measured fastest; its port can be anything, so any
+// legal port 1-65535 is accepted.
 
 // parsePreferred is the single parse rule for the preferred
 // front (console validation, save normalization, link
@@ -502,7 +498,7 @@ var cfHTTPSPorts = map[int]bool{
 // host/IP (port 443, the legacy form), host:port, IPv4:port
 // and [IPv6]:port. A pasted scheme/path is stripped like
 // cleanHostCandidate does for other host fields. ok=false for
-// anything else, including a port outside cfHTTPSPorts, so a
+// anything else, including a non-numeric or out-of-range port, so a
 // typo is rejected at save time instead of shipping dead
 // links. explicit reports whether a port was written, so the
 // saved value can echo back in the form the owner typed.
@@ -530,7 +526,7 @@ func parsePreferred(raw string) (host string, port int, explicit, ok bool) {
 			if !strings.HasPrefix(rest, ":") {
 				return "", 0, false, false
 			}
-			p, good := parseCFPort(rest[1:])
+			p, good := parsePreferredPort(rest[1:])
 			if !good {
 				return "", 0, false, false
 			}
@@ -541,7 +537,7 @@ func parsePreferred(raw string) (host string, port int, explicit, ok bool) {
 		}
 	} else if strings.Count(v, ":") == 1 {
 		h, ps, _ := strings.Cut(v, ":")
-		p, good := parseCFPort(ps)
+		p, good := parsePreferredPort(ps)
 		if !good {
 			return "", 0, false, false
 		}
@@ -562,7 +558,7 @@ func parsePreferred(raw string) (host string, port int, explicit, ok bool) {
 	return host, port, explicit, true
 }
 
-func parseCFPort(s string) (int, bool) {
+func parsePreferredPort(s string) (int, bool) {
 	if s == "" {
 		return 0, false
 	}
@@ -572,7 +568,7 @@ func parseCFPort(s string) (int, bool) {
 		}
 	}
 	n, err := strconv.Atoi(s)
-	if err != nil || !cfHTTPSPorts[n] {
+	if err != nil || n < 1 || n > 65535 {
 		return 0, false
 	}
 	return n, true
@@ -1693,7 +1689,7 @@ func (e *engine) consolePage() string {
 <div class="hint" id="detected"></div>
 <label>直连端口 <code>NODE_PORT</code></label><input id="node_port" inputmode="numeric" placeholder="留空用面板分配端口">
 <label>优选域名</label><input id="preferred" placeholder="没填用默认，可填域名:端口">
-<div class="hint">Argo 节点入口，可填域名、IP 或域名:端口；端口只支持 443/2053/2083/2087/2096/8443，不填端口默认 443。</div>
+<div class="hint">Argo 节点入口，可填域名、IP 或域名:端口；端口任意 1-65535，不填端口默认 443。</div>
 <label>订阅路径</label><input id="sub_path" placeholder="没填用默认">
 <div class="row" style="margin-top:10px"><span>重启隧道</span><button style="padding:7px 14px" onclick="act('refresh')">重启</button></div>
 <div class="row"><span>TG 通知</span><select id="tg_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
@@ -1940,7 +1936,7 @@ func validateSettings(s, old settings, e *engine) string {
 	}
 	if s.Preferred != "" {
 		if _, _, _, ok := parsePreferred(s.Preferred); !ok {
-			return "优选地址格式不对，可填域名或域名:端口，端口只支持 443/2053/2083/2087/2096/8443"
+			return "优选地址格式不对，可填域名或域名:端口，端口须为 1-65535 的数字"
 		}
 	}
 	if s.Prefix != "" {

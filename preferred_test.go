@@ -22,21 +22,27 @@ func TestParsePreferred(t *testing.T) {
 		{"104.16.0.1", "104.16.0.1", 443, false, true},
 		{"2606:4700::6810:1", "2606:4700::6810:1", 443, false, true},
 		{"[2606:4700::6810:1]", "2606:4700::6810:1", 443, false, true},
-		// Explicit Cloudflare HTTPS ports.
+		// Explicit ports.
 		{"cdn.example.com:443", "cdn.example.com", 443, true, true},
 		{"cdn.example.com:8443", "cdn.example.com", 8443, true, true},
 		{"cdn.example.com:2053", "cdn.example.com", 2053, true, true},
+		// Any legal port is accepted (reverse-proxy entries
+		// are not limited to Cloudflare's HTTPS port set).
+		{"cdn.example.com:80", "cdn.example.com", 80, true, true},
+		{"cdn.example.com:8080", "cdn.example.com", 8080, true, true},
+		{"cdn.example.com:65535", "cdn.example.com", 65535, true, true},
 		{"104.16.0.1:2087", "104.16.0.1", 2087, true, true},
 		{"[2606:4700::6810:1]:8443", "2606:4700::6810:1", 8443, true, true},
 		// Pasted URL decoration is stripped, port kept.
 		{"https://cdn.example.com:8443/path", "cdn.example.com", 8443, true, true},
 		// Invalid ports are rejected, never silently dropped.
-		{"cdn.example.com:80", "", 0, false, false},
+		{"cdn.example.com:0", "", 0, false, false},
+		{"cdn.example.com:65536", "", 0, false, false},
 		{"cdn.example.com:99999", "", 0, false, false},
 		{"cdn.example.com:abc", "", 0, false, false},
 		{"cdn.example.com:", "", 0, false, false},
 		{"cdn.example.com:-443", "", 0, false, false},
-		{"[2606:4700::6810:1]:80", "", 0, false, false},
+		{"[2606:4700::6810:1]:0", "", 0, false, false},
 		// Malformed hosts / shapes.
 		{":8443", "", 0, false, false},
 		{"a:b:c", "", 0, false, false},
@@ -71,14 +77,14 @@ func TestNormalizePreferredEcho(t *testing.T) {
 	}
 	// Invalid values survive normalization so validation can
 	// reject them instead of silently mangling the front.
-	if got := normalizePreferred("cdn.example.com:80"); got != "cdn.example.com:80" {
+	if got := normalizePreferred("cdn.example.com:99999"); got != "cdn.example.com:99999" {
 		t.Errorf("invalid must pass through for validation, got %q", got)
 	}
 }
 
 func TestValidatePreferred(t *testing.T) {
 	e := &engine{}
-	for _, bad := range []string{"cdn.example.com:80", "cdn.example.com:abc", "a:b:c"} {
+	for _, bad := range []string{"cdn.example.com:99999", "cdn.example.com:abc", "a:b:c"} {
 		if msg := validateSettings(settings{Preferred: bad}, settings{}, e); msg == "" {
 			t.Errorf("validateSettings preferred %q must reject", bad)
 		}
@@ -101,7 +107,7 @@ func TestPreferredFrontDefaultAndEnv(t *testing.T) {
 	}
 	// Invalid env value falls back to the default front
 	// instead of publishing dead links.
-	t.Setenv("CF_PREFERRED", "cdn.example.com:80")
+	t.Setenv("CF_PREFERRED", "cdn.example.com:99999")
 	if host, port := e.preferredFront(); host != "www.wto.org" || port != 443 {
 		t.Errorf("invalid env front = %s:%d", host, port)
 	}
