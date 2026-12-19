@@ -2,7 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -17,12 +22,17 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+// ===== merged from features.go =====
 
 // ---------- settings ----------
 //
@@ -69,10 +79,16 @@ type settings struct {
 	// ArgoAuthCleared: owner cleared the fixed-tunnel credential
 	// in the console; launcher/env must not resurrect it.
 	ArgoAuthCleared bool `json:"w,omitempty"`
+	// TunnelProtocol: cloudflared edge protocol escape hatch
+	// ("http2" default, "quic" when 7844/TCP is blocked).
+	TunnelProtocol string `json:"x,omitempty"`
+	// TunnelProbe: low-frequency data-plane probe of our own
+	// tunnel hostname; nil = default on.
+	TunnelProbe *bool `json:"y,omitempty"`
 }
 
 // Current data-file bases; the on-disk name is
-// <base>-<6hex>.dat (see variant.go findVariantFile).
+// <base>-<6hex>.dat (see findVariantFile below).
 const (
 	settingsBase = "settings"
 	launcherBase = "launcher"
@@ -301,6 +317,9 @@ var envAliases = map[string][]string{
 	"hy2_up":      {"HY2_UP_MBPS"},
 	"hy2_down":    {"HY2_DOWN_MBPS"},
 	"max_conn":    {"MAX_CONN"},
+	// ARGO_ prefix on purpose: TUNNEL_* names are scrubbed from
+	// the environment while the connector runs.
+	"tunnel_protocol": {"ARGO_PROTOCOL"},
 }
 
 func (s settings) get(key string) string {
@@ -339,6 +358,8 @@ func (s settings) get(key string) string {
 		return s.DNS
 	case "max_conn":
 		return s.MaxConn
+	case "tunnel_protocol":
+		return s.TunnelProtocol
 	}
 	return ""
 }
@@ -447,7 +468,9 @@ func (e *engine) earlyDataOn() bool {
 	e.mu.Lock()
 	s, l := e.saved.EarlyData, e.launcher.EarlyData
 	e.mu.Unlock()
-	return e.cfgBool(s, l, []string{"EARLY_DATA"}, false)
+	// Default on (king's clients already run ed=2560); a saved
+	// or launcher explicit off still wins, console can turn off.
+	return e.cfgBool(s, l, []string{"EARLY_DATA"}, true)
 }
 
 // validSubPath is the one subscription-path rule for every layer
@@ -590,16 +613,126 @@ func normalizePreferred(raw string) string {
 	return bracketHost(host)
 }
 
-// preferredFront resolves the Argo node entry host+port:
+// frontEntry is one Argo node entry (reverse-proxy front).
+type frontEntry struct {
+	host string
+	port int
+}
+
+// maxPreferredFronts caps the owner-side small-N expansion
+// (manual P2): a handful of measured entries, never a list
+// farm that bloats every subscription.
+const maxPreferredFronts = 8
+
+// parsePreferredList parses the preferred setting as one or
+// more entries separated by commas, semicolons or newlines.
+// bad is the 1-based index of the first invalid entry (0 when
+// all parse), so a console save can point at the typo instead
+// of rejecting the whole field blind. Duplicates collapse,
+// order is the owner's.
+func parsePreferredList(raw string) (fronts []frontEntry, bad int) {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r' || r == '，' || r == '；'
+	})
+	seen := map[frontEntry]bool{}
+	for i, part := range parts {
+		host, port, _, ok := parsePreferred(part)
+		if !ok || host == "" {
+			return nil, i + 1
+		}
+		fe := frontEntry{host, port}
+		if !seen[fe] {
+			seen[fe] = true
+			fronts = append(fronts, fe)
+		}
+	}
+	return fronts, 0
+}
+
+// normalizePreferredList canonicalizes a valid multi-entry
+// value for storage (comma-joined, each entry in the form
+// typed). Invalid values pass through untouched so
+// validateSettings can reject them with the entry index.
+func normalizePreferredList(raw string) string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r' || r == '，' || r == '；'
+	})
+	if len(parts) == 0 {
+		return strings.TrimSpace(raw)
+	}
+	out := make([]string, 0, len(parts))
+	seen := map[string]bool{}
+	for _, part := range parts {
+		if _, _, _, ok := parsePreferred(part); !ok {
+			return strings.TrimSpace(raw)
+		}
+		n := normalizePreferred(part)
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+// preferredFronts resolves the Argo node entries:
 // saved > launcher > env (CF_PREFERRED/CFIP), defaulting to
 // the standing front on 443. An invalid configured value
 // falls back to the default rather than publishing dead
 // links; console saves reject invalid values up front.
-func (e *engine) preferredFront() (string, int) {
-	if host, port, _, ok := parsePreferred(e.cfg("preferred")); ok && host != "" {
-		return host, port
+func (e *engine) preferredFronts() []frontEntry {
+	if fronts, bad := parsePreferredList(e.cfg("preferred")); bad == 0 && len(fronts) > 0 {
+		if len(fronts) > maxPreferredFronts {
+			fronts = fronts[:maxPreferredFronts]
+		}
+		return fronts
 	}
-	return strings.Join([]string{"www.", "wto", ".org"}, ""), 443
+	return []frontEntry{{strings.Join([]string{"www.", "wto", ".org"}, ""), 443}}
+}
+
+// preferredFront is the first entry (legacy single-front
+// callers and tests).
+func (e *engine) preferredFront() (string, int) {
+	f := e.preferredFronts()[0]
+	return f.host, f.port
+}
+
+// tunnelProtocol is the cloudflared edge protocol: http2 by
+// default (the deterministic template), quic as the manual
+// escape hatch when TCP 7844 is blocked or shaped. Anything
+// else falls back to http2; console saves validate.
+func (e *engine) tunnelProtocol() string {
+	if strings.EqualFold(strings.TrimSpace(e.cfg("tunnel_protocol")), "quic") {
+		return "quic"
+	}
+	return "http2"
+}
+
+// tunnelProbeOn: data-plane probe of our own tunnel hostname,
+// default on at low frequency; console/env can turn it off.
+func (e *engine) tunnelProbeOn() bool {
+	e.mu.Lock()
+	s, l := e.saved.TunnelProbe, e.launcher.TunnelProbe
+	e.mu.Unlock()
+	return e.cfgBool(s, l, []string{"ARGO_PROBE"}, true)
+}
+
+// halfPairNote says out loud (console only) when the fixed
+// tunnel pair is half-filled and the connector therefore
+// runs a temporary tunnel: the manual's degrade-loudly rule.
+// Returns "" when the pair is complete or both empty.
+func (e *engine) halfPairNote() string {
+	domain := cleanHostCandidate(e.cfg("argo_domain"))
+	auth := e.cfg("argo_auth")
+	switch {
+	case domain != "" && auth == "":
+		return "固定隧道只填了域名、缺密钥，已降级为临时隧道；补上密钥才走固定。"
+	case domain == "" && auth != "":
+		return "固定隧道只填了密钥、缺域名，已降级为临时隧道；补上域名才走固定。"
+	case domain != "" && strings.HasSuffix(domain, ".trycloudflare.com"):
+		return "固定隧道域名是临时域名形态，已按临时隧道运行；填自己的固定域名才走固定。"
+	}
+	return ""
 }
 
 func (e *engine) fp() string {
@@ -1679,7 +1812,7 @@ func (e *engine) consolePage() string {
 <button onclick="copyText(state.sub_clash_direct,'Clash 订阅（直连）')">复制 Clash 订阅（直连）</button>
 <button onclick="copyText(state.sub_clash_tunnel,'Clash 订阅（隧道）')">复制 Clash 订阅（隧道）</button></div>
 <div class="hint" style="margin-bottom:12px">NekoBox 导入 HY2 带宽要用 Clash 订阅：把上面任一 Clash 订阅链接填进 NekoBox 的订阅地址更新，最大上行/下行才会填上；普通订阅和节点链接导入 HY2 带宽会被它丢掉。</div>
-<div class="card"><h2>节点</h2><div id="nodes"></div>
+<div class="card"><div class="hint" id="warn" style="color:#c0392b"></div><h2>节点</h2><div id="nodes"></div>
 <div class="row"><span>隧道域名</span><span class="badge" id="thost">-</span></div></div>
 <div class="card"><h2>常用设置</h2>
 <div class="row"><span>隧道</span><select id="tunnel_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
@@ -1692,7 +1825,7 @@ func (e *engine) consolePage() string {
 <div class="hint" id="detected"></div>
 <label>直连端口 <code>NODE_PORT</code></label><input id="node_port" inputmode="numeric" placeholder="留空用面板分配端口">
 <label>优选域名</label><input id="preferred" placeholder="没填用默认，可填域名:端口">
-<div class="hint">Argo 节点入口，可填域名、IP 或域名:端口；端口任意 1-65535，不填端口默认 443。</div>
+<div class="hint">Argo 节点入口，可填域名、IP 或域名:端口；端口任意 1-65535，不填端口默认 443。多条入口用逗号分隔（最多 8 条），每条生成一组 Argo 节点。</div>
 <label>订阅路径</label><input id="sub_path" placeholder="没填用默认">
 <div class="row" style="margin-top:10px"><span>重启隧道</span><button style="padding:7px 14px" onclick="act('refresh')">重启</button></div>
 <div class="row"><span>TG 通知</span><select id="tg_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
@@ -1706,8 +1839,12 @@ func (e *engine) consolePage() string {
 <div class="hint" id="prefixHint"></div>
 <label>控制台密码</label><input id="console_pass" type="password" placeholder="留空不修改，填 - 清除已保存改密">
 <div class="hint" id="passSource"></div>
-<div class="row" style="margin-top:10px"><span>Early Data</span><select id="early_data"><option value="">默认关</option><option value="1">开</option><option value="0">关</option></select></div>
-<div class="hint">默认关。打开需客户端支持，个别网络会不通。</div>
+<div class="row" style="margin-top:10px"><span>Early Data</span><select id="early_data"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
+<div class="hint">默认开，少一轮握手。个别客户端/网络不通时关掉。</div>
+<div class="row"><span>隧道协议</span><select id="tunnel_protocol"><option value="">默认 http2</option><option value="http2">http2</option><option value="quic">quic</option></select></div>
+<div class="hint">http2 被墙/被针对时切 quic，保存后隧道自动重启。</div>
+<div class="row"><span>隧道探活</span><select id="tunnel_probe"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
+<div class="hint">低频探自己的隧道域名，假活自动重启连接器。</div>
 <label>HY2 客户端上行带宽 Mbps（上传）</label><input id="hy2_up" inputmode="numeric" placeholder="没填默认 50，填 0 关">
 <label>HY2 客户端下行带宽 Mbps（下载）</label><input id="hy2_down" inputmode="numeric" placeholder="没填默认 100，填 0 关">
 <label>REALITY 借用域名 <code>SNI</code></label><input id="sni" placeholder="没填默认 www.iij.ad.jp">
@@ -1722,7 +1859,7 @@ func (e *engine) consolePage() string {
 <script>
 let state={};
 const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferred','sub_path','bot_token','chat_id','prefix','console_pass','hy2_up','hy2_down','sni','fp','dns','max_conn'];
-const S=['tunnel_enable','tg_enable','early_data'];
+const S=['tunnel_enable','tg_enable','early_data','tunnel_protocol','tunnel_probe'];
 function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none'}
 function copyFallback(s){const ta=document.createElement('textarea');ta.value=s;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.left='0';ta.style.opacity='0';ta.style.fontSize='16px';document.body.appendChild(ta);try{ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);return document.execCommand('copy')}catch(e){return false}finally{ta.remove()}}
 async function copyText(t,name){const s=t||'';if(!s){msg(name+'暂不可用（等公网地址/隧道注册）');return}try{if(window.isSecureContext&&navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(s)}else if(!copyFallback(s)){throw 0}msg(name+'已复制')}catch(e){if(copyFallback(s))msg(name+'已复制');else msg('复制失败，请长按手动复制')}}
@@ -1736,6 +1873,7 @@ document.getElementById('thost').textContent=state.tunnel_host||'未注册';
 document.getElementById('detected').textContent=state.node_host_note||('当前公布地址：'+state.detected_host+'。不对就填手动的盖掉。');
 document.getElementById('prefixHint').textContent=state.prefix_note||'';
 document.getElementById('passSource').textContent='当前密码来源：'+state.pass_source+'。改密后其它设备会被踢下线。';
+document.getElementById('warn').textContent=(state.warnings||[]).join(' ');
 document.getElementById('argoHint').textContent='固定隧道时，后台源站填 http://localhost:'+state.argo_port_now+' 或 http://127.0.0.1:'+state.argo_port_now+' 都可以，端口和这里一致。';
 document.getElementById('log').textContent=(state.logs||[]).join('\n');
 F.forEach(k=>{if(state.values[k]!==undefined)document.getElementById(k).value=state.values[k]});
@@ -1771,7 +1909,13 @@ func (e *engine) consoleState() map[string]any {
 		add("REALITY", "Hysteria2")
 	}
 	if snap.tunnelUp && snap.tunnelHost != "" {
-		add("Argo-VMess", "Argo-VLESS", "Argo-Trojan")
+		for i := range e.preferredFronts() {
+			sfx := ""
+			if i > 0 {
+				sfx = "-" + strconv.Itoa(i+1)
+			}
+			add("Argo-VMess"+sfx, "Argo-VLESS"+sfx, "Argo-Trojan"+sfx)
+		}
 	}
 	vals := map[string]string{
 		"argo_port": saved.ArgoPort, "argo_domain": saved.ArgoDomain,
@@ -1781,7 +1925,8 @@ func (e *engine) consoleState() map[string]any {
 		"console_pass": "", "hy2_up": saved.HY2Up, "hy2_down": saved.HY2Down,
 		"sni": saved.SNI, "fp": saved.FP, "dns": saved.DNS, "max_conn": saved.MaxConn,
 		"tunnel_enable": boolStr(saved.TunnelEnable), "tg_enable": boolStr(saved.TGEnable),
-		"early_data": boolStr(saved.EarlyData),
+		"early_data":      boolStr(saved.EarlyData),
+		"tunnel_protocol": saved.TunnelProtocol, "tunnel_probe": boolStr(saved.TunnelProbe),
 	}
 	detected, note := snap.nodeHost, ""
 	if !snap.nodeReady {
@@ -1807,7 +1952,14 @@ func (e *engine) consoleState() map[string]any {
 	default:
 		prefixNote = "出口国家还没探测到，节点名暂不带前缀，后台会继续重试；也可手填。"
 	}
+	warnings := []string{}
+	if note := e.halfPairNote(); note != "" {
+		warnings = append(warnings, note)
+	}
 	_, passSrc := e.consolePasswordSource()
+	if passSrc == "default" {
+		warnings = append(warnings, "控制台还在用内置默认密码，建议在下面改掉。")
+	}
 	passSource := map[string]string{
 		"env":   "环境变量 " + envAdminPass + "（覆盖中，控制台改密不生效）",
 		"saved": "控制台已保存改密", "launcher": "启动器 " + envAdminPass,
@@ -1819,7 +1971,7 @@ func (e *engine) consoleState() map[string]any {
 		"mem_mb": rssMB(), "tunnel_up": snap.tunnelUp, "tunnel_host": snap.tunnelHost,
 		"tunnel_locations": e.tunnelLocationsList(),
 		"node_names":       names, "detected_host": detected, "node_host_note": note,
-		"pass_source": passSource, "country": snap.country,
+		"pass_source": passSource, "country": snap.country, "warnings": warnings,
 		"prefix_note":   prefixNote,
 		"argo_port_now": e.currentArgoPort(), "values": vals,
 		"sub": subscriptionFrom(links), "nodes": strings.Join(links, "\n"),
@@ -1928,8 +2080,11 @@ func validateSettings(s, old settings, e *engine) string {
 	if s.SNI != "" && cleanHostCandidate(s.SNI) == "" {
 		return "SNI 格式不对"
 	}
-	if s.DNS != "" && net.ParseIP(s.DNS) == nil {
-		return "DNS 必须是 IP 地址，如 8.8.8.8"
+	if s.DNS != "" && !strings.EqualFold(s.DNS, "system") && net.ParseIP(s.DNS) == nil {
+		return "DNS 必须是 IP 地址，如 8.8.8.8，或填 system 用系统解析"
+	}
+	if s.TunnelProtocol != "" && s.TunnelProtocol != "http2" && s.TunnelProtocol != "quic" {
+		return "隧道协议只能填 http2 或 quic"
 	}
 	if s.FP != "" {
 		switch s.FP {
@@ -1940,8 +2095,12 @@ func validateSettings(s, old settings, e *engine) string {
 		}
 	}
 	if s.Preferred != "" {
-		if _, _, _, ok := parsePreferred(s.Preferred); !ok {
-			return "优选地址格式不对，可填域名或域名:端口，端口须为 1-65535 的数字"
+		fronts, bad := parsePreferredList(s.Preferred)
+		if bad > 0 {
+			return "优选地址第 " + strconv.Itoa(bad) + " 条格式不对，可填域名或域名:端口，端口须为 1-65535 的数字"
+		}
+		if len(fronts) > maxPreferredFronts {
+			return "优选入口最多填 8 条"
 		}
 	}
 	if s.Prefix != "" {
@@ -2030,7 +2189,7 @@ func (e *engine) applySettings(old, next settings) {
 	tunnelChanged := boolStr(old.TunnelEnable) != boolStr(next.TunnelEnable) ||
 		old.ArgoDomain != next.ArgoDomain || old.ArgoAuth != next.ArgoAuth ||
 		old.ArgoAuthCleared != next.ArgoAuthCleared ||
-		old.ArgoPort != next.ArgoPort
+		old.ArgoPort != next.ArgoPort || old.TunnelProtocol != next.TunnelProtocol
 	coreChanged := old.ArgoPort != next.ArgoPort || boolStr(old.EarlyData) != boolStr(next.EarlyData) ||
 		old.HY2Up != next.HY2Up || old.HY2Down != next.HY2Down ||
 		old.SNI != next.SNI || old.DNS != next.DNS
@@ -2216,8 +2375,10 @@ func (e *engine) earlyDataOnLocked() bool {
 	if l != nil {
 		return *l
 	}
-	v, _ := parseEnvBool(envGet("EARLY_DATA"))
-	return v
+	if v, ok := parseEnvBool(envGet("EARLY_DATA")); ok {
+		return v
+	}
+	return true // default on, paired with node ed= below
 }
 
 func (e *engine) argoPortCfg() int {
@@ -2371,4 +2532,307 @@ func resizeMax(img image.Image, maxDim int) image.Image {
 		}
 	}
 	return out
+}
+
+// ===== merged from variant.go =====
+
+// Per-deployment surface variants. A dedicated random salt is
+// persisted with the state (independent of the identity secrets:
+// UUID/SubToken never feed public-facing tags any more) and every
+// cosmetic surface -- 404 template, room display names, asset
+// tags, favicon, on-disk file suffixes, blob wrapping -- derives
+// its variant from it by domain-separated hashing. The outbound
+// UA and log prefix are the exceptions: both components emit
+// them, so they seed from the data directory + deployment suffix
+// the launcher shares, keeping one face across components. Same deployment: stable across restarts and identical
+// on every path (no differential). Different deployments: no
+// shared face to fingerprint.
+
+// variantSalt returns the persisted per-deployment salt, or a
+// fixed placeholder for stateless unit-test engines.
+func (e *engine) variantSalt() string {
+	if e != nil && e.st != nil && e.st.VariantSalt != "" {
+		return e.st.VariantSalt
+	}
+	return "stateless"
+}
+
+func (e *engine) variantHash(domain string) [32]byte {
+	return sha256.Sum256([]byte(e.variantSalt() + "\x00" + domain))
+}
+
+// variantInt returns a stable value in [0,n) for a domain.
+func (e *engine) variantInt(domain string, n int) int {
+	if n <= 0 {
+		return 0
+	}
+	h := e.variantHash(domain)
+	return int(binary.BigEndian.Uint32(h[:4]) % uint32(n))
+}
+
+func (e *engine) variantPick(domain string, opts []string) string {
+	if len(opts) == 0 {
+		return ""
+	}
+	return opts[e.variantInt(domain, len(opts))]
+}
+
+// variantHex returns n hex chars derived from a domain.
+func (e *engine) variantHex(domain string, n int) string {
+	h := e.variantHash(domain)
+	s := hex.EncodeToString(h[:])
+	if n > len(s) {
+		n = len(s)
+	}
+	return s[:n]
+}
+
+// fileSuffix is the per-deployment suffix for on-disk data files.
+func (e *engine) fileSuffix() string { return e.variantHex("files", 6) }
+
+// fileSuffixFor domain-separates the suffix per data file, so
+// the state/notes/scores files of one deployment no longer
+// share one suffix that links them at a glance. Discovery is
+// by directory scan per base, so old shared-suffix files are
+// found and migrated on first write.
+func (e *engine) fileSuffixFor(base string) string {
+	return e.variantHex("files:"+base, 6)
+}
+
+// ---------- request face (direct vs tunnel origin) ----------
+
+type faceCtxKey struct{}
+
+// withFace tags a request with which face it arrived on, so asset
+// tags can be domain-separated per face: the same deployment's
+// direct and tunnel entrances no longer share ETags / ?v= values
+// that would let an observer link the two.
+func withFace(r *http.Request, origin bool) *http.Request {
+	face := "direct"
+	if origin {
+		face = "origin"
+	}
+	return r.WithContext(context.WithValue(r.Context(), faceCtxKey{}, face))
+}
+
+func faceOf(r *http.Request) string {
+	if r != nil {
+		if f, ok := r.Context().Value(faceCtxKey{}).(string); ok && f != "" {
+			return f
+		}
+	}
+	return "direct"
+}
+
+// ---------- outbound user agent ----------
+
+// outboundUA is a plain tool-style agent string, consistent with
+// a Go/Python HTTP client's TLS fingerprint (no browser costume),
+// with the correct architecture and a per-deployment pick from a
+// small pool of plausible client names. Seeded exactly like the
+// launcher's _outbound_ua (data directory + deployment suffix,
+// same pool, same arch spelling) so the manifest fetch and the
+// engine's outbound requests present one agent, not two that
+// expose the dual-component shape.
+func (e *engine) outboundUA() string {
+	// Stable per process: the seed reads on-disk suffixes that
+	// appear as state files are first written, and the UA must
+	// not change identity mid-run.
+	e.uaOnce.Do(func() { e.ua = computeOutboundUA() })
+	return e.ua
+}
+
+func computeOutboundUA() string {
+	pool := []string{
+		"webfetch/1.2", "http-client/2.0", "sitefetch/1.0",
+		"netcheck/1.1", "fetchlib/0.9", "urlget/1.4",
+	}
+	h := sha256.Sum256([]byte(fmt.Sprintf("ua|%s|%s", stateDir(), existingDeploymentSuffix())))
+	name := pool[int(binary.BigEndian.Uint32(h[:4])%uint32(len(pool)))]
+	arch := runtime.GOARCH
+	switch arch {
+	case "amd64":
+		arch = "x86_64"
+	case "arm64":
+		arch = "aarch64"
+	}
+	return name + " (" + arch + "; linux)"
+}
+
+// ---------- log prefix variant ----------
+
+var (
+	logPrefixMu sync.RWMutex
+	logPrefix   = "site"
+)
+
+// existingDeploymentSuffix is deploymentSuffix without the mint:
+// it only reports a suffix already present on disk. The launcher
+// writes its file before loading the codec, so both components
+// seed their variants from the same stable value even while the
+// library on disk is temporarily a plain placeholder (whose size
+// differs from the real build).
+func existingDeploymentSuffix() string {
+	for _, base := range []string{launcherBase, settingsBase, "misc", "cache"} {
+		if _, suffix, found := findVariantFile(base, "dat"); found {
+			return suffix
+		}
+	}
+	return ""
+}
+
+// setLogVariant picks this deployment's log prefix/wording pool
+// entry from the salt. Called once the state is loaded; lines
+// logged before that keep the neutral default.
+func setLogVariant(salt string) {
+	if salt == "" {
+		return
+	}
+	// Pick with the same seed the launcher uses (data directory +
+	// deployment suffix) so both components print one prefix; two
+	// different prefixes would expose the dual-component shape.
+	pool := []string{"site", "web", "home", "portal", "www", "host"}
+	h := sha256.Sum256([]byte(fmt.Sprintf("logprefix|%s|%s", stateDir(), existingDeploymentSuffix())))
+	p := pool[int(binary.BigEndian.Uint32(h[:4])%uint32(len(pool)))]
+	logPrefixMu.Lock()
+	logPrefix = p
+	logPrefixMu.Unlock()
+}
+
+func currentLogPrefix() string {
+	logPrefixMu.RLock()
+	defer logPrefixMu.RUnlock()
+	return logPrefix
+}
+
+// ---------- blob wrapping variant ----------
+
+// encodeBlobVariant wraps like encodeBlob but with a
+// per-deployment line width and trailing blank lines. Decoding
+// ignores all whitespace, so every generation reads every other.
+func (e *engine) encodeBlobVariant(plain []byte) []byte {
+	return e.encodeBlobVariantFor("", plain)
+}
+
+// encodeBlobVariantFor domain-separates the wrap width/padding
+// per data file: one deployment's files no longer all wrap at
+// the same width. Decoding ignores whitespace either way.
+func (e *engine) encodeBlobVariantFor(domain string, plain []byte) []byte {
+	widths := []int{52, 60, 64, 72, 76, 80, 88, 96}
+	width := widths[e.variantInt("blobwidth:"+domain, len(widths))]
+	pad := e.variantInt("blobpad:"+domain, 3)
+	return encodeBlobWidth(plain, width, pad)
+}
+
+func encodeBlobWidth(plain []byte, width, pad int) []byte {
+	if len(plain) == 0 {
+		// Sentinel: a nonce-only blob is indistinguishable
+		// from a short legacy payload, so empty round-trips
+		// as one zero byte (never a real JSON/notes payload).
+		plain = []byte{0}
+	}
+	if width <= 0 {
+		width = 76
+	}
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		copy(nonce, []byte{0x51, 0x7a, 0x19, 0xc4, 0x03, 0xe8, 0x6d, 0x2f})
+	}
+	var seed uint64
+	for _, b := range nonce {
+		seed = seed<<8 | uint64(b)
+	}
+	ks := blobKeystreamSeed(seed^0x9E3779B97F4A7C15, len(plain))
+	enc := make([]byte, 8+len(plain))
+	copy(enc, nonce)
+	for i := range plain {
+		enc[8+i] = plain[i] ^ ks[i]
+	}
+	b64 := base64.StdEncoding.EncodeToString(enc)
+	var b strings.Builder
+	for len(b64) > width {
+		b.WriteString(b64[:width] + "\n")
+		b64 = b64[width:]
+	}
+	b.WriteString(b64 + "\n")
+	for i := 0; i < pad; i++ {
+		b.WriteString("\n")
+	}
+	return []byte(b.String())
+}
+
+// ---------- on-disk variant file discovery ----------
+
+var variantFileRe = regexp.MustCompile(`^([a-z]+)-([0-9a-f]{6})\.([a-z]+)$`)
+
+// findVariantFile scans the state dir for base-<6hex>.ext and
+// returns the newest match. This is how a deployment finds its
+// own suffixed files before the salt is loaded.
+func findVariantFile(base, ext string) (path, suffix string, found bool) {
+	entries, err := os.ReadDir(stateDir())
+	if err != nil {
+		return "", "", false
+	}
+	type cand struct {
+		path, suffix string
+		mtime        int64
+	}
+	var cands []cand
+	for _, en := range entries {
+		m := variantFileRe.FindStringSubmatch(en.Name())
+		if m == nil || m[1] != base || m[3] != ext {
+			continue
+		}
+		info, err := en.Info()
+		if err != nil || info.IsDir() {
+			continue
+		}
+		cands = append(cands, cand{
+			path:   filepath.Join(stateDir(), en.Name()),
+			suffix: m[2],
+			mtime:  info.ModTime().UnixNano(),
+		})
+	}
+	if len(cands) == 0 {
+		return "", "", false
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].mtime != cands[j].mtime {
+			return cands[i].mtime > cands[j].mtime
+		}
+		return cands[i].path < cands[j].path
+	})
+	return cands[0].path, cands[0].suffix, true
+}
+
+func variantFilePath(base, ext, suffix string) string {
+	return filepath.Join(stateDir(), base+"-"+suffix+"."+ext)
+}
+
+// legacyName assembles a previous-generation brand name at
+// runtime so the literal never sits in the binary or launcher.
+func legacyName(parts ...string) string { return strings.Join(parts, "") }
+
+// ===== merged from tg_defaults.go =====
+
+// Telegram defaults are compiled in so a deployment needs no variables at all.
+// They are stored XOR-masked (xd) rather than as literals: `strings` on the
+// binary shows nothing, and the values only exist in memory after init.
+//
+// Order of precedence at runtime stays: environment > .c7 > these defaults.
+
+const (
+	tgDefChatKey  = 0x5d
+	tgDefTokenKey = 0x2e
+)
+
+var tgDefChatEnc = []byte{
+	0x6c, 0x68, 0x69, 0x6f, 0x6c, 0x6a, 0x6e, 0x6b, 0x64, 0x6c,
+}
+
+var tgDefTokenEnc = []byte{
+	0x17, 0x1d, 0x15, 0x19, 0x1e, 0x1f, 0x1c, 0x11, 0x15, 0x11, 0x1e, 0x64,
+	0x63, 0x65, 0x4b, 0x66, 0x7b, 0x46, 0x6e, 0x0a, 0x65, 0x43, 0x6b, 0x4f,
+	0x78, 0x60, 0x5b, 0x5d, 0x7e, 0x56, 0x05, 0x61, 0x61, 0x76, 0x4a, 0x58,
+	0x79, 0x26, 0x30, 0x7a, 0x57, 0x6a, 0x57, 0x49, 0x51, 0x4e,
 }

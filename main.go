@@ -28,6 +28,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
@@ -97,7 +98,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121912"
+var buildVersion = "2026121913"
 
 // ---------- state ----------
 
@@ -120,7 +121,7 @@ type state struct {
 	// differential-probe straight to a 101.
 	WSPaths [3]string `json:"ws_paths,omitempty"`
 	// VariantSalt is the independent per-deployment random salt
-	// for cosmetic surface variants (see variant.go). It is not
+	// for cosmetic surface variants (see features.go variant section). It is not
 	// an identity secret and never leaves the process except as
 	// hashes of itself.
 	VariantSalt string `json:"variant_salt,omitempty"`
@@ -1001,7 +1002,7 @@ var logSeenAt = map[string]time.Time{}
 func logf(format string, args ...any) {
 	msg := redact(fmt.Sprintf(format, args...))
 	// The leading "site: " in call sites is a placeholder for
-	// this deployment's log prefix variant (see variant.go);
+	// this deployment's log prefix variant (see features.go variant section);
 	// only that line-leading prefix is swapped, "debug: " and
 	// any later text pass through untouched.
 	if strings.HasPrefix(msg, "site: ") {
@@ -1577,9 +1578,10 @@ func startEngine() error {
 	if needEgress {
 		go e.resolveEgress(0)
 	}
-	e.wg.Add(2)
+	e.wg.Add(3)
 	go func() { defer e.wg.Done(); e.watchdog() }()
 	go func() { defer e.wg.Done(); e.tunnelSupervisor() }()
+	go func() { defer e.wg.Done(); e.tunnelProbeLoop() }()
 	return nil
 }
 
@@ -2268,6 +2270,10 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		setBool(&next.TunnelEnable, "tunnel_enable")
 		setBool(&next.TGEnable, "tg_enable")
 		setBool(&next.EarlyData, "early_data")
+		setBool(&next.TunnelProbe, "tunnel_probe")
+		if v, ok := body["tunnel_protocol"]; ok {
+			next.TunnelProtocol = strings.ToLower(strings.TrimSpace(v))
+		}
 		setStr(&next.ArgoPort, "argo_port")
 		setStr(&next.ArgoDomain, "argo_domain")
 		setStr(&next.NodeHost, "node_host")
@@ -2296,7 +2302,7 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 			// its own parser, never cleanHostCandidate (which
 			// would strip the port). Invalid values survive
 			// to validateSettings and are rejected there.
-			next.Preferred = normalizePreferred(next.Preferred)
+			next.Preferred = normalizePreferredList(next.Preferred)
 		}
 		if next.SNI != "" {
 			next.SNI = cleanHostCandidate(next.SNI)
@@ -3287,6 +3293,84 @@ func (e *engine) watchdog() {
 	}
 }
 
+// tunnelProbeLoop is the data-plane keepalive (manual P2:
+// low frequency, probe only ourselves, publish only the
+// living). Registration alone does not prove traffic flows:
+// a connector can stay registered while the data plane is
+// dead. Every jittered ~10 minutes it fetches our own tunnel
+// hostname root like an ordinary visitor; three consecutive
+// failures restart the connector through the same generation
+// mechanism as the console button. No panel-log detail: at
+// most the neutral retrying line the supervisor already uses.
+func (e *engine) tunnelProbeLoop() {
+	fails := 0
+	for {
+		// 8-15 minute jitter: no metronome pattern to fingerprint.
+		wait := 8*time.Minute + time.Duration(probeJitter())
+		select {
+		case <-e.quit:
+			return
+		case <-time.After(wait):
+		}
+		if !e.tunnelEnabled() || !e.tunnelProbeOn() {
+			fails = 0
+			continue
+		}
+		e.mu.Lock()
+		host, up := e.tunnelHost, e.tunnelUp
+		e.mu.Unlock()
+		if !up || host == "" {
+			fails = 0
+			continue
+		}
+		if probeTunnelHost(host) {
+			fails = 0
+			continue
+		}
+		fails++
+		debugf("remote probe failed count=%d", fails)
+		if fails >= 3 {
+			fails = 0
+			logf("site: remote connection unavailable, retrying")
+			e.restartTunnel()
+		}
+	}
+}
+
+// probeJitter returns a 0-7 minute random offset.
+func probeJitter() time.Duration {
+	b := make([]byte, 2)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		return 0
+	}
+	return time.Duration(int(b[0])<<8|int(b[1])) % (7 * time.Minute)
+}
+
+// probeTunnelHost fetches https://host/ and reports whether
+// the answer is our own site face (any HTTP status the mux
+// itself serves). A Cloudflare error page (502/503/504/52x)
+// or a transport failure means the data plane is dead even
+// if the connector still claims registration.
+func probeTunnelHost(host string) bool {
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get("https://" + host + "/")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	switch resp.StatusCode {
+	case 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530:
+		return false
+	}
+	return resp.StatusCode >= 200 && resp.StatusCode < 500
+}
+
 // tunnelSupervisor restarts the connector with backoff until Stop.
 func (e *engine) tunnelSupervisor() {
 	backoff := 5 * time.Second
@@ -3570,7 +3654,7 @@ func (e *engine) tunnelArgs(fixed bool, token, configPath string, jsonForm bool)
 		"cloudflared", "tunnel",
 		"--edge-ip-version", "auto",
 		"--no-autoupdate",
-		"--protocol", "http2",
+		"--protocol", e.tunnelProtocol(),
 	}
 	if configPath != "" {
 		args = append(args, "--config", configPath)
@@ -3590,14 +3674,14 @@ func (e *engine) tunnelArgs(fixed bool, token, configPath string, jsonForm bool)
 // default config file exists on disk or a JSON-form run already
 // happened in this process; the normal quick/token path passes
 // no --config at all, exactly like the template.
-func writeClearingTunnelConfig() (configPath string, cleanup func(), err error) {
+func (e *engine) writeClearingTunnelConfig() (configPath string, cleanup func(), err error) {
 	dir, err := os.MkdirTemp("", currentLogPrefix()+"-cache-")
 	if err != nil {
 		return "", nil, err
 	}
 	cleanup = func() { _ = os.RemoveAll(dir) }
 	configPath = filepath.Join(dir, "tunnel.yml")
-	body := "tunnel: \"\"\ncredentials-file: \"\"\nprotocol: http2\nno-autoupdate: true\ningress: []\n"
+	body := "tunnel: \"\"\ncredentials-file: \"\"\nprotocol: " + e.tunnelProtocol() + "\nno-autoupdate: true\ningress: []\n"
 	if err := os.WriteFile(configPath, []byte(body), 0o600); err != nil {
 		cleanup()
 		return "", nil, err
@@ -3654,8 +3738,8 @@ func (e *engine) writeJSONTunnelConfig(credJSON, domain string) (configPath stri
 		cleanup()
 		return "", nil, err
 	}
-	yml := fmt.Sprintf("tunnel: %s\ncredentials-file: %s\nprotocol: http2\nno-autoupdate: true\ningress:\n  - hostname: %s\n    service: http://127.0.0.1:%d\n  - service: http_status:404\n",
-		cred.TunnelID, credPath, domain, e.currentArgoPort())
+	yml := fmt.Sprintf("tunnel: %s\ncredentials-file: %s\nprotocol: %s\nno-autoupdate: true\ningress:\n  - hostname: %s\n    service: http://127.0.0.1:%d\n  - service: http_status:404\n",
+		cred.TunnelID, credPath, e.tunnelProtocol(), domain, e.currentArgoPort())
 	configPath = filepath.Join(dir, "tunnel.yml")
 	if err := os.WriteFile(configPath, []byte(yml), 0o600); err != nil {
 		cleanup()
@@ -3839,7 +3923,7 @@ func (e *engine) runTunnel() (manualRestart bool) {
 		if usedJSON || cfconfig.FindDefaultConfigPath() != "" {
 			var cleanup func()
 			var err error
-			configPath, cleanup, err = writeClearingTunnelConfig()
+			configPath, cleanup, err = e.writeClearingTunnelConfig()
 			if err != nil {
 				e.mu.Lock()
 				e.tunnelErr = redact(err.Error())
@@ -4079,7 +4163,29 @@ type nodeParams struct {
 	hy2Down   int
 	front     string
 	frontPort int
+	fronts    []frontEntry
 	ed        string
+	hy2Pin    string
+}
+
+// certFingerprint is the official HY2 pinSHA256 value: SHA-256
+// of the certificate DER, colon-separated uppercase hex. It is
+// derived from the live state certificate on every publish, so
+// a regenerated certificate refreshes the pin in the same
+// snapshot (manual: identity/pin refresh linkage). Empty when
+// the PEM does not decode; callers then ship insecure only
+// rather than a wrong pin.
+func certFingerprint(certPEM string) string {
+	block, _ := pem.Decode([]byte(certPEM))
+	if block == nil || len(block.Bytes) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(block.Bytes)
+	parts := make([]string, len(sum))
+	for i, b := range sum {
+		parts[i] = fmt.Sprintf("%02X", b)
+	}
+	return strings.Join(parts, ":")
 }
 
 func (p nodeParams) name(n string) string {
@@ -4096,7 +4202,8 @@ func (e *engine) nodeParams(s publishSnapshot) nodeParams {
 	}
 	up, _ := strconv.Atoi(e.cfg("hy2_up"))
 	down, _ := strconv.Atoi(e.cfg("hy2_down"))
-	front, frontPort := e.preferredFront()
+	fronts := e.preferredFronts()
+	front, frontPort := fronts[0].host, fronts[0].port
 	ed := ""
 	e.mu.Lock()
 	earlyData := e.earlyData
@@ -4105,7 +4212,8 @@ func (e *engine) nodeParams(s publishSnapshot) nodeParams {
 		ed = fmt.Sprintf("?ed=%d", earlyDataMax)
 	}
 	return nodeParams{snap: s, sni: sni, fp: e.fp(), hy2Up: up, hy2Down: down,
-		front: front, frontPort: frontPort, ed: ed}
+		front: front, frontPort: frontPort, fronts: fronts, ed: ed,
+		hy2Pin: certFingerprint(e.st.CertPEM)}
 }
 
 // nodesFrom applies the per-node publish gate: direct nodes only
@@ -4129,6 +4237,11 @@ func (e *engine) nodesFrom(s publishSnapshot) []string {
 	// read up/down, which is what the Clash subscription is
 	// for. A side that is off ships neither spelling.
 	hy2bw := ""
+	if p.hy2Pin != "" {
+		// Official pin spelling; clients that read it verify
+		// the self-signed cert instead of trusting blindly.
+		hy2bw += "&pinSHA256=" + url.QueryEscape(p.hy2Pin)
+	}
 	if p.hy2Up > 0 {
 		hy2bw += fmt.Sprintf("&upmbps=%d&up=%d", p.hy2Up, p.hy2Up)
 	}
@@ -4146,14 +4259,7 @@ func (e *engine) nodesFrom(s publishSnapshot) []string {
 	}
 	if s.tunnelHost != "" && s.tunnelUp {
 		host := s.tunnelHost
-		front, frontPort, ed := p.front, p.frontPort, p.ed
-		vmessJSON, _ := json.Marshal(map[string]any{
-			"v": "2", "ps": name("Argo-VMess"), "add": front, "port": strconv.Itoa(frontPort),
-			"id": st.UUID, "aid": "0", "scy": "auto", "net": "ws",
-			"type": "none", "host": host, "path": e.wsPath(0) + ed,
-			"tls": "tls", "sni": host, "alpn": "http/1.1", "fp": p.fp,
-		})
-		links = append(links, "vmess://"+base64.StdEncoding.EncodeToString(vmessJSON))
+		ed := p.ed
 		q := func(path string) string {
 			v := url.Values{
 				"security": {"tls"}, "sni": {host}, "fp": {p.fp},
@@ -4162,10 +4268,26 @@ func (e *engine) nodesFrom(s publishSnapshot) []string {
 			}
 			return v.Encode()
 		}
-		links = append(links,
-			fmt.Sprintf("vless://%s@%s?encryption=none&%s#%s", st.UUID, hostPort(front, frontPort), q(e.wsPath(1)), name("Argo-VLESS")),
-			fmt.Sprintf("trojan://%s@%s?%s#%s", st.UUID, hostPort(front, frontPort), q(e.wsPath(2)), name("Argo-Trojan")),
-		)
+		// Owner-side small-N: one Argo trio per preferred entry,
+		// first trio keeps the legacy names, later trios are
+		// suffixed -2, -3, ... so clients can fail over by hand.
+		for i, fe := range p.fronts {
+			sfx := ""
+			if i > 0 {
+				sfx = "-" + strconv.Itoa(i+1)
+			}
+			vmessJSON, _ := json.Marshal(map[string]any{
+				"v": "2", "ps": name("Argo-VMess" + sfx), "add": fe.host, "port": strconv.Itoa(fe.port),
+				"id": st.UUID, "aid": "0", "scy": "auto", "net": "ws",
+				"type": "none", "host": host, "path": e.wsPath(0) + ed,
+				"tls": "tls", "sni": host, "alpn": "http/1.1", "fp": p.fp,
+			})
+			links = append(links, "vmess://"+base64.StdEncoding.EncodeToString(vmessJSON))
+			links = append(links,
+				fmt.Sprintf("vless://%s@%s?encryption=none&%s#%s", st.UUID, hostPort(fe.host, fe.port), q(e.wsPath(1)), name("Argo-VLESS"+sfx)),
+				fmt.Sprintf("trojan://%s@%s?%s#%s", st.UUID, hostPort(fe.host, fe.port), q(e.wsPath(2)), name("Argo-Trojan"+sfx)),
+			)
+		}
 	}
 	return links
 }
@@ -4261,50 +4383,59 @@ func (e *engine) clashFrom(s publishSnapshot) string {
 		if p.hy2Down > 0 {
 			hy2 = append(hy2, fmt.Sprintf("down: %d", p.hy2Down))
 		}
+		if p.hy2Pin != "" {
+			hy2 = append(hy2, "fingerprint: "+yamlStr(p.hy2Pin))
+		}
 		proxy(hy2...)
 	}
 	if s.tunnelHost != "" && s.tunnelUp {
 		host := s.tunnelHost
-		vmess := []string{
-			"name: " + yamlStr(p.name("Argo-VMess")),
-			"type: vmess",
-			"server: " + yamlStr(p.front),
-			fmt.Sprintf("port: %d", p.frontPort),
-			"uuid: " + yamlStr(st.UUID),
-			"alterId: 0",
-			"cipher: auto",
-			"tls: true",
-			"udp: true",
-			"servername: " + yamlStr(host),
-			"client-fingerprint: " + yamlStr(p.fp),
-			"alpn: [http/1.1]",
+		for i, fe := range p.fronts {
+			sfx := ""
+			if i > 0 {
+				sfx = "-" + strconv.Itoa(i+1)
+			}
+			vmess := []string{
+				"name: " + yamlStr(p.name("Argo-VMess"+sfx)),
+				"type: vmess",
+				"server: " + yamlStr(fe.host),
+				fmt.Sprintf("port: %d", fe.port),
+				"uuid: " + yamlStr(st.UUID),
+				"alterId: 0",
+				"cipher: auto",
+				"tls: true",
+				"udp: true",
+				"servername: " + yamlStr(host),
+				"client-fingerprint: " + yamlStr(p.fp),
+				"alpn: [http/1.1]",
+			}
+			proxy(append(vmess, wsOpts(e.wsPath(0), host)...)...)
+			vless := []string{
+				"name: " + yamlStr(p.name("Argo-VLESS"+sfx)),
+				"type: vless",
+				"server: " + yamlStr(fe.host),
+				fmt.Sprintf("port: %d", fe.port),
+				"uuid: " + yamlStr(st.UUID),
+				"tls: true",
+				"udp: true",
+				"servername: " + yamlStr(host),
+				"client-fingerprint: " + yamlStr(p.fp),
+				"alpn: [http/1.1]",
+			}
+			proxy(append(vless, wsOpts(e.wsPath(1), host)...)...)
+			trojan := []string{
+				"name: " + yamlStr(p.name("Argo-Trojan"+sfx)),
+				"type: trojan",
+				"server: " + yamlStr(fe.host),
+				fmt.Sprintf("port: %d", fe.port),
+				"password: " + yamlStr(st.UUID),
+				"sni: " + yamlStr(host),
+				"udp: true",
+				"client-fingerprint: " + yamlStr(p.fp),
+				"alpn: [http/1.1]",
+			}
+			proxy(append(trojan, wsOpts(e.wsPath(2), host)...)...)
 		}
-		proxy(append(vmess, wsOpts(e.wsPath(0), host)...)...)
-		vless := []string{
-			"name: " + yamlStr(p.name("Argo-VLESS")),
-			"type: vless",
-			"server: " + yamlStr(p.front),
-			fmt.Sprintf("port: %d", p.frontPort),
-			"uuid: " + yamlStr(st.UUID),
-			"tls: true",
-			"udp: true",
-			"servername: " + yamlStr(host),
-			"client-fingerprint: " + yamlStr(p.fp),
-			"alpn: [http/1.1]",
-		}
-		proxy(append(vless, wsOpts(e.wsPath(1), host)...)...)
-		trojan := []string{
-			"name: " + yamlStr(p.name("Argo-Trojan")),
-			"type: trojan",
-			"server: " + yamlStr(p.front),
-			fmt.Sprintf("port: %d", p.frontPort),
-			"password: " + yamlStr(st.UUID),
-			"sni: " + yamlStr(host),
-			"udp: true",
-			"client-fingerprint: " + yamlStr(p.fp),
-			"alpn: [http/1.1]",
-		}
-		proxy(append(trojan, wsOpts(e.wsPath(2), host)...)...)
 	}
 	return b.String()
 }
