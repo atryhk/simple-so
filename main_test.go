@@ -2047,6 +2047,11 @@ func TestPreview429RetryAfterTitleCaseRound5c(t *testing.T) {
 	if got := rec.Header().Get("Retry-After"); got != "30" {
 		t.Fatalf("429 Retry-After = %q, want 30", got)
 	}
+	// 1918: the 429 keeps Retry-After and gains the site error
+	// face's Cache-Control: no-store.
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("429 Cache-Control %q, want no-store", cc)
+	}
 	body := rec.Body.String()
 	if !strings.Contains(body, "<title>Busy</title>") ||
 		!strings.Contains(body, "429 — Busy") {

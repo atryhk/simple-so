@@ -1272,6 +1272,11 @@ func TestPreviewErrorSiteStyle(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
 		t.Fatalf("preview error content type %q, want site HTML", ct)
 	}
+	// 1918: preview errors carry the site error face's
+	// Cache-Control: no-store, like every other error page.
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("preview error Cache-Control %q, want no-store", cc)
+	}
 	if !strings.Contains(rec.Body.String(), "<!doctype html>") {
 		t.Fatalf("preview error not in site style: %.120q", rec.Body.String())
 	}

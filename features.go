@@ -2611,6 +2611,7 @@ func (e *engine) previewError(w http.ResponseWriter, code int, msg string) {
 		body += `<p>` + detail + `</p>`
 	}
 	body += `<p><a href="/image-preview">Back to Image Preview</a></p></body></html>`
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	if code == http.StatusTooManyRequests {
