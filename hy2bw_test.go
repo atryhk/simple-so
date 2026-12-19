@@ -7,9 +7,10 @@ import (
 )
 
 // HY2 bandwidth is client-perspective end to end: console
-// hy2_up (client upload) ships as link upmbps and hy2_down
-// (client download) as downmbps, same direction NekoBox
-// shows. Defaults 50/100 ship; explicit 0 turns a side off.
+// hy2_up (client upload) ships as link upmbps/up and
+// hy2_down (client download) as downmbps/down, same
+// direction NekoBox shows (its importer reads up/down only).
+// Defaults 50/100 ship; explicit 0 turns a side off.
 func TestHY2LinkBandwidth(t *testing.T) {
 	hy2 := func(e *engine) string {
 		for _, l := range e.nodes() {
@@ -23,19 +24,21 @@ func TestHY2LinkBandwidth(t *testing.T) {
 	e := testEngine()
 	// Defaults ship same-direction: client up 50, down 100.
 	got := hy2(e)
-	if !strings.Contains(got, "&upmbps=50") || !strings.Contains(got, "&downmbps=100") {
-		t.Fatalf("default bandwidth must ship client-direction: %s", got)
+	if !strings.Contains(got, "&upmbps=50") || !strings.Contains(got, "&downmbps=100") ||
+		!strings.Contains(got, "&up=50") || !strings.Contains(got, "&down=100") {
+		t.Fatalf("default bandwidth must ship client-direction both spellings: %s", got)
 	}
 	if !strings.Contains(got, "sni=www.iij.ad.jp") {
 		t.Fatalf("default SNI must be www.iij.ad.jp: %s", got)
 	}
 	e.saved.HY2Down = "0"
 	got = hy2(e)
-	if !strings.Contains(got, "&upmbps=50") || strings.Contains(got, "downmbps") {
+	if !strings.Contains(got, "&upmbps=50") || !strings.Contains(got, "&up=50") ||
+		strings.Contains(got, "downmbps") || strings.Contains(got, "&down=") {
 		t.Fatalf("explicit 0 side must ship alone: %s", got)
 	}
 	e.saved.HY2Up = "junk"
-	if got := hy2(e); strings.Contains(got, "mbps") {
+	if got := hy2(e); strings.Contains(got, "mbps") || strings.Contains(got, "&up=") || strings.Contains(got, "&down=") {
 		t.Fatalf("invalid value must ship nothing: %s", got)
 	}
 }
@@ -72,8 +75,9 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 	// Saved 150/100: link same-direction, inbound crossed.
 	e := testEngine()
 	e.saved.HY2Up, e.saved.HY2Down = "150", "100"
-	if got := hy2link(e); !strings.Contains(got, "&upmbps=150") || !strings.Contains(got, "&downmbps=100") {
-		t.Fatalf("saved 150/100 must ship up150/down100: %s", got)
+	if got := hy2link(e); !strings.Contains(got, "&upmbps=150") || !strings.Contains(got, "&downmbps=100") ||
+		!strings.Contains(got, "&up=150") || !strings.Contains(got, "&down=100") {
+		t.Fatalf("saved 150/100 must ship up150/down100 both spellings: %s", got)
 	}
 	if in := inbound(e); in["up_mbps"] != float64(100) || in["down_mbps"] != float64(150) {
 		t.Fatalf("inbound must cross once: up=%v down=%v", in["up_mbps"], in["down_mbps"])
@@ -88,7 +92,8 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 	// Single side off: no 0 written, other side still set.
 	e = testEngine()
 	e.saved.HY2Up, e.saved.HY2Down = "0", "100"
-	if got := hy2link(e); strings.Contains(got, "upmbps") || !strings.Contains(got, "&downmbps=100") {
+	if got := hy2link(e); strings.Contains(got, "upmbps") || strings.Contains(got, "&up=") ||
+		!strings.Contains(got, "&downmbps=100") || !strings.Contains(got, "&down=100") {
 		t.Fatalf("up off must ship down only: %s", got)
 	}
 	if in := inbound(e); in["up_mbps"] != float64(100) {
@@ -100,8 +105,8 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 	// Both off: no mbps in link, ignore_client_bandwidth on.
 	e = testEngine()
 	e.saved.HY2Up, e.saved.HY2Down = "0", "0"
-	if got := hy2link(e); strings.Contains(got, "mbps") {
-		t.Fatalf("both off must ship no mbps: %s", got)
+	if got := hy2link(e); strings.Contains(got, "mbps") || strings.Contains(got, "&up=") || strings.Contains(got, "&down=") {
+		t.Fatalf("both off must ship no bandwidth params: %s", got)
 	}
 	if in := inbound(e); in["ignore_client_bandwidth"] != true {
 		t.Fatalf("both off must ignore client bandwidth: %v", in)
@@ -115,8 +120,9 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 	t.Setenv("HY2_UP_MBPS", "150")
 	t.Setenv("HY2_DOWN_MBPS", "100")
 	e = testEngine()
-	if got := hy2link(e); !strings.Contains(got, "&upmbps=150") || !strings.Contains(got, "&downmbps=100") {
-		t.Fatalf("env 150/100 must ship up150/down100: %s", got)
+	if got := hy2link(e); !strings.Contains(got, "&upmbps=150") || !strings.Contains(got, "&downmbps=100") ||
+		!strings.Contains(got, "&up=150") || !strings.Contains(got, "&down=100") {
+		t.Fatalf("env 150/100 must ship up150/down100 both spellings: %s", got)
 	}
 }
 

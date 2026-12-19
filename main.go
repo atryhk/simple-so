@@ -4078,12 +4078,18 @@ func (e *engine) nodesFrom(s publishSnapshot) []string {
 	// downmbps (NekoBox max down). No swap here; the only
 	// crossing is at the server inbound above. Only configured
 	// sides ship; explicit 0 turns a side off.
+	// Both alias spellings ship: upmbps/downmbps (sing-box
+	// style) and up/down (mihomo-family importers such as
+	// NekoBox read only these, leaving the fields blank
+	// otherwise). Same values, same direction; clients that
+	// know one spelling ignore the other. A side that is off
+	// ships neither spelling.
 	hy2bw := ""
 	if up, _ := strconv.Atoi(e.cfg("hy2_up")); up > 0 {
-		hy2bw += fmt.Sprintf("&upmbps=%d", up)
+		hy2bw += fmt.Sprintf("&upmbps=%d&up=%d", up, up)
 	}
 	if down, _ := strconv.Atoi(e.cfg("hy2_down")); down > 0 {
-		hy2bw += fmt.Sprintf("&downmbps=%d", down)
+		hy2bw += fmt.Sprintf("&downmbps=%d&down=%d", down, down)
 	}
 	links := []string{}
 	if s.nodeReady {
