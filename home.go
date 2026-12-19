@@ -595,8 +595,29 @@ func (e *engine) assetTagFace(face, body string) string {
 	if face == "" {
 		face = "direct"
 	}
+	// The tag is a pure function of (salt, face, body), all
+	// fixed for the process: memoize it instead of re-rendering
+	// and re-hashing the full asset on every page view.
+	key := "tag|" + face + "|" + strconv.Itoa(len(body)) + "|" + body[:min(64, len(body))]
+	e.assetMu.Lock()
+	if e.assetCache != nil {
+		if c, ok := e.assetCache[key]; ok {
+			e.assetMu.Unlock()
+			return c.etag
+		}
+	}
+	e.assetMu.Unlock()
 	sum := sha256.Sum256([]byte(e.variantSalt() + "\x00asset\x00" + face + "\x00" + e.renderAsset(body)))
-	return hex.EncodeToString(sum[:])[:24]
+	tag := hex.EncodeToString(sum[:])[:24]
+	e.assetMu.Lock()
+	if e.assetCache == nil {
+		e.assetCache = map[string]cachedAsset{}
+	}
+	if len(e.assetCache) < 64 {
+		e.assetCache[key] = cachedAsset{etag: tag}
+	}
+	e.assetMu.Unlock()
+	return tag
 }
 
 // assetTag is the direct-face tag (the common case, and what
@@ -630,14 +651,24 @@ type cachedAsset struct {
 // hammering burn CPU for a static answer.
 func (e *engine) cachedRender(key, face string, render func() []byte, etagBody string) cachedAsset {
 	e.assetMu.Lock()
+	if e.assetCache != nil {
+		if c, ok := e.assetCache[key]; ok && c.body != nil {
+			e.assetMu.Unlock()
+			return c
+		}
+	}
+	e.assetMu.Unlock()
+	// Render and tag outside the lock: assetTagFace takes
+	// assetMu itself for its own memo entry.
+	c := cachedAsset{body: render(), etag: `"` + e.assetTagFace(face, etagBody) + `"`}
+	e.assetMu.Lock()
 	defer e.assetMu.Unlock()
 	if e.assetCache == nil {
 		e.assetCache = map[string]cachedAsset{}
 	}
-	if c, ok := e.assetCache[key]; ok {
-		return c
+	if existing, ok := e.assetCache[key]; ok && existing.body != nil {
+		return existing
 	}
-	c := cachedAsset{body: render(), etag: `"` + e.assetTagFace(face, etagBody) + `"`}
 	if len(e.assetCache) < 64 {
 		e.assetCache[key] = c
 	}
@@ -646,10 +677,8 @@ func (e *engine) cachedRender(key, face string, render func() []byte, etagBody s
 
 func (e *engine) serveAsset(w http.ResponseWriter, r *http.Request, contentType, body string) {
 	face := faceOf(r)
-	sum := sha256.Sum256([]byte(body))
-	key := face + "|" + hex.EncodeToString(sum[:8])
+	key := face + "|" + contentType
 	cached := e.cachedRender(key, face, func() []byte { return []byte(e.renderAsset(body)) }, body)
-	rendered := string(cached.body)
 	etag := cached.etag
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "public, max-age=86400")
@@ -658,8 +687,8 @@ func (e *engine) serveAsset(w http.ResponseWriter, r *http.Request, contentType,
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(rendered)))
-	_, _ = io.WriteString(w, rendered)
+	w.Header().Set("Content-Length", strconv.Itoa(len(cached.body)))
+	_, _ = w.Write(cached.body)
 }
 
 // themeColor is the deployment's pick from a pool of near-

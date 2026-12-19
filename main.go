@@ -23,6 +23,7 @@ import "C"
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/ecdsa"
@@ -98,7 +99,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121913"
+var buildVersion = "2026121914"
 
 // ---------- state ----------
 
@@ -889,9 +890,11 @@ type engine struct {
 	memLimitMB       int
 	tunnelRestart    chan uint64
 	tunnelRestartGen uint64
-	connSem          chan struct{}
+	connGov          *connGovernor
 	httpSem          chan struct{}
 	publishMu        sync.Mutex
+	lastPublishHash  [32]byte   // guarded by publishMu
+	lastPublishOK    bool       // guarded by publishMu
 	stateMu          sync.Mutex // serializes state-file rewrites (egress cache)
 	readyLogged      bool
 	gameOnce         sync.Once
@@ -936,6 +939,7 @@ type engine struct {
 	jsonConfigUsed bool
 	earlyData      bool // decided once at startup; node+inbound pair
 	tunnelRestarts int
+	tunnelEpoch    uint64 // bumped per connector round and on every withdraw; late log lines from older rounds are dropped
 	lastProblemLog time.Time
 	healCount      int
 	health         string
@@ -1532,7 +1536,7 @@ func startEngine() error {
 		quit: make(chan struct{}), tunnelRestart: make(chan uint64, 1),
 	}
 	e.memLimitMB = applyMemoryBudget()
-	e.connSem = make(chan struct{}, e.maxConn())
+	e.connGov = newConnGovernor()
 	e.httpSem = make(chan struct{}, 64)
 	e.earlyData = e.earlyDataOn()
 	e.publishPort = port
@@ -1937,6 +1941,11 @@ func (e *engine) notFound(w http.ResponseWriter) { e.write404(w, false) }
 
 func (e *engine) write404(w http.ResponseWriter, door bool) {
 	page := e.notFoundPage(door)
+	// Same header face on every 404, signed in or not: no
+	// preset header from an earlier handler stage may leak
+	// into it and become a session-validity oracle.
+	w.Header().Del("Cache-Control")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Length", strconv.Itoa(len(page)))
 	w.WriteHeader(http.StatusNotFound)
@@ -2011,8 +2020,8 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 	}
 	serveSub := func(w http.ResponseWriter, r *http.Request) {
 		e.waitCountry(r)
-		snap := e.snapshot()
-		links := e.nodesFrom(snap)
+		b := e.bundle()
+		links := b.links
 		if len(links) == 0 {
 			// Nothing publishable yet (direct host unconfirmed and
 			// tunnel unregistered): say so instead of handing a
@@ -2032,7 +2041,7 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 			// carries HY2 up/down into NekoBox (its hysteria2://
 			// link parser ignores bandwidth params upstream).
 			w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-			_, _ = io.WriteString(w, e.clashFrom(snap))
+			_, _ = io.WriteString(w, e.clashOf(b))
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain")
@@ -2121,13 +2130,14 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 			// take one here (counting direct WS twice halved
 			// its capacity and broke max_conn=1 outright).
 			if origin {
-				if !e.acquireConn() {
+				wsKey := clientConnKey(r)
+				if !e.acquireConnKey(wsKey) {
 					w.Header().Set("Retry-After", "30")
 					w.WriteHeader(http.StatusServiceUnavailable)
 					_, _ = io.WriteString(w, "busy\n")
 					return
 				}
-				defer e.releaseConn()
+				defer e.releaseConnKey(wsKey, false)
 			}
 			in.serveWS(w, r, e)
 		case path == "/healthz":
@@ -2200,24 +2210,29 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 // heading. Wrong password, throttled attempts and every other
 // failure answer the same byte-identical 404.
 func (e *engine) serveLogin(w http.ResponseWriter, r *http.Request, cp string) {
-	key := loginKey(r)
-	if !beginLoginAttempt(key) {
+	specs := loginSpecs(r)
+	if !beginLoginSpecs(specs) {
 		e.notFound(w)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	_ = r.ParseForm()
-	if subtle.ConstantTimeCompare([]byte(r.FormValue("password")), []byte(e.consolePassword())) != 1 {
+	// PostForm only: a password in the query string would land
+	// in logs and browser history. Compare hashes so length
+	// does not leak through the constant-time compare.
+	given := sha256.Sum256([]byte(r.PostFormValue("password")))
+	want := sha256.Sum256([]byte(e.consolePassword()))
+	if subtle.ConstantTimeCompare(given[:], want[:]) != 1 {
 		// No artificial delay: a fixed failure sleep would make
 		// this endpoint distinguishable from an unknown path by
 		// timing alone. The reserved-attempt budget is the
 		// throttle; failure, lockout and unknown path all answer
 		// the same 404 at the same speed.
-		finishLoginAttempt(key, false)
+		finishLoginSpecs(specs, false)
 		e.notFound(w)
 		return
 	}
-	finishLoginAttempt(key, true)
+	finishLoginSpecs(specs, true)
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookieName, Value: newSession(), Path: cp,
 		MaxAge: 30 * 24 * 3600, HttpOnly: true, SameSite: http.SameSiteLaxMode,
@@ -2231,6 +2246,9 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 	if path == cp && r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Robots-Tag", "noindex")
+		w.Header().Set("X-Frame-Options", "DENY")
 		_, _ = io.WriteString(w, e.consolePage())
 		return
 	}
@@ -2541,7 +2559,7 @@ func (m *multiListener) Close() error {
 func (m *multiListener) Addr() net.Addr { return m.lns[0].Addr() }
 
 func (e *engine) startHTTP() error {
-	srv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", e.currentArgoPort()), Handler: e.originHandler(), ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}
+	srv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", e.currentArgoPort()), Handler: e.originHandler(), ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
 	ln, err := listenLoopback(e.currentArgoPort())
 	if err != nil {
 		logf("site: local port unavailable, retrying")
@@ -2673,7 +2691,7 @@ func (e *engine) startFront() error {
 	e.frontLn = ln
 	e.mu.Unlock()
 	cl := &chanListener{ch: make(chan net.Conn, 16), addr: ln.Addr(), done: make(chan struct{})}
-	web := &http.Server{Handler: e.handler(), ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}
+	web := &http.Server{Handler: e.handler(), ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
 	e.mu.Lock()
 	oldSrv, oldCL := e.frontSrv, e.frontCL
 	e.frontSrv, e.frontCL = web, cl
@@ -2715,28 +2733,140 @@ func (e *engine) startFront() error {
 	return nil
 }
 
-// acquireConn takes one long-connection slot (direct front-door
-// connections and tunnel WS upgrades share the cap). A nil
-// semaphore (unit-test engines) means uncapped.
-func (e *engine) acquireConn() bool {
-	if e.connSem == nil {
-		return true
-	}
-	select {
-	case e.connSem <- struct{}{}:
-		return true
-	default:
-		return false
-	}
+// connGovernor is the single connection budget: total cap
+// (read live from max_conn, so a console save takes effect
+// without restart), a per-source-prefix cap so one source
+// cannot take every slot, an HTTP sub-pool so web keepalives
+// cannot starve the proxy classes, and a small loopback
+// reserve so the watchdog probe never queues behind a flood
+// and misreads a full house as a dead front door (which used
+// to self-heal-restart the whole core under load).
+type connGovernor struct {
+	mu    sync.Mutex
+	total int
+	http  int
+	loop  int
+	per   map[string]int
 }
 
-func (e *engine) releaseConn() {
-	if e.connSem == nil {
+func newConnGovernor() *connGovernor { return &connGovernor{per: map[string]int{}} }
+
+// connPrefixKey buckets a client address for caps and login
+// limits: IPv4 exact, IPv6 by /64 (address rotation inside a
+// delegated prefix must not mint fresh budgets), loopback as
+// one trusted local bucket.
+func connPrefixKey(ip net.IP) string {
+	if ip == nil {
+		return "peer:unknown"
+	}
+	if ip.IsLoopback() {
+		return "loop"
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return "peer:" + v4.String()
+	}
+	return "peer:" + ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+func connKeyOf(remote string) string {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	return connPrefixKey(net.ParseIP(host))
+}
+
+// clientConnKey keys a request by its real client prefix,
+// trusting the CDN client-IP header only from the loopback
+// tunnel connector (same rule as loginKey/clientAddrKey).
+func clientConnKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip != nil && ip.IsLoopback() {
+		if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip"))); cf != nil {
+			return connPrefixKey(cf)
+		}
+	}
+	return connPrefixKey(ip)
+}
+
+func (e *engine) acquireConnKey(key string) bool {
+	g := e.connGov
+	if g == nil {
+		return true
+	}
+	limit := e.maxConn()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if key == "loop" {
+		if g.loop >= 8 {
+			return false
+		}
+		g.loop++
+		return true
+	}
+	perCap := limit / 2
+	if perCap < 16 {
+		perCap = 16
+	}
+	if perCap > 64 {
+		perCap = 64
+	}
+	if limit < perCap {
+		perCap = limit
+	}
+	if g.total >= limit || g.per[key] >= perCap {
+		return false
+	}
+	g.total++
+	g.per[key]++
+	return true
+}
+
+// markConnHTTP moves an already-counted front-door connection
+// into the HTTP sub-pool; false means the sub-pool is full and
+// the caller closes the connection (releasing its slot).
+func (e *engine) markConnHTTP(key string) bool {
+	g := e.connGov
+	if g == nil || key == "loop" {
+		return true
+	}
+	limit := e.maxConn()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if limit >= 8 && g.http >= limit-limit/4 {
+		return false
+	}
+	g.http++
+	return true
+}
+
+func (e *engine) releaseConnKey(key string, httpClass bool) {
+	g := e.connGov
+	if g == nil {
 		return
 	}
-	select {
-	case <-e.connSem:
-	default:
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if key == "loop" {
+		if g.loop > 0 {
+			g.loop--
+		}
+		return
+	}
+	if httpClass && g.http > 0 {
+		g.http--
+	}
+	if g.total > 0 {
+		g.total--
+	}
+	if g.per[key] > 1 {
+		g.per[key]--
+	} else {
+		delete(g.per, key)
 	}
 }
 
@@ -2746,16 +2876,19 @@ type releaseConnWrap struct {
 	net.Conn
 	once sync.Once
 	e    *engine
+	key  string
+	http bool
 }
 
 func (c *releaseConnWrap) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(c.e.releaseConn)
+	c.once.Do(func() { c.e.releaseConnKey(c.key, c.http) })
 	return err
 }
 
 func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
-	if !e.acquireConn() {
+	key := connKeyOf(conn.RemoteAddr().String())
+	if !e.acquireConnKey(key) {
 		_ = conn.Close()
 		return
 	}
@@ -2773,7 +2906,7 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 	}
 	if len(head) == 0 {
 		_ = conn.Close()
-		e.releaseConn()
+		e.releaseConnKey(key, false)
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
@@ -2785,11 +2918,16 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_, _ = io.WriteString(conn, resp)
 		_ = conn.Close()
-		e.releaseConn()
+		e.releaseConnKey(key, false)
 		return
 	}
 	if classifyFront(head) == frontHTTP {
-		pc := &releaseConnWrap{e: e, Conn: &prefixConn{Conn: conn, r: io.MultiReader(strings.NewReader(string(head)), conn)}}
+		if !e.markConnHTTP(key) {
+			_ = conn.Close()
+			e.releaseConnKey(key, false)
+			return
+		}
+		pc := &releaseConnWrap{e: e, key: key, http: true, Conn: &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(head), conn)}}
 		select {
 		case cl.ch <- pc:
 		case <-cl.done:
@@ -2797,8 +2935,8 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 		}
 		return
 	}
-	defer e.releaseConn()
-	up, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", e.realityPort), 5*time.Second)
+	defer e.releaseConnKey(key, false)
+	up, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", e.realityPort), 2*time.Second)
 	if err != nil {
 		_ = conn.Close()
 		return
@@ -2875,12 +3013,21 @@ func (c *hostPeekConn) peek() {
 	_ = c.Conn.SetReadDeadline(time.Now().Add(readHeaderTimeout))
 	defer func() { _ = c.Conn.SetReadDeadline(time.Time{}) }()
 	tmp := make([]byte, 4096)
+	scanned := 0
 	for len(c.buf) < 64<<10 {
 		n, err := c.Conn.Read(tmp)
 		if n > 0 {
 			c.buf = append(c.buf, tmp[:n]...)
 		}
-		if err != nil || headerHeadComplete(c.buf) {
+		// Incremental head-terminator scan: a slow-drip head
+		// must not cost a full rescan per chunk (O(n^2)).
+		from := scanned - 3
+		if from < 0 {
+			from = 0
+		}
+		complete := headerHeadComplete(c.buf[from:])
+		scanned = len(c.buf)
+		if err != nil || complete {
 			break
 		}
 	}
@@ -2916,8 +3063,7 @@ func (c *hostPeekConn) peek() {
 }
 
 func headerHeadComplete(b []byte) bool {
-	s := string(b)
-	return strings.Contains(s, "\r\n\r\n") || strings.Contains(s, "\n\n")
+	return bytes.Contains(b, []byte("\r\n\r\n")) || bytes.Contains(b, []byte("\n\n"))
 }
 
 // rewriteAsterisk rewrites an OPTIONS * request head to
@@ -3304,6 +3450,8 @@ func (e *engine) watchdog() {
 // most the neutral retrying line the supervisor already uses.
 func (e *engine) tunnelProbeLoop() {
 	fails := 0
+	var failEpoch uint64
+	failHost := ""
 	for {
 		// 8-15 minute jitter: no metronome pattern to fingerprint.
 		wait := 8*time.Minute + time.Duration(probeJitter())
@@ -3313,24 +3461,38 @@ func (e *engine) tunnelProbeLoop() {
 		case <-time.After(wait):
 		}
 		if !e.tunnelEnabled() || !e.tunnelProbeOn() {
-			fails = 0
+			fails, failHost = 0, ""
 			continue
 		}
 		e.mu.Lock()
-		host, up := e.tunnelHost, e.tunnelUp
+		host, up, epoch := e.tunnelHost, e.tunnelUp, e.tunnelEpoch
 		e.mu.Unlock()
 		if !up || host == "" {
-			fails = 0
+			fails, failHost = 0, ""
 			continue
 		}
-		if probeTunnelHost(host) {
-			fails = 0
+		ok := probeTunnelHost(host)
+		// Identity check on the way back: if the tunnel was
+		// restarted or re-pointed while the probe was in
+		// flight, the result belongs to the old round and
+		// must not count against (or for) the new one.
+		e.mu.Lock()
+		current := epoch == e.tunnelEpoch && host == e.tunnelHost && e.tunnelUp
+		e.mu.Unlock()
+		if !current {
 			continue
+		}
+		if ok {
+			fails, failHost = 0, ""
+			continue
+		}
+		if failEpoch != epoch || failHost != host {
+			fails, failEpoch, failHost = 0, epoch, host
 		}
 		fails++
 		debugf("remote probe failed count=%d", fails)
 		if fails >= 3 {
-			fails = 0
+			fails, failHost = 0, ""
 			logf("site: remote connection unavailable, retrying")
 			e.restartTunnel()
 		}
@@ -3347,10 +3509,12 @@ func probeJitter() time.Duration {
 }
 
 // probeTunnelHost fetches https://host/ and reports whether
-// the answer is our own site face (any HTTP status the mux
-// itself serves). A Cloudflare error page (502/503/504/52x)
-// or a transport failure means the data plane is dead even
-// if the connector still claims registration.
+// the answer is our own site face: HTTP 200 carrying the
+// public homepage title. A Cloudflare error page, a redirect
+// elsewhere, or some other origin answering on the hostname
+// all count as a dead data plane even if the connector still
+// claims registration (status-code-only checks called any
+// 200-499 alive).
 func probeTunnelHost(host string) bool {
 	client := &http.Client{
 		Timeout: 15 * time.Second,
@@ -3363,12 +3527,8 @@ func probeTunnelHost(host string) bool {
 		return false
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	switch resp.StatusCode {
-	case 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530:
-		return false
-	}
-	return resp.StatusCode >= 200 && resp.StatusCode < 500
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	return resp.StatusCode == http.StatusOK && bytes.Contains(body, []byte("Driftline"))
 }
 
 // tunnelSupervisor restarts the connector with backoff until Stop.
@@ -3379,6 +3539,7 @@ func (e *engine) tunnelSupervisor() {
 			e.mu.Lock()
 			wasUp := e.tunnelUp || e.tunnelHost != ""
 			e.tunnelUp, e.tunnelHost, e.tunnelDomain = false, "", ""
+			e.tunnelEpoch++
 			e.clearTunnelLocationsLocked()
 			e.mu.Unlock()
 			if wasUp {
@@ -3794,6 +3955,23 @@ func (e *engine) tunnelLocationsList() []string {
 // engine state. registered reports whether this line confirmed a
 // registered edge connection.
 func (e *engine) handleTunnelLogLine(line string) (registered bool) {
+	e.mu.Lock()
+	epoch := e.tunnelEpoch
+	e.mu.Unlock()
+	return e.handleTunnelLogLineEpoch(line, epoch)
+}
+
+// handleTunnelLogLineEpoch drops lines from a superseded
+// connector round: after a restart/disable/settings change
+// bumps the epoch, a late Registered/hostname line from the
+// old round must not resurrect withdrawn tunnel nodes.
+func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered bool) {
+	e.mu.Lock()
+	stale := epoch != e.tunnelEpoch
+	e.mu.Unlock()
+	if stale {
+		return false
+	}
 	if host := quickURLRe.FindString(line); host != "" {
 		e.mu.Lock()
 		changed := e.tunnelDomain != host
@@ -3871,6 +4049,8 @@ func (e *engine) runTunnel() (manualRestart bool) {
 	domain := cleanHostCandidate(e.cfg("argo_domain"))
 	paired := token != "" && domain != "" && !strings.HasSuffix(domain, ".trycloudflare.com")
 	e.mu.Lock()
+	e.tunnelEpoch++
+	epoch := e.tunnelEpoch
 	fixed := paired && !e.fixedFailed
 	e.fixedFailed = false // consumed; a fresh fixed failure re-arms it
 	e.tunnelFixed = fixed
@@ -3973,7 +4153,7 @@ func (e *engine) runTunnel() (manualRestart bool) {
 			if len(line) > 64<<10 {
 				line = line[:64<<10] // judge a prefix, keep draining
 			}
-			if line != "" && e.handleTunnelLogLine(strings.TrimRight(line, "\r\n")) {
+			if line != "" && e.handleTunnelLogLineEpoch(strings.TrimRight(line, "\r\n"), epoch) {
 				select {
 				case registered <- struct{}{}:
 				default:
@@ -4149,6 +4329,27 @@ func (s publishSnapshot) tgReady() bool {
 
 func (e *engine) nodes() []string { return e.nodesFrom(e.snapshot()) }
 
+// publishBundle is one computation of everything a publish
+// moment ships: snapshot, node parameters and links are
+// captured together, and the Clash form renders from the same
+// parameters. Notes file, TG notice, subscription and console
+// consume the bundle instead of each re-reading live state, so
+// concurrent saves/registrations cannot make the faces
+// disagree with each other.
+type publishBundle struct {
+	snap   publishSnapshot
+	params nodeParams
+	links  []string
+}
+
+func (e *engine) bundle() publishBundle {
+	s := e.snapshot()
+	p := e.nodeParams(s)
+	return publishBundle{snap: s, params: p, links: e.nodesFromParams(p)}
+}
+
+func (e *engine) clashOf(b publishBundle) string { return e.clashFromParams(b.params) }
+
 // nodesFrom applies the per-node publish gate: direct nodes only
 // with a confirmed public host, tunnel nodes only while the
 // connector is registered. Nothing placeholder-shaped ever ships.
@@ -4220,8 +4421,12 @@ func (e *engine) nodeParams(s publishSnapshot) nodeParams {
 // with a confirmed public host, tunnel nodes only while the
 // connector is registered. Nothing placeholder-shaped ever ships.
 func (e *engine) nodesFrom(s publishSnapshot) []string {
+	return e.nodesFromParams(e.nodeParams(s))
+}
+
+func (e *engine) nodesFromParams(p nodeParams) []string {
+	s := p.snap
 	st := e.st
-	p := e.nodeParams(s)
 	name := p.name
 	sni := p.sni
 	// HY2 bandwidth is client-perspective everywhere the user
@@ -4325,8 +4530,12 @@ func (e *engine) subscription() string {
 func yamlStr(v string) string { return strconv.Quote(v) }
 
 func (e *engine) clashFrom(s publishSnapshot) string {
+	return e.clashFromParams(e.nodeParams(s))
+}
+
+func (e *engine) clashFromParams(p nodeParams) string {
+	s := p.snap
 	st := e.st
-	p := e.nodeParams(s)
 	var b strings.Builder
 	b.WriteString("proxies:\n")
 	proxy := func(lines ...string) {
@@ -4474,8 +4683,9 @@ func (e *engine) notesFileName() string { return filepath.Base(e.notesPath()) }
 func (e *engine) publishNodes() {
 	e.publishMu.Lock()
 	defer e.publishMu.Unlock()
-	s := e.snapshot()
-	links := e.nodesFrom(s)
+	bundle := e.bundle()
+	s := bundle.snap
+	links := bundle.links
 	debugf("publish count=%d ready=%v up=%v", len(links), s.nodeReady, s.tunnelUp)
 	var b strings.Builder
 	b.WriteString("# owner only, do not share\n")
@@ -4493,11 +4703,22 @@ func (e *engine) publishNodes() {
 		fmt.Fprintf(&b, "console (tunnel): https://%s%s\n", s.tunnelHost, consoleBase)
 	}
 	path := e.notesPath()
+	contentHash := sha256.Sum256([]byte(b.String()))
+	if e.lastPublishOK && contentHash == e.lastPublishHash {
+		if _, err := os.Stat(path); err == nil {
+			// Identical content already on disk: skip the
+			// fsync pair and directory sweep. Ready/TG below
+			// still evaluate from this bundle.
+			goto published
+		}
+	}
 	if err := writeFileAtomic(path, e.encodeBlobVariantFor("notes", []byte(b.String()))); err != nil {
 		// Say so, but still announce readiness / notify below:
 		// a notes-file failure must not swallow the notice.
 		logf("site: owner notes write failed")
+		e.lastPublishOK = false
 	} else {
+		e.lastPublishHash, e.lastPublishOK = contentHash, true
 		// Previous generations and stale suffixed copies never
 		// linger once the current notes file is in place.
 		_ = os.Remove(filepath.Join(stateDir(), nodesFileName))
@@ -4510,6 +4731,7 @@ func (e *engine) publishNodes() {
 			}
 		}
 	}
+published:
 	// One ready line, only when everything enabled is actually
 	// up: direct host confirmed and, when the remote connection
 	// is on, registered. Partial states stay silent instead of
@@ -4521,7 +4743,7 @@ func (e *engine) publishNodes() {
 	} else if !ready {
 		e.readyLogged = false
 	}
-	e.tgNotifyReady(false)
+	e.tgNotifyBundle(false, bundle)
 }
 
 // ---------- exports ----------

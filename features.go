@@ -1396,13 +1396,20 @@ var (
 // force (console test button) bypasses fingerprint/window but
 // never the ready gate. Returns whether a send was queued.
 func (e *engine) tgNotifyReady(force bool) (bool, string) {
+	return e.tgNotifyBundle(force, e.bundle())
+}
+
+// tgNotifyBundle judges and sends from one publish bundle, so
+// the notice text, links and gates all describe the same
+// moment the notes file was written from.
+func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string) {
 	if !e.tgEnabled() {
 		return false, "TG 通知开关是关的"
 	}
 	if tok, chat := e.tgCreds(); tok == "" || chat == "" {
 		return false, "TG 通知未配置"
 	}
-	s := e.snapshot()
+	s := bundle.snap
 	if !s.tgReady() {
 		if s.countryPending {
 			return false, "尚未就绪：等地区探测完成"
@@ -1412,7 +1419,7 @@ func (e *engine) tgNotifyReady(force bool) (bool, string) {
 		}
 		return false, "尚未就绪：等隧道注册完成"
 	}
-	links := e.nodesFrom(s)
+	links := bundle.links
 	linksHash := sha256.Sum256([]byte(strings.Join(links, "\n")))
 	_, chat := e.tgCreds()
 	key := fmt.Sprintf("%v|%s|%s|%d|%s|%s|%s|%x", s.tunnelOn, s.tunnelHost, s.nodeHost, s.publishPort, s.subPath, s.prefix, chat, linksHash)
@@ -1590,6 +1597,17 @@ func secureRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
+	// Forwarded-proto headers are only believable from the
+	// loopback tunnel connector; a direct caller forging them
+	// would mint Secure cookies over plain HTTP that the
+	// browser then refuses to send back.
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return false
+	}
 	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 		return true
 	}
@@ -1648,6 +1666,7 @@ func dropOtherSessions(keep string) {
 type loginBucket struct {
 	fails       int
 	inflight    int // attempts reserved but not yet judged
+	level       int // lockout escalation level, survives lock expiry
 	lockedUntil time.Time
 	last        time.Time
 }
@@ -1680,6 +1699,44 @@ func loginKey(r *http.Request) string {
 		host = host[:64]
 	}
 	return "peer:" + host
+}
+
+// loginPrefixKey buckets the client by source prefix (IPv6
+// /64, IPv4 /24): rotating addresses inside one delegated
+// prefix must not mint a fresh five guesses per address. The
+// exact-IP bucket still applies at the tighter threshold, so
+// a shared NAT prefix is only locked at the higher count.
+func loginPrefixKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip != nil && ip.IsLoopback() {
+		if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip"))); cf != nil {
+			ip = cf
+		}
+	}
+	if ip == nil {
+		return loginKey(r)
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return "net:" + v4.Mask(net.CIDRMask(24, 32)).String() + "/24"
+	}
+	return "net:" + ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+type loginKeySpec struct {
+	key       string
+	threshold int
+}
+
+func loginSpecs(r *http.Request) []loginKeySpec {
+	exact, prefix := loginKey(r), loginPrefixKey(r)
+	if exact == prefix {
+		return []loginKeySpec{{exact, 5}}
+	}
+	return []loginKeySpec{{exact, 5}, {prefix, 20}}
 }
 
 // pruneLoginBucketsLocked bounds the table with a sampled sweep
@@ -1722,67 +1779,90 @@ func pruneLoginBucketsLocked(now time.Time) {
 	}
 }
 
-// beginLoginAttempt atomically reserves one password guess for
-// this client. Parallel bursts share the same budget as serial
-// ones: fails + in-flight attempts never exceed the lockout
-// threshold, so concurrency cannot multiply the guess rate.
+// beginLoginAttempt atomically reserves one password guess.
+// Parallel bursts share the same budget as serial ones: fails +
+// in-flight attempts never exceed the threshold, so concurrency
+// cannot multiply the guess rate. The dual form reserves
+// against the exact-IP and source-prefix buckets together.
 func beginLoginAttempt(key string) bool {
+	return beginLoginSpecs([]loginKeySpec{{key, 5}})
+}
+
+func beginLoginSpecs(specs []loginKeySpec) bool {
 	loginMu.Lock()
 	defer loginMu.Unlock()
 	now := time.Now()
 	pruneLoginBucketsLocked(now)
-	b := loginBuckets[key]
-	if b == nil {
-		if len(loginBuckets) >= loginBucketCap {
+	buckets := make([]*loginBucket, len(specs))
+	for i, spec := range specs {
+		b := loginBuckets[spec.key]
+		if b == nil {
+			if len(loginBuckets) >= loginBucketCap {
+				return false
+			}
+			b = &loginBucket{}
+			loginBuckets[spec.key] = b
+		}
+		buckets[i] = b
+		if now.Before(b.lockedUntil) {
 			return false
 		}
-		b = &loginBucket{}
-		loginBuckets[key] = b
+		if now.Sub(b.last) > time.Hour && b.inflight == 0 {
+			b.fails, b.level = 0, 0
+		}
+		if b.fails >= spec.threshold {
+			// Lock expired: one fresh guess; a failure re-locks
+			// at the next escalation level.
+			b.fails = spec.threshold - 1
+		}
+		if b.fails+b.inflight >= spec.threshold {
+			return false
+		}
 	}
-	if now.Before(b.lockedUntil) {
-		return false
+	for _, b := range buckets {
+		b.inflight++
+		b.last = now
 	}
-	if b.fails >= 5 {
-		// Lock expired: one fresh guess; a failure re-locks
-		// with the longer backoff.
-		b.fails = 4
-	}
-	if now.Sub(b.last) > 15*time.Minute && b.inflight == 0 {
-		b.fails = 0
-	}
-	if b.fails+b.inflight >= 5 {
-		return false
-	}
-	b.inflight++
-	b.last = now
 	return true
 }
 
 // finishLoginAttempt judges a reserved attempt.
 func finishLoginAttempt(key string, success bool) {
+	finishLoginSpecs([]loginKeySpec{{key, 5}}, success)
+}
+
+func finishLoginSpecs(specs []loginKeySpec, success bool) {
 	loginMu.Lock()
 	defer loginMu.Unlock()
-	b := loginBuckets[key]
-	if b == nil {
-		return
-	}
-	if b.inflight > 0 {
-		b.inflight--
-	}
-	if success {
-		if b.inflight == 0 {
-			delete(loginBuckets, key)
-		} else {
-			b.fails = 0
-		}
-		return
-	}
 	now := time.Now()
-	b.fails++
-	b.last = now
-	if b.fails >= 5 {
-		lock := time.Minute << min(b.fails-5, 4) // 1m,2m,4m,8m,16m cap
-		b.lockedUntil = now.Add(lock)
+	for _, spec := range specs {
+		b := loginBuckets[spec.key]
+		if b == nil {
+			continue
+		}
+		if b.inflight > 0 {
+			b.inflight--
+		}
+		if success {
+			// Success clears the exact bucket; the prefix
+			// bucket only decays, so one good login cannot
+			// launder a prefix-wide guessing run.
+			if spec.threshold <= 5 {
+				if b.inflight == 0 {
+					delete(loginBuckets, spec.key)
+				} else {
+					b.fails, b.level = 0, 0
+				}
+			}
+			continue
+		}
+		b.fails++
+		b.last = now
+		if b.fails >= spec.threshold {
+			lock := time.Minute << min(b.level, 4) // 1m,2m,4m,8m,16m cap
+			b.level++
+			b.lockedUntil = now.Add(lock)
+		}
 	}
 }
 
@@ -2230,8 +2310,15 @@ func (e *engine) applySettings(old, next settings) {
 		e.publishPort = n
 		e.mu.Unlock()
 	} else if next.NodePort == "" {
+		// Clearing the saved value falls back to the same
+		// effective value startup would read (launcher/env),
+		// not straight to the panel port.
+		port := e.port
+		if n, err := strconv.Atoi(e.cfg("node_port")); err == nil && n >= 1 && n <= 65535 {
+			port = n
+		}
 		e.mu.Lock()
-		e.publishPort = e.port
+		e.publishPort = port
 		e.mu.Unlock()
 	}
 	if coreChanged {
@@ -2261,6 +2348,7 @@ func (e *engine) applySettings(old, next settings) {
 		// (or fires the direct-only form when now disabled).
 		e.mu.Lock()
 		e.tunnelUp, e.tunnelHost, e.tunnelDomain = false, "", ""
+		e.tunnelEpoch++
 		e.clearTunnelLocationsLocked()
 		e.mu.Unlock()
 		e.publishNodes()
@@ -2273,6 +2361,7 @@ func (e *engine) applySettings(old, next settings) {
 func (e *engine) restartTunnel() {
 	e.mu.Lock()
 	e.tunnelRestartGen++
+	e.tunnelEpoch++
 	gen := e.tunnelRestartGen
 	// Show unregistered immediately; the supervisor round
 	// withdraws and republishes nodes as before.
