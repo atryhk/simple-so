@@ -541,7 +541,9 @@ func TestEgressRetryAndManualWins(t *testing.T) {
 	e.nodeHost, e.tunnelUp, e.tunnelHost = "", false, ""
 	off := false
 	e.saved.TunnelEnable = &off
-	go e.resolveEgress(0)
+	egressDone := make(chan struct{})
+	go func() { defer close(egressDone); e.resolveEgress(0) }()
+	defer func() { close(e.quit); <-egressDone }()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		e.mu.Lock()
@@ -787,6 +789,21 @@ func TestParseCountry(t *testing.T) {
 	}
 }
 
+// runCountry launches resolveCountry and joins it at cleanup:
+// close quit, wait for the goroutine, only then may seam
+// globals be restored (cleanups run LIFO, shrinkCountrySeams
+// registered first). Without the join, -race flags the seam
+// restore against the still-running lookup loop.
+func runCountry(t *testing.T, e *engine) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); e.resolveCountry() }()
+	t.Cleanup(func() {
+		close(e.quit)
+		<-done
+	})
+}
+
 func shrinkCountrySeams(t *testing.T) {
 	t.Helper()
 	oldB, oldCap, oldAtt, oldLate, oldBack, oldDelay := countryWaitBound, countrySubWaitCap,
@@ -820,7 +837,7 @@ func TestCountryDelayedTGWaitsAndPrefixes(t *testing.T) {
 	if cap.count() != 0 {
 		t.Fatal("TG fired before country settled")
 	}
-	go e.resolveCountry()
+	runCountry(t, e)
 	cap.waitCount(t, 1)
 	text := cap.text(0)
 	if !strings.Contains(text, "HK · 五节点已就绪") {
@@ -871,7 +888,7 @@ func TestCountryFailureBoundedThenLateSuccess(t *testing.T) {
 	e.countryDone = make(chan struct{})
 	e.countryDeadline = time.Now().Add(600 * time.Millisecond)
 	start := time.Now()
-	go e.resolveCountry()
+	runCountry(t, e)
 	e.publishNodes()
 	cap.waitCount(t, 1)
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
@@ -904,7 +921,7 @@ func TestSubscriptionWaitsForCountry(t *testing.T) {
 	e := testEngine()
 	e.countryDone = make(chan struct{})
 	e.countryDeadline = time.Now().Add(5 * time.Second)
-	go e.resolveCountry()
+	runCountry(t, e)
 	rec := httptest.NewRecorder()
 	e.handler().ServeHTTP(rec, httptest.NewRequest("GET", "/zhkarc", nil))
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rec.Body.String()))
@@ -928,7 +945,7 @@ func TestSubscriptionCountryWaitCapped(t *testing.T) {
 	e := testEngine()
 	e.countryDone = make(chan struct{})
 	e.countryDeadline = time.Now().Add(600 * time.Millisecond)
-	go e.resolveCountry()
+	runCountry(t, e)
 	start := time.Now()
 	rec := httptest.NewRecorder()
 	e.handler().ServeHTTP(rec, httptest.NewRequest("GET", "/zhkarc", nil))
@@ -1383,4 +1400,152 @@ func TestPublishDedupe(t *testing.T) {
 	if st3.ModTime().Equal(st2.ModTime()) {
 		t.Fatal("changed publish did not rewrite notes file")
 	}
+}
+
+// Malformed WS upgrades must never reach the ws library (its
+// bare 500/426 confirms the path): the shared predicate matches
+// the library's acceptance rules exactly.
+func TestWSUpgradeShapeStrict(t *testing.T) {
+	key := "dGhlIHNhbXBsZSBub25jZQ==" // 24 chars, RFC example
+	if len(key) != 24 {
+		t.Fatal("test key length")
+	}
+	cases := []struct {
+		method, proto, upgrade, conn, key, version string
+		want                                       bool
+	}{
+		{"GET", "HTTP/1.1", "websocket", "Upgrade", key, "13", true},
+		{"GET", "HTTP/1.1", "WebSocket", "keep-alive, Upgrade", key, "13", true},
+		{"GET", "HTTP/1.1", "websocket", "Upgrade", "x", "13", false},
+		{"GET", "HTTP/1.1", "websocket", "Upgrade", key, "8", false},
+		{"GET", "HTTP/1.0", "websocket", "Upgrade", key, "13", false},
+		{"GET", "HTTP/1.1", "websocket", "xupgrade", key, "13", false},
+		{"POST", "HTTP/1.1", "websocket", "Upgrade", key, "13", false},
+		{"GET", "HTTP/1.1", "websocket", "Upgrade", "", "13", false},
+	}
+	for i, c := range cases {
+		if got := wsUpgradeShape(c.method, c.proto, c.upgrade, c.conn, c.key, c.version); got != c.want {
+			t.Fatalf("case %d: got %v want %v", i, got, c.want)
+		}
+	}
+	// Handler face: malformed upgrade on a real WS path is the
+	// plain 404, never a library error page.
+	e := testEngine()
+	req := httptest.NewRequest("GET", e.wsPath(1), nil)
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Sec-WebSocket-Key", "x")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	rec := httptest.NewRecorder()
+	e.handler().ServeHTTP(rec, req)
+	if rec.Code != 404 {
+		t.Fatalf("malformed upgrade -> %d, want 404", rec.Code)
+	}
+}
+
+// Oversize early data is refused before decoding, same 404 face.
+func TestEarlyDataOversizeRefused(t *testing.T) {
+	e := testEngine()
+	in := &wsInbound{tag: "vless-ws", path: e.wsPath(1)}
+	big := strings.Repeat("A", 4000)
+	req := httptest.NewRequest("GET", e.wsPath(1)+big, nil)
+	rec := httptest.NewRecorder()
+	in.serveWS(rec, req, e)
+	if rec.Code != 404 {
+		t.Fatalf("oversize early data -> %d, want 404", rec.Code)
+	}
+}
+
+// prepareBox validates construction without starting: a broken
+// config errors while nothing is bound or closed.
+func TestPrepareBoxRejectsBadConfig(t *testing.T) {
+	if _, err := prepareBox([]byte(`{"inbounds":[{"type":"nope"}]}`)); err == nil {
+		t.Fatal("prepareBox accepted unknown inbound type")
+	}
+	if _, err := prepareBox([]byte(`not json`)); err == nil {
+		t.Fatal("prepareBox accepted invalid JSON")
+	}
+}
+
+// Effective snapshot: decorated sni cleans identically for box
+// and links, HY2 stays client-perspective, defaults hold.
+func TestEffectiveSnapshot(t *testing.T) {
+	e := testEngine()
+	e.launcher = settings{SNI: "https://cdn.example.com:443/path", HY2Up: "150", HY2Down: "0", FP: "Chrome"}
+	eff := e.effective()
+	if eff.SNI != "cdn.example.com" {
+		t.Fatalf("sni = %q, want cleaned cdn.example.com", eff.SNI)
+	}
+	if eff.HY2ClientUp != 150 || eff.HY2ClientDown != 0 {
+		t.Fatalf("hy2 = %d/%d, want 150/0 client-perspective", eff.HY2ClientUp, eff.HY2ClientDown)
+	}
+	if eff.FP != "chrome" || eff.DNS != defaultDNS || eff.DNSSystem {
+		t.Fatalf("fp/dns = %q/%q system=%v", eff.FP, eff.DNS, eff.DNSSystem)
+	}
+	e2 := testEngine()
+	eff2 := e2.effective()
+	if eff2.SNI != defaultSNI || eff2.HY2ClientUp != defaultHY2Up || eff2.HY2ClientDown != defaultHY2Down {
+		t.Fatalf("defaults = %q %d/%d", eff2.SNI, eff2.HY2ClientUp, eff2.HY2ClientDown)
+	}
+	if n, ok := parsePortCfg("8443"); !ok || n != 8443 {
+		t.Fatal("parsePortCfg 8443")
+	}
+	for _, bad := range []string{"", "0", "65536", "abc", "-1"} {
+		if _, ok := parsePortCfg(bad); ok {
+			t.Fatalf("parsePortCfg(%q) accepted", bad)
+		}
+	}
+}
+
+// Peek: an over-limit head gets the site 400 face, an
+// incomplete head is dropped without replay.
+func TestPeekIncompleteHead(t *testing.T) {
+	e := testEngine()
+	pair := func() (net.Conn, net.Conn) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		type res struct {
+			c   net.Conn
+			err error
+		}
+		ch := make(chan res, 1)
+		go func() { c, err := ln.Accept(); ch <- res{c, err} }()
+		cli, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := <-ch
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		return r.c, cli
+	}
+	// Over-limit: 70K of header bytes, no terminator.
+	srv, cli := pair()
+	go func() {
+		_, _ = io.WriteString(cli, "GET / HTTP/1.1\r\nHost: x\r\nX-Pad: "+strings.Repeat("a", 70<<10))
+	}()
+	pc := &hostPeekConn{Conn: srv, e: e}
+	buf := make([]byte, 4096)
+	go func() { _, _ = pc.Read(make([]byte, 4096)) }()
+	_ = cli.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, _ := cli.Read(buf)
+	if !strings.HasPrefix(string(buf[:n]), "HTTP/1.1 400") {
+		t.Fatalf("oversize head reply = %q, want site 400", string(buf[:n]))
+	}
+	_ = srv.Close()
+	_ = cli.Close()
+	// Incomplete then EOF: no replay bytes.
+	srv2, cli2 := pair()
+	_, _ = io.WriteString(cli2, "GET / HTTP/1.1\r\nHost: x\r\n")
+	_ = cli2.Close()
+	pc2 := &hostPeekConn{Conn: srv2, e: e}
+	n, err := pc2.Read(buf)
+	if n != 0 || err == nil {
+		t.Fatalf("incomplete head replayed %d bytes err=%v", n, err)
+	}
+	_ = srv2.Close()
 }

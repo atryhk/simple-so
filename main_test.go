@@ -42,9 +42,9 @@ func testEngine() *engine {
 			UUID: testUUID, PublicKey: "pubkey", ShortID: "abcd1234",
 			SubToken: testToken,
 		},
-		port: 8443, sni: "www.microsoft.com", nodeHost: "203.0.113.7",
-		originPort: 18080, vmessPort: 18081,
-		health: "ok", startedAt: time.Now(), quit: make(chan struct{}),
+		port: 8443, nodeHost: "203.0.113.7",
+		vmessPort: 18081,
+		health:    "ok", startedAt: time.Now(), quit: make(chan struct{}),
 		tunnelHost: testHost, tunnelUp: true,
 	}
 }
