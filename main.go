@@ -99,7 +99,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121914"
+var buildVersion = "2026121915"
 
 // ---------- state ----------
 
@@ -866,11 +866,9 @@ func selfSigned(sni string) (string, string, error) {
 
 type engine struct {
 	st               *state
-	port             int // listen port (panel allocation, auto-detected)
-	publishPort      int // port clients dial (NODE_PORT override, else port)
-	sni              string
+	port             int    // listen port (panel allocation, auto-detected)
+	publishPort      int    // port clients dial (NODE_PORT override, else port)
 	nodeHost         string // guarded by mu once the engine is running
-	originPort       int    // http mux (subscription + homepage + healthz)
 	vmessPort        int    // actual loopback origin port (may differ from argoCfgPort when startup adjusted it)
 	argoCfgPort      int    // configured argo port at startup / last successful apply
 	realityPort      int    // loopback-only REALITY inbound behind the front demux
@@ -901,6 +899,8 @@ type engine struct {
 	game             *gameState
 	assetMu          sync.Mutex
 	assetCache       map[string]cachedAsset
+	variantMu        sync.Mutex
+	variantMemo      map[string][32]byte
 	uaOnce           sync.Once
 	ua               string
 
@@ -1486,10 +1486,7 @@ func startEngine() error {
 	saved := loadSettingsFile(prefsFileName)
 	launcher := loadSettingsFile(launcherFileName)
 	probe := &engine{saved: saved, launcher: launcher}
-	sni := cleanHostCandidate(probe.cfg("sni"))
-	if sni == "" {
-		sni = "www.iij.ad.jp"
-	}
+	sni := probe.effective().SNI
 	st, err := loadState(sni)
 	if err != nil {
 		return err
@@ -1528,8 +1525,8 @@ func startEngine() error {
 		}
 	}
 	e := &engine{
-		st: st, port: port, sni: sni, nodeHost: nodeHost, hostSource: hostSource,
-		originPort: argo, vmessPort: argo, argoCfgPort: argoCfg,
+		st: st, port: port, nodeHost: nodeHost, hostSource: hostSource,
+		vmessPort: argo, argoCfgPort: argoCfg,
 		realityPort: alloc(),
 		saved:       saved, launcher: launcher,
 		health: "starting", startedAt: time.Now(),
@@ -1595,19 +1592,22 @@ func startEngine() error {
 // block (TLS terminates at the edge; origin is plain WS).
 func (e *engine) buildBoxConfig() []byte {
 	st := e.st
-	sni := e.cfg("sni")
-	if sni == "" {
-		sni = "www.iij.ad.jp"
-	}
+	// One typed snapshot for every setting this config needs:
+	// sni/dns/hy2 can no longer be read half-old/half-new
+	// across a concurrent save, and sni is cleaned here
+	// exactly as in node links and the certificate (the raw
+	// cfg value previously leaked into the REALITY inbound
+	// when it arrived decorated via env/launcher).
+	eff := e.effective()
+	sni := eff.SNI
 	e.mu.Lock()
-	e.sni = sni
 	earlyData := e.earlyData
 	e.mu.Unlock()
 	dnsCfg := map[string]any{
 		"servers": []map[string]any{{"type": "local", "tag": "local"}},
 		"final":   "local", "strategy": "prefer_ipv4",
 	}
-	if ds := e.cfg("dns"); ds != "" && !strings.EqualFold(ds, "system") {
+	if ds := eff.DNS; ds != "" && !eff.DNSSystem {
 		dnsCfg = map[string]any{
 			"servers": []map[string]any{{"type": "udp", "tag": "local", "server": ds}},
 			"final":   "local", "strategy": "prefer_ipv4",
@@ -1628,8 +1628,7 @@ func (e *engine) buildBoxConfig() []byte {
 	// The server inbound speaks server-perspective, so the
 	// directions cross here and only here: server up carries
 	// client download, server down carries client upload.
-	clientUp, _ := strconv.Atoi(e.cfg("hy2_up"))
-	clientDown, _ := strconv.Atoi(e.cfg("hy2_down"))
+	clientUp, clientDown := eff.HY2ClientUp, eff.HY2ClientDown
 	if clientUp > 0 || clientDown > 0 {
 		if clientDown > 0 {
 			hy2["up_mbps"] = clientDown
@@ -1687,18 +1686,33 @@ func (e *engine) buildBoxConfig() []byte {
 	return raw
 }
 
-func (e *engine) startBox() error {
+// prepareBox parses and constructs a box without starting it.
+// Verified against sing-box v1.14.4 source: box.New builds the
+// managers/inbounds and validates TLS/config, but listeners
+// only bind in Start (inbound Start stage). So a rebuild can
+// construct the replacement first and keep the old box serving
+// if construction fails, instead of closing the old box and
+// discovering the new config is broken afterwards.
+func prepareBox(cfgRaw []byte) (*box.Box, error) {
 	ctx := buildContext(context.Background())
-	e.mu.Lock()
-	cfgRaw := e.cfgRaw
-	e.mu.Unlock()
 	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, cfgRaw)
 	if err != nil {
-		return fmt.Errorf("config: %w", err)
+		return nil, fmt.Errorf("config: %w", err)
 	}
 	inst, err := box.New(box.Options{Context: ctx, Options: opts})
 	if err != nil {
-		return fmt.Errorf("core: %w", err)
+		return nil, fmt.Errorf("core: %w", err)
+	}
+	return inst, nil
+}
+
+func (e *engine) startBox() error {
+	e.mu.Lock()
+	cfgRaw := e.cfgRaw
+	e.mu.Unlock()
+	inst, err := prepareBox(cfgRaw)
+	if err != nil {
+		return err
 	}
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
@@ -1996,12 +2010,31 @@ func hasTunnelHeaders(r *http.Request) bool {
 // ordinary 404 face and the connection closes, exactly like an
 // ordinary request that asked for Connection: close, instead of
 // hanging open on keepalive as a differential tell.
+// wsUpgradeShape is the one websocket-upgrade predicate for
+// both the peek layer (raw head) and the handler (parsed
+// request). It matches the ws library's own acceptance rules
+// exactly (key length 24, version 13, HTTP/1.1+, exact
+// Connection token): anything looser lets a malformed upgrade
+// reach the library, which answers with its own bare 500/426
+// and confirms the WS path without credentials.
+func wsUpgradeShape(method, proto, upgrade, connection, key, version string) bool {
+	if method != http.MethodGet || proto != "HTTP/1.1" ||
+		!strings.EqualFold(upgrade, "websocket") ||
+		len(key) != 24 || version != "13" {
+		return false
+	}
+	for _, t := range strings.Split(connection, ",") {
+		if strings.EqualFold(strings.TrimSpace(t), "upgrade") {
+			return true
+		}
+	}
+	return false
+}
+
 func validWSUpgrade(r *http.Request) bool {
-	return r.Method == http.MethodGet &&
-		strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
-		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") &&
-		r.Header.Get("Sec-WebSocket-Key") != "" &&
-		r.Header.Get("Sec-WebSocket-Version") != ""
+	return wsUpgradeShape(r.Method, r.Proto, r.Header.Get("Upgrade"),
+		strings.Join(r.Header.Values("Connection"), ","),
+		r.Header.Get("Sec-WebSocket-Key"), r.Header.Get("Sec-WebSocket-Version"))
 }
 
 func (e *engine) handler() http.Handler { return e.handlerOn(false) }
@@ -2058,6 +2091,8 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 			case e.httpSem <- struct{}{}:
 				defer func() { <-e.httpSem }()
 			default:
+				w.Header().Set("Content-Type", "text/plain")
+				w.Header().Set("Cache-Control", "no-store")
 				w.Header().Set("Retry-After", "30")
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = io.WriteString(w, "busy\n")
@@ -2132,9 +2167,13 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 			if origin {
 				wsKey := clientConnKey(r)
 				if !e.acquireConnKey(wsKey) {
-					w.Header().Set("Retry-After", "30")
-					w.WriteHeader(http.StatusServiceUnavailable)
-					_, _ = io.WriteString(w, "busy\n")
+					// Same face as the unregistered-inbound
+					// branch: a distinct busy reply would
+					// confirm the WS path under saturation.
+					if !r.Close {
+						w.Header().Set("Connection", "close")
+					}
+					e.notFound(w)
 					return
 				}
 				defer e.releaseConnKey(wsKey, false)
@@ -2671,8 +2710,6 @@ func classifyFront(b []byte) frontKind {
 	return frontNeedMore
 }
 
-func isHTTPStart(b []byte) bool { return classifyFront(b) == frontHTTP }
-
 // isTokenChar reports RFC 7230 tchar membership.
 func isTokenChar(c byte) bool {
 	switch c {
@@ -3014,6 +3051,7 @@ func (c *hostPeekConn) peek() {
 	defer func() { _ = c.Conn.SetReadDeadline(time.Time{}) }()
 	tmp := make([]byte, 4096)
 	scanned := 0
+	complete := false
 	for len(c.buf) < 64<<10 {
 		n, err := c.Conn.Read(tmp)
 		if n > 0 {
@@ -3025,11 +3063,27 @@ func (c *hostPeekConn) peek() {
 		if from < 0 {
 			from = 0
 		}
-		complete := headerHeadComplete(c.buf[from:])
+		complete = headerHeadComplete(c.buf[from:])
 		scanned = len(c.buf)
 		if err != nil || complete {
 			break
 		}
+	}
+	if !complete {
+		// Head never completed inside the peek budget. An
+		// over-limit head gets the site 400 face (the Go
+		// server would otherwise answer its stock 431, a
+		// second parser voice); a timed-out or half-closed
+		// head is dropped silently instead of replayed for a
+		// second header-timeout window on the server.
+		if len(c.buf) >= 64<<10 {
+			resp := c.e.badRequestResponse()
+			_ = c.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_, _ = io.WriteString(c.Conn, resp)
+		}
+		c.buf = nil
+		c.err = io.EOF
+		return
 	}
 	if rewritten, ok := rewriteAsterisk(c.buf); ok {
 		// OPTIONS *: Go's server answers it itself (stock 200,
@@ -3160,11 +3214,15 @@ func (e *engine) rewriteUpgradeClose(head []byte) ([]byte, bool) {
 		return nil, false // already closing; nothing to splice
 	}
 	path := requestTargetPath(fields[1])
-	valid := fields[0] == http.MethodGet &&
-		strings.EqualFold(hdr["upgrade"][0], "websocket") &&
-		hasToken("connection", "upgrade") &&
-		len(hdr["sec-websocket-key"]) > 0 && hdr["sec-websocket-key"][0] != "" &&
-		len(hdr["sec-websocket-version"]) > 0 && hdr["sec-websocket-version"][0] != "" &&
+	first := func(name string) string {
+		if len(hdr[name]) > 0 {
+			return hdr[name][0]
+		}
+		return ""
+	}
+	valid := wsUpgradeShape(fields[0], fields[2], hdr["upgrade"][0],
+		strings.Join(hdr["connection"], ","), first("sec-websocket-key"),
+		first("sec-websocket-version")) &&
 		(path == e.wsPath(0) || path == e.wsPath(1) || path == e.wsPath(2))
 	if valid {
 		return nil, false // real WS node path: untouched
@@ -3689,23 +3747,51 @@ func (in *wsInbound) Start(stage adapter.StartStage, scope *adapter.Scope) error
 	return nil
 }
 
+// firstByteConn bounds the wait for the first protocol byte
+// after a WS upgrade; the deadline clears on first read.
+type firstByteConn struct {
+	net.Conn
+	done bool
+}
+
+func (c *firstByteConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && !c.done {
+		c.done = true
+		_ = c.Conn.SetReadDeadline(time.Time{})
+	}
+	return n, err
+}
+
 // serveWS upgrades one mux request and injects it into the
 // protocol inbound. The handler pre-checked the upgrade shape;
 // anything that still fails gets the site 404 and a close.
 func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine) {
 	var earlyData []byte
 	var err error
+	// Encoded-length cap before decoding: the design limit is
+	// earlyDataMax decoded bytes, so anything longer cannot be
+	// a real client and must not buy a large decode allocation.
+	maxEncoded := base64.RawURLEncoding.EncodedLen(earlyDataMax)
 	if in.earlyHeader == "" {
 		if strings.HasPrefix(r.URL.RequestURI(), in.path) {
 			suffix := r.URL.RequestURI()[len(in.path):]
 			if suffix != "" {
-				earlyData, err = base64.RawURLEncoding.DecodeString(suffix)
+				if len(suffix) > maxEncoded {
+					err = fmt.Errorf("early data too large")
+				} else {
+					earlyData, err = base64.RawURLEncoding.DecodeString(suffix)
+				}
 			}
 		} else {
 			err = fmt.Errorf("bad path")
 		}
 	} else if v := r.Header.Get(in.earlyHeader); v != "" {
-		earlyData, err = base64.RawURLEncoding.DecodeString(v)
+		if len(v) > maxEncoded {
+			err = fmt.Errorf("early data too large")
+		} else {
+			earlyData, err = base64.RawURLEncoding.DecodeString(v)
+		}
 	}
 	if err != nil {
 		w.Header().Set("Connection", "close")
@@ -3731,6 +3817,14 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine) 
 	var conn net.Conn = v2raywebsocket.NewConn(wsConn, source, ws.StateServerSide)
 	if len(earlyData) > 0 {
 		conn = singbufio.NewCachedConn(conn, buf.As(earlyData))
+	} else {
+		// First-byte deadline: an upgraded connection that
+		// never sends its protocol head must not hold a
+		// governor slot forever. The wrapper clears the
+		// deadline after the first successful read, so
+		// authenticated long-lived sessions are untouched.
+		conn = &firstByteConn{Conn: conn}
+		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	}
 	metadata := adapter.InboundContext{Source: source}
 	in.inner.NewConnection(context.WithoutCancel(r.Context()), conn, metadata,
@@ -4397,13 +4491,10 @@ func (p nodeParams) name(n string) string {
 }
 
 func (e *engine) nodeParams(s publishSnapshot) nodeParams {
-	sni := cleanHostCandidate(e.cfg("sni"))
-	if sni == "" {
-		sni = "www.iij.ad.jp"
-	}
-	up, _ := strconv.Atoi(e.cfg("hy2_up"))
-	down, _ := strconv.Atoi(e.cfg("hy2_down"))
-	fronts := e.preferredFronts()
+	eff := e.effective()
+	sni := eff.SNI
+	up, down := eff.HY2ClientUp, eff.HY2ClientDown
+	fronts := eff.Fronts
 	front, frontPort := fronts[0].host, fronts[0].port
 	ed := ""
 	e.mu.Lock()
@@ -4412,7 +4503,7 @@ func (e *engine) nodeParams(s publishSnapshot) nodeParams {
 	if earlyData {
 		ed = fmt.Sprintf("?ed=%d", earlyDataMax)
 	}
-	return nodeParams{snap: s, sni: sni, fp: e.fp(), hy2Up: up, hy2Down: down,
+	return nodeParams{snap: s, sni: sni, fp: eff.FP, hy2Up: up, hy2Down: down,
 		front: front, frontPort: frontPort, fronts: fronts, ed: ed,
 		hy2Pin: certFingerprint(e.st.CertPEM)}
 }

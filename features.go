@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -364,11 +363,28 @@ func (s settings) get(key string) string {
 	return ""
 }
 
+// Standing defaults (king's profile). Placeholder hints in the
+// console page spell the same values; keep them in sync.
+const (
+	defaultSNI      = "www.iij.ad.jp"
+	defaultDNS      = "1.1.1.1"
+	defaultHY2Up    = 50
+	defaultHY2Down  = 100
+	defaultArgoPort = 8001
+)
+
 // cfg resolves one string setting through saved > launcher > env.
 func (e *engine) cfg(key string) string {
 	e.mu.Lock()
 	saved, launcher := e.saved, e.launcher
 	e.mu.Unlock()
+	return cfgFrom(saved, launcher, key)
+}
+
+// cfgFrom is the single resolution rule behind cfg and the
+// effective-config snapshot: saved > launcher > env > built-in
+// default, with cleared-value tombstones honoured.
+func cfgFrom(saved, launcher settings, key string) string {
 	if key == "prefix" && saved.Prefix == "" && saved.PrefixCleared {
 		return ""
 	}
@@ -393,17 +409,93 @@ func (e *engine) cfg(key string) string {
 	// side turns that side off explicitly.
 	switch key {
 	case "sni":
-		return "www.iij.ad.jp"
+		return defaultSNI
 	case "hy2_up":
-		return "50"
+		return strconv.Itoa(defaultHY2Up)
 	case "hy2_down":
-		return "100"
+		return strconv.Itoa(defaultHY2Down)
 	case "dns":
 		// Never the panel's system resolver by default: it may
 		// be broken or filtered. Saving "system" opts back in.
-		return "1.1.1.1"
+		return defaultDNS
 	}
 	return ""
+}
+
+// effectiveConfig is one moment's typed view of the settings
+// that multi-key consumers (box config, node publishing) need
+// together. It is resolved fresh on every use — never cached
+// at startup — so live-read semantics (max_conn, fp, preferred
+// saved values taking effect immediately) are preserved, while
+// one consumer can no longer read half-old/half-new values
+// across a concurrent console save. Field names carry the
+// perspective where direction matters: HY2 bandwidth is
+// client-perspective everywhere except the server inbound.
+type effectiveConfig struct {
+	SNI           string // cleaned, defaulted
+	DNS           string
+	DNSSystem     bool
+	HY2ClientUp   int // client upload Mbps, 0 = off
+	HY2ClientDown int // client download Mbps, 0 = off
+	FP            string
+	Fronts        []frontEntry
+	Prefix        string // cleaned
+	ArgoDomain    string // cleaned
+	ArgoAuth      string
+}
+
+// parsePortCfg is the one port-string rule: a decimal port in
+// 1..65535, anything else not-ok (callers decide reject vs
+// fall back).
+func parsePortCfg(v string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 1 || n > 65535 {
+		return 0, false
+	}
+	return n, true
+}
+
+// validFP is the one client-fingerprint whitelist, shared by
+// the runtime accessor and console validation.
+func validFP(v string) bool {
+	switch v {
+	case "chrome", "firefox", "safari", "ios", "android", "edge",
+		"360", "qq", "random", "randomized":
+		return true
+	}
+	return false
+}
+
+func (e *engine) effective() effectiveConfig {
+	e.mu.Lock()
+	saved, launcher := e.saved, e.launcher
+	e.mu.Unlock()
+	get := func(key string) string { return cfgFrom(saved, launcher, key) }
+	sni := cleanHostCandidate(get("sni"))
+	if sni == "" {
+		sni = defaultSNI
+	}
+	up, _ := strconv.Atoi(get("hy2_up"))
+	down, _ := strconv.Atoi(get("hy2_down"))
+	fp := get("fp")
+	if !validFP(fp) {
+		fp = "chrome"
+	}
+	fronts := []frontEntry{{strings.Join([]string{"www.", "wto", ".org"}, ""), 443}}
+	if parsed, bad := parsePreferredList(get("preferred")); bad == 0 && len(parsed) > 0 {
+		if len(parsed) > maxPreferredFronts {
+			parsed = parsed[:maxPreferredFronts]
+		}
+		fronts = parsed
+	}
+	dns := get("dns")
+	return effectiveConfig{
+		SNI: sni, DNS: dns, DNSSystem: strings.EqualFold(dns, "system"),
+		HY2ClientUp: up, HY2ClientDown: down, FP: fp, Fronts: fronts,
+		Prefix:     cleanPrefix(get("prefix")),
+		ArgoDomain: cleanHostCandidate(get("argo_domain")),
+		ArgoAuth:   get("argo_auth"),
+	}
 }
 
 // parseEnvBool is the one env-boolean spelling rule for every
@@ -736,9 +828,7 @@ func (e *engine) halfPairNote() string {
 }
 
 func (e *engine) fp() string {
-	switch v := e.cfg("fp"); v {
-	case "chrome", "firefox", "safari", "ios", "android", "edge",
-		"360", "qq", "random", "randomized":
+	if v := e.cfg("fp"); validFP(v) {
 		return v
 	}
 	return "chrome"
@@ -2166,13 +2256,8 @@ func validateSettings(s, old settings, e *engine) string {
 	if s.TunnelProtocol != "" && s.TunnelProtocol != "http2" && s.TunnelProtocol != "quic" {
 		return "隧道协议只能填 http2 或 quic"
 	}
-	if s.FP != "" {
-		switch s.FP {
-		case "chrome", "firefox", "safari", "ios", "android", "edge",
-			"360", "qq", "random", "randomized":
-		default:
-			return "指纹 fp 不支持，填 chrome/firefox/safari 等"
-		}
+	if s.FP != "" && !validFP(s.FP) {
+		return "指纹 fp 不支持，填 chrome/firefox/safari 等"
 	}
 	if s.Preferred != "" {
 		fronts, bad := parsePreferredList(s.Preferred)
@@ -2422,19 +2507,40 @@ func (e *engine) rebuildCore() error {
 		return fmt.Errorf("argo port %d unavailable", targetArgo)
 	}
 	raw := e.buildBoxConfig()
+	// Build before swap: construction failure leaves the old
+	// box (and cfgRaw) untouched and serving.
+	newBox, err := prepareBox(raw)
+	if err != nil {
+		return err
+	}
 	e.mu.Lock()
+	oldRaw := e.cfgRaw
 	e.cfgRaw = raw
 	e.mu.Unlock()
 	if oldBox != nil {
 		_ = oldBox.Close()
 	}
-	if err := e.startBox(); err != nil {
-		return err
+	if err := newBox.Start(); err != nil {
+		_ = newBox.Close()
+		// Restore the previous core so a failed apply does
+		// not leave the deployment with no box at all; the
+		// caller still rolls settings back and rebuilds.
+		e.mu.Lock()
+		e.cfgRaw = oldRaw
+		e.box = nil
+		e.mu.Unlock()
+		if rerr := e.startBox(); rerr != nil {
+			logf("%s: core restore failed", currentLogPrefix())
+		}
+		return fmt.Errorf("start: %w", err)
 	}
+	e.mu.Lock()
+	e.box = newBox
+	e.mu.Unlock()
 	if targetArgo != curArgo {
 		e.mu.Lock()
 		oldSrv := e.httpSrv
-		e.vmessPort, e.originPort = targetArgo, targetArgo
+		e.vmessPort = targetArgo
 		e.mu.Unlock()
 		if oldSrv != nil {
 			_ = oldSrv.Close()
@@ -2443,7 +2549,7 @@ func (e *engine) rebuildCore() error {
 			// Restore the previous origin listener; the caller
 			// rolls the saved settings back and rebuilds.
 			e.mu.Lock()
-			e.vmessPort, e.originPort = curArgo, curArgo
+			e.vmessPort = curArgo
 			e.mu.Unlock()
 			_ = e.startHTTP()
 			return err
@@ -2471,10 +2577,10 @@ func (e *engine) earlyDataOnLocked() bool {
 }
 
 func (e *engine) argoPortCfg() int {
-	if n, err := strconv.Atoi(e.cfg("argo_port")); err == nil && n >= 1 && n <= 65535 {
+	if n, ok := parsePortCfg(e.cfg("argo_port")); ok {
 		return n
 	}
-	return 8001
+	return defaultArgoPort
 }
 
 // ---------- image preview tool (site feature) ----------
@@ -2512,13 +2618,6 @@ func (e *engine) previewError(w http.ResponseWriter, code int, msg string) {
 	}
 	w.WriteHeader(code)
 	_, _ = io.WriteString(w, body)
-}
-
-// previewError is the stateless form for callers without an
-// engine; servePreview uses the engine method so the palette
-// follows the deployment variant.
-func previewError(w http.ResponseWriter, code int, msg string) {
-	(&engine{}).previewError(w, code, msg)
 }
 
 // bytesPerPixel estimates decoded memory per pixel for the
@@ -2563,8 +2662,15 @@ func (e *engine) servePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, (8<<20)+1))
-	if err != nil || len(data) == 0 || len(data) > 8<<20 {
+	// Decode straight from the multipart file (memory or temp
+	// file, both seekable) instead of copying the whole upload
+	// into RAM first: at the 128MB floor the extra <=8MB copy
+	// per concurrent preview was pure peak.
+	if size, serr := f.Seek(0, io.SeekEnd); serr != nil || size == 0 || size > 8<<20 {
+		e.previewError(w, http.StatusBadRequest, "Bad Upload")
+		return
+	}
+	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
 		e.previewError(w, http.StatusBadRequest, "Bad Upload")
 		return
 	}
@@ -2573,7 +2679,7 @@ func (e *engine) servePreview(w http.ResponseWriter, r *http.Request) {
 	// decodes to 8 bytes/pixel, so pixel count alone does not
 	// bound memory. At most 2 previews run at once; 16MiB of
 	// decoded pixels each keeps the pair inside the budget.
-	cfg, _, cerr := image.DecodeConfig(bytes.NewReader(data))
+	cfg, _, cerr := image.DecodeConfig(f)
 	if cerr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 		e.previewError(w, http.StatusBadRequest, "Unsupported Image")
 		return
@@ -2584,7 +2690,11 @@ func (e *engine) servePreview(w http.ResponseWriter, r *http.Request) {
 		e.previewError(w, http.StatusRequestEntityTooLarge, "Image Too Large")
 		return
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
+	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+		e.previewError(w, http.StatusBadRequest, "Bad Upload")
+		return
+	}
+	img, _, err := image.Decode(f)
 	if err != nil {
 		e.previewError(w, http.StatusBadRequest, "Unsupported Image")
 		return
@@ -2647,7 +2757,31 @@ func (e *engine) variantSalt() string {
 }
 
 func (e *engine) variantHash(domain string) [32]byte {
-	return sha256.Sum256([]byte(e.variantSalt() + "\x00" + domain))
+	// Bounded memo: the domain set is closed (~dozens) and the
+	// salt is fixed per deployment, so error pages, the home
+	// page and status polls stop re-hashing on every request.
+	// Keyed by salt so a salt change can never serve stale picks.
+	salt := e.variantSalt()
+	key := salt + "\x00" + domain
+	if e == nil {
+		return sha256.Sum256([]byte(key))
+	}
+	e.variantMu.Lock()
+	if h, ok := e.variantMemo[key]; ok {
+		e.variantMu.Unlock()
+		return h
+	}
+	e.variantMu.Unlock()
+	h := sha256.Sum256([]byte(key))
+	e.variantMu.Lock()
+	if e.variantMemo == nil {
+		e.variantMemo = map[string][32]byte{}
+	}
+	if len(e.variantMemo) < 128 {
+		e.variantMemo[key] = h
+	}
+	e.variantMu.Unlock()
+	return h
 }
 
 // variantInt returns a stable value in [0,n) for a domain.
@@ -2675,9 +2809,6 @@ func (e *engine) variantHex(domain string, n int) string {
 	}
 	return s[:n]
 }
-
-// fileSuffix is the per-deployment suffix for on-disk data files.
-func (e *engine) fileSuffix() string { return e.variantHex("files", 6) }
 
 // fileSuffixFor domain-separates the suffix per data file, so
 // the state/notes/scores files of one deployment no longer
@@ -2795,13 +2926,6 @@ func currentLogPrefix() string {
 }
 
 // ---------- blob wrapping variant ----------
-
-// encodeBlobVariant wraps like encodeBlob but with a
-// per-deployment line width and trailing blank lines. Decoding
-// ignores all whitespace, so every generation reads every other.
-func (e *engine) encodeBlobVariant(plain []byte) []byte {
-	return e.encodeBlobVariantFor("", plain)
-}
 
 // encodeBlobVariantFor domain-separates the wrap width/padding
 // per data file: one deployment's files no longer all wrap at
