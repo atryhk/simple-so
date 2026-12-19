@@ -97,7 +97,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121911"
+var buildVersion = "2026121912"
 
 // ---------- state ----------
 
@@ -2022,10 +2022,18 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 			_, _ = io.WriteString(w, "not ready\n")
 			return
 		}
-		w.Header().Set("Content-Type", "text/plain")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Robots-Tag", "noindex")
+		if r.URL.Query().Get("format") == "clash" {
+			// Clash/Mihomo YAML: the import path that actually
+			// carries HY2 up/down into NekoBox (its hysteria2://
+			// link parser ignores bandwidth params upstream).
+			w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+			_, _ = io.WriteString(w, e.clashFrom(snap))
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
 		_, _ = io.WriteString(w, subscriptionFrom(links))
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -4060,18 +4068,54 @@ func (e *engine) nodes() []string { return e.nodesFrom(e.snapshot()) }
 // nodesFrom applies the per-node publish gate: direct nodes only
 // with a confirmed public host, tunnel nodes only while the
 // connector is registered. Nothing placeholder-shaped ever ships.
-func (e *engine) nodesFrom(s publishSnapshot) []string {
-	st := e.st
-	name := func(n string) string {
-		if s.prefix != "" {
-			return s.prefix + "-" + n
-		}
-		return n
+// nodeParams is the single parameter source for every published
+// node format (share links and the Clash subscription alike), so
+// the two can never drift apart.
+type nodeParams struct {
+	snap      publishSnapshot
+	sni       string
+	fp        string
+	hy2Up     int
+	hy2Down   int
+	front     string
+	frontPort int
+	ed        string
+}
+
+func (p nodeParams) name(n string) string {
+	if p.snap.prefix != "" {
+		return p.snap.prefix + "-" + n
 	}
+	return n
+}
+
+func (e *engine) nodeParams(s publishSnapshot) nodeParams {
 	sni := cleanHostCandidate(e.cfg("sni"))
 	if sni == "" {
 		sni = "www.iij.ad.jp"
 	}
+	up, _ := strconv.Atoi(e.cfg("hy2_up"))
+	down, _ := strconv.Atoi(e.cfg("hy2_down"))
+	front, frontPort := e.preferredFront()
+	ed := ""
+	e.mu.Lock()
+	earlyData := e.earlyData
+	e.mu.Unlock()
+	if earlyData {
+		ed = fmt.Sprintf("?ed=%d", earlyDataMax)
+	}
+	return nodeParams{snap: s, sni: sni, fp: e.fp(), hy2Up: up, hy2Down: down,
+		front: front, frontPort: frontPort, ed: ed}
+}
+
+// nodesFrom applies the per-node publish gate: direct nodes only
+// with a confirmed public host, tunnel nodes only while the
+// connector is registered. Nothing placeholder-shaped ever ships.
+func (e *engine) nodesFrom(s publishSnapshot) []string {
+	st := e.st
+	p := e.nodeParams(s)
+	name := p.name
+	sni := p.sni
 	// HY2 bandwidth is client-perspective everywhere the user
 	// sees it: console hy2_up = client upload = link upmbps
 	// (NekoBox max up), hy2_down = client download = link
@@ -4079,47 +4123,40 @@ func (e *engine) nodesFrom(s publishSnapshot) []string {
 	// crossing is at the server inbound above. Only configured
 	// sides ship; explicit 0 turns a side off.
 	// Both alias spellings ship: upmbps/downmbps (sing-box
-	// style) and up/down (mihomo-family importers such as
-	// NekoBox read only these, leaving the fields blank
-	// otherwise). Same values, same direction; clients that
-	// know one spelling ignore the other. A side that is off
-	// ships neither spelling.
+	// style) and up/down (mihomo-family importers). Note
+	// NekoBox's hysteria2:// parser reads neither spelling
+	// (commented out upstream); its Clash YAML parser does
+	// read up/down, which is what the Clash subscription is
+	// for. A side that is off ships neither spelling.
 	hy2bw := ""
-	if up, _ := strconv.Atoi(e.cfg("hy2_up")); up > 0 {
-		hy2bw += fmt.Sprintf("&upmbps=%d&up=%d", up, up)
+	if p.hy2Up > 0 {
+		hy2bw += fmt.Sprintf("&upmbps=%d&up=%d", p.hy2Up, p.hy2Up)
 	}
-	if down, _ := strconv.Atoi(e.cfg("hy2_down")); down > 0 {
-		hy2bw += fmt.Sprintf("&downmbps=%d&down=%d", down, down)
+	if p.hy2Down > 0 {
+		hy2bw += fmt.Sprintf("&downmbps=%d&down=%d", p.hy2Down, p.hy2Down)
 	}
 	links := []string{}
 	if s.nodeReady {
 		links = append(links,
 			fmt.Sprintf("vless://%s@%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&type=tcp#%s",
-				st.UUID, hostPort(s.nodeHost, s.publishPort), sni, e.fp(), st.PublicKey, st.ShortID, name("REALITY")),
+				st.UUID, hostPort(s.nodeHost, s.publishPort), sni, p.fp, st.PublicKey, st.ShortID, name("REALITY")),
 			fmt.Sprintf("hysteria2://%s@%s?sni=%s&insecure=1%s#%s",
 				st.UUID, hostPort(s.nodeHost, s.publishPort), sni, hy2bw, name("Hysteria2")),
 		)
 	}
 	if s.tunnelHost != "" && s.tunnelUp {
 		host := s.tunnelHost
-		front, frontPort := e.preferredFront()
-		ed := ""
-		e.mu.Lock()
-		earlyData := e.earlyData
-		e.mu.Unlock()
-		if earlyData {
-			ed = fmt.Sprintf("?ed=%d", earlyDataMax)
-		}
+		front, frontPort, ed := p.front, p.frontPort, p.ed
 		vmessJSON, _ := json.Marshal(map[string]any{
 			"v": "2", "ps": name("Argo-VMess"), "add": front, "port": strconv.Itoa(frontPort),
 			"id": st.UUID, "aid": "0", "scy": "auto", "net": "ws",
 			"type": "none", "host": host, "path": e.wsPath(0) + ed,
-			"tls": "tls", "sni": host, "alpn": "http/1.1", "fp": e.fp(),
+			"tls": "tls", "sni": host, "alpn": "http/1.1", "fp": p.fp,
 		})
 		links = append(links, "vmess://"+base64.StdEncoding.EncodeToString(vmessJSON))
 		q := func(path string) string {
 			v := url.Values{
-				"security": {"tls"}, "sni": {host}, "fp": {e.fp()},
+				"security": {"tls"}, "sni": {host}, "fp": {p.fp},
 				"alpn": {"http/1.1"}, "type": {"ws"}, "host": {host},
 				"path": {path + ed},
 			}

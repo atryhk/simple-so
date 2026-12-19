@@ -1674,8 +1674,11 @@ func (e *engine) consolePage() string {
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>控制台</title>
 <style>` + consoleCSS + `</style></head><body><div class="wrap">
 <h1>控制台</h1><div class="sub" id="sub">加载中…</div>
-<div class="btns" style="margin-bottom:12px"><button class="primary" onclick="copyText(state.sub,'订阅')">复制订阅</button>
-<button onclick="copyText(state.nodes,'全部节点')">复制全部节点</button></div>
+<div class="btns" style="margin-bottom:10px"><button class="primary" onclick="copyText(state.sub,'订阅')">复制订阅</button>
+<button onclick="copyText(state.nodes,'全部节点')">复制全部节点</button>
+<button onclick="copyText(state.sub_clash_direct,'Clash 订阅（直连）')">复制 Clash 订阅（直连）</button>
+<button onclick="copyText(state.sub_clash_tunnel,'Clash 订阅（隧道）')">复制 Clash 订阅（隧道）</button></div>
+<div class="hint" style="margin-bottom:12px">NekoBox 导入 HY2 带宽要用 Clash 订阅：把上面任一 Clash 订阅链接填进 NekoBox 的订阅地址更新，最大上行/下行才会填上；普通订阅和节点链接导入 HY2 带宽会被它丢掉。</div>
 <div class="card"><h2>节点</h2><div id="nodes"></div>
 <div class="row"><span>隧道域名</span><span class="badge" id="thost">-</span></div></div>
 <div class="card"><h2>常用设置</h2>
@@ -1722,7 +1725,7 @@ const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferre
 const S=['tunnel_enable','tg_enable','early_data'];
 function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none'}
 function copyFallback(s){const ta=document.createElement('textarea');ta.value=s;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.left='0';ta.style.opacity='0';ta.style.fontSize='16px';document.body.appendChild(ta);try{ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);return document.execCommand('copy')}catch(e){return false}finally{ta.remove()}}
-async function copyText(t,name){const s=t||'';try{if(window.isSecureContext&&navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(s)}else if(!copyFallback(s)){throw 0}msg(name+'已复制')}catch(e){if(copyFallback(s))msg(name+'已复制');else msg('复制失败，请长按手动复制')}}
+async function copyText(t,name){const s=t||'';if(!s){msg(name+'暂不可用（等公网地址/隧道注册）');return}try{if(window.isSecureContext&&navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(s)}else if(!copyFallback(s)){throw 0}msg(name+'已复制')}catch(e){if(copyFallback(s))msg(name+'已复制');else msg('复制失败，请长按手动复制')}}
 async function load(n){n=n||0;let r;try{r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)})}catch(e){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
 if(!r.ok){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
 state=await r.json();msg('');
@@ -1820,7 +1823,9 @@ func (e *engine) consoleState() map[string]any {
 		"prefix_note":   prefixNote,
 		"argo_port_now": e.currentArgoPort(), "values": vals,
 		"sub": subscriptionFrom(links), "nodes": strings.Join(links, "\n"),
-		"logs": logTail(30), "health": health,
+		"sub_clash_direct": clashSubURL(snap, false),
+		"sub_clash_tunnel": clashSubURL(snap, true),
+		"logs":             logTail(30), "health": health,
 	}
 }
 
