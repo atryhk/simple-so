@@ -1733,7 +1733,7 @@ document.getElementById('thost').textContent=state.tunnel_host||'未注册';
 document.getElementById('detected').textContent=state.node_host_note||('当前公布地址：'+state.detected_host+'。不对就填手动的盖掉。');
 document.getElementById('prefixHint').textContent=state.prefix_note||'';
 document.getElementById('passSource').textContent='当前密码来源：'+state.pass_source+'。改密后其它设备会被踢下线。';
-document.getElementById('argoHint').textContent='固定隧道时，Cloudflare 后台源站填 http://127.0.0.1:'+state.argo_port_now+'，和这里一致。';
+document.getElementById('argoHint').textContent='固定隧道时，后台源站填 http://localhost:'+state.argo_port_now+' 或 http://127.0.0.1:'+state.argo_port_now+' 都可以，端口和这里一致。';
 document.getElementById('log').textContent=(state.logs||[]).join('\n');
 F.forEach(k=>{if(state.values[k]!==undefined)document.getElementById(k).value=state.values[k]});
 S.forEach(k=>{document.getElementById(k).value=state.values[k]||''});}

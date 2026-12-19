@@ -1424,6 +1424,16 @@ func portFree(port int) bool {
 		return false
 	}
 	_ = ln.Close()
+	// The origin also binds [::1] when IPv6 loopback exists;
+	// a port whose v6 side is taken by something else would
+	// send localhost-first dialers to the wrong process, so
+	// it counts as occupied. IPv6 simply being unavailable
+	// does not: the origin degrades to v4-only there.
+	ln6, err := net.Listen("tcp", fmt.Sprintf("[::1]:%d", port))
+	if err != nil {
+		return !strings.Contains(err.Error(), "address already in use")
+	}
+	_ = ln6.Close()
 	return true
 }
 
@@ -2411,9 +2421,114 @@ func (e *engine) currentArgoPort() int {
 	return e.vmessPort
 }
 
+// listenLoopback binds the tunnel origin on both loopback
+// families, same port: dashboard defaults point the fixed
+// tunnel origin at http://localhost:<port>, and localhost may
+// resolve to ::1 first, so both spellings must reach the mux
+// without the owner hand-editing the origin to 127.0.0.1.
+// Loopback only either way, nothing is exposed externally.
+// The v4 bind is mandatory (existing behaviour: failure is a
+// startup error); a v6 bind failure (no IPv6, ::1 taken)
+// degrades to v4-only instead of failing the start.
+func listenLoopback(port int) (net.Listener, error) {
+	ln4, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return nil, err
+	}
+	ln6, err := net.Listen("tcp", fmt.Sprintf("[::1]:%d", port))
+	if err != nil {
+		debugf("local v6 loopback unavailable, v4 only")
+		return ln4, nil
+	}
+	return newMultiListener(ln4, ln6), nil
+}
+
+// multiListener merges several listeners into one so a single
+// http.Server.Serve owns the whole origin lifecycle: Close
+// (rebuild port move, watchdog heal, Stop) tears down every
+// family at once, and Serve is never called twice on the
+// same Server. If one family dies permanently the other
+// keeps serving; Accept only fails once all are gone.
+type multiListener struct {
+	lns       []net.Listener
+	ch        chan net.Conn
+	done      chan struct{}
+	closeOnce sync.Once
+	mu        sync.Mutex
+	alive     int
+}
+
+func newMultiListener(lns ...net.Listener) *multiListener {
+	m := &multiListener{lns: lns, ch: make(chan net.Conn, 16), done: make(chan struct{}), alive: len(lns)}
+	for _, ln := range lns {
+		go m.acceptLoop(ln)
+	}
+	return m
+}
+
+func (m *multiListener) acceptLoop(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-m.done:
+				return
+			default:
+			}
+			if ne, ok := err.(net.Error); ok && ne.Temporary() {
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+			m.mu.Lock()
+			m.alive--
+			last := m.alive == 0
+			m.mu.Unlock()
+			if last {
+				_ = m.Close()
+			}
+			return
+		}
+		select {
+		case m.ch <- conn:
+		case <-m.done:
+			_ = conn.Close()
+			return
+		}
+	}
+}
+
+func (m *multiListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-m.ch:
+		return c, nil
+	case <-m.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (m *multiListener) Close() error {
+	m.closeOnce.Do(func() {
+		close(m.done)
+		for _, ln := range m.lns {
+			_ = ln.Close()
+		}
+		for {
+			select {
+			case c := <-m.ch:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	})
+	return nil
+}
+
+func (m *multiListener) Addr() net.Addr { return m.lns[0].Addr() }
+
 func (e *engine) startHTTP() error {
 	srv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", e.currentArgoPort()), Handler: e.originHandler(), ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}
-	ln, err := net.Listen("tcp", srv.Addr)
+	ln, err := listenLoopback(e.currentArgoPort())
 	if err != nil {
 		logf("site: local port unavailable, retrying")
 		return err
@@ -3432,8 +3547,9 @@ func buildContext(ctx context.Context) context.Context {
 // upstream picking up a leftover default config file or its own
 // cached configuration from an earlier JSON-form run.
 //
-// The quick origin is 127.0.0.1, not localhost: the inbound binds
-// IPv4 loopback only, and localhost may resolve to ::1 first.
+// The quick origin stays 127.0.0.1 (deterministic); the mux
+// also binds [::1] so a dashboard-default localhost origin
+// for the fixed form reaches it either way.
 func (e *engine) tunnelArgs(fixed bool, token, configPath string, jsonForm bool) []string {
 	if jsonForm {
 		return []string{
