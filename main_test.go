@@ -1198,10 +1198,25 @@ func TestRound5A400DateAndVariant(t *testing.T) {
 		if _, err := http.ParseTime(hdr["Date"]); err != nil {
 			t.Fatalf("400 Date header %q unparseable: %v", hdr["Date"], err)
 		}
-		if hdr["Content-Type"] != "text/html; charset=utf-8" ||
+		if hdr["Cache-Control"] != "no-store" ||
+			hdr["Content-Type"] != "text/html; charset=utf-8" ||
 			hdr["X-Content-Type-Options"] != "nosniff" ||
 			hdr["Connection"] != "close" {
 			t.Fatalf("400 header set drifted: %v", hdr)
+		}
+		// 2026121917: the raw 400 wears the site 404's header
+		// face, order included, so the two error paths cannot
+		// be told apart as different implementations.
+		wantOrder := []string{"Cache-Control", "Content-Length",
+			"Content-Type", "X-Content-Type-Options", "Date",
+			"Connection"}
+		if len(lines)-1 != len(wantOrder) {
+			t.Fatalf("400 header count %d, want %d: %v", len(lines)-1, len(wantOrder), lines)
+		}
+		for i, name := range wantOrder {
+			if got, _, _ := strings.Cut(lines[i+1], ":"); got != name {
+				t.Fatalf("400 header %d = %q, want %q (404 face order): %v", i, got, name, lines)
+			}
 		}
 		if n, err := strconv.Atoi(hdr["Content-Length"]); err != nil || n != len(body) {
 			t.Fatalf("400 Content-Length %q vs body %d bytes", hdr["Content-Length"], len(body))

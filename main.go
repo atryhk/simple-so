@@ -99,7 +99,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121916"
+var buildVersion = "2026121917"
 
 // ---------- state ----------
 
@@ -1981,19 +1981,24 @@ func (e *engine) write404(w http.ResponseWriter, door bool) {
 func (e *engine) notFoundDoor(w http.ResponseWriter) { e.write404(w, true) }
 
 // badRequestResponse is the raw 400 answer for bytes that never
-// reach the HTTP server (front-door garbage, missing Host). The
-// header set and order mirror an ordinary Go server response:
-// Content-Type and X-Content-Type-Options as the site's handler
-// sets them, then the automatic Date and Content-Length, then
-// Connection: close.
+// reach the HTTP server (front-door garbage, missing Host,
+// oversized head). Its header face is the site's own 404 face
+// (write404 through the handler): same header set, same wire
+// order -- Cache-Control: no-store first, then Content-Length,
+// Content-Type and X-Content-Type-Options, then the automatic
+// Date, then Connection: close -- so a malformed probe and an
+// unknown path present one consistent site face instead of two
+// distinguishable implementations.
 func (e *engine) badRequestResponse() string {
 	body := e.badRequestPage()
 	return fmt.Sprintf("HTTP/1.1 400 Bad Request\r\n"+
+		"Cache-Control: no-store\r\n"+
+		"Content-Length: %d\r\n"+
 		"Content-Type: text/html; charset=utf-8\r\n"+
 		"X-Content-Type-Options: nosniff\r\n"+
 		"Date: %s\r\n"+
-		"Content-Length: %d\r\nConnection: close\r\n\r\n%s",
-		time.Now().UTC().Format(http.TimeFormat), len(body), body)
+		"Connection: close\r\n\r\n%s",
+		len(body), time.Now().UTC().Format(http.TimeFormat), body)
 }
 
 // hasTunnelHeaders reports whether the request arrived through
