@@ -2605,7 +2605,7 @@ func (e *engine) previewError(w http.ResponseWriter, code int, msg string) {
 	detail := previewErrorDetail[msg]
 	body := `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
 		`<meta name="viewport" content="width=device-width,initial-scale=1">` +
-		`<title>` + html.EscapeString(msg) + `</title><style>` + st.css(false) + `</style></head>` +
+		`<title>` + html.EscapeString(msg) + `</title><style>` + st.css() + `</style></head>` +
 		`<body><h1>` + strconv.Itoa(code) + ` — ` + html.EscapeString(msg) + `</h1>`
 	if detail != "" {
 		body += `<p>` + detail + `</p>`

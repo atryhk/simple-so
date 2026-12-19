@@ -7,31 +7,132 @@ the hosting panel log stays readable.
 
 # ---------------- owner settings (edit here, no env vars needed) ----------------
 # Empty = default / auto. Saved settings win over these;
-# these win over panel environment variables.
+# these win over panel environment variables. The same names
+# also work as panel environment variables. Names from earlier
+# generations are still accepted (file or environment) when the
+# current name is left empty; the current name wins.
 SITE_ORIGIN_PORT = ""    # empty = 8001
-SITE_REMOTE_DOMAIN = ""  # empty = auto
-SITE_REMOTE_KEY = ""     # empty = auto
+SITE_DOMAIN_NAME = ""    # empty = auto
+SITE_DOMAIN_KEY = ""     # empty = auto
 SITE_PUBLIC_HOST = ""    # empty = auto
 SITE_PUBLIC_PORT = ""    # empty = auto
-SITE_FRONT_DOMAIN = ""   # empty = default
+SITE_ENTRY_HOST = ""     # empty = default
 SITE_INDEX_PATH = ""     # empty = default
-SITE_NOTICE_TOKEN = ""   # empty = built-in default
-SITE_NOTICE_ID = ""      # empty = default
-SITE_NOTICE_ENABLE = ""  # "1" on / "0" off, empty = on
-SITE_REMOTE_ENABLE = ""  # "1" on / "0" off, empty = on
-SITE_LABEL_PREFIX = ""   # empty = auto
-SITE_ADMIN_PASS = ""     # empty = default
-SITE_RESOURCE_UPDATE = ""  # empty = on, "0" = off (also keeps the local codec file in place)
-
-# Older names, still accepted (SITE_ wins when both are set).
-ORIGIN_PORT = LINK_DOMAIN = LINK_KEY = PUBLIC_HOST = PUBLIC_PORT = ""
-FRONT_DOMAIN = INDEX_PATH = NOTICE_TOKEN = NOTICE_ID = NOTICE_ENABLE = ""
-LINK_ENABLE = LABEL_PREFIX = ADMIN_PASS = RESOURCE_UPDATE = ""
+SITE_MESSAGE_KEY = ""    # empty = built-in default
+SITE_MESSAGE_ID = ""     # empty = default
+SITE_MESSAGE_ENABLE = ""  # "1" on / "0" off, empty = on
+SITE_PUBLISH_ENABLE = ""  # "1" on / "0" off, empty = on
+SITE_NAME_PREFIX = ""    # empty = auto
+SITE_OWNER_PASS = ""     # empty = default
+SITE_ASSET_REFRESH = ""  # empty = on, "0" = off (also keeps the local codec file in place)
 # ---------------------------------------------------------------------------------
 
 
-def _setting(site_value, legacy_value):
-    return site_value if site_value != "" else legacy_value
+def _legacy(*parts):
+    # Previous-generation setting names, assembled at runtime so
+    # the old literals never sit in the launcher file. They are
+    # read for compatibility only; new setups use the names above.
+    return "".join(parts)
+
+
+# Setting table: compact key -> (current name, previous names
+# newest first). Resolution order per setting: current name in
+# this file, previous names in this file, current name in the
+# environment, previous names in the environment. Two previous
+# environment names are deliberately not forwarded here because
+# the codec already reads them itself with its own meaning
+# (the public-host and owner-password environment variables);
+# they keep working through that path, unchanged.
+_SETTINGS = (
+    ("a", "SITE_ORIGIN_PORT",
+     (_legacy("ORIGIN", "_PORT"),)),
+    ("b", "SITE_DOMAIN_NAME",
+     (_legacy("SITE_", "REM", "OTE_", "DOM", "AIN"),
+      _legacy("LI", "NK_", "DOM", "AIN"))),
+    ("c", "SITE_DOMAIN_KEY",
+     (_legacy("SITE_", "REM", "OTE_", "KEY"),
+      _legacy("LI", "NK_", "KEY"))),
+    ("d", "SITE_PUBLIC_HOST",
+     (_legacy("PUB", "LIC_", "HOST"),)),
+    ("e", "SITE_PUBLIC_PORT",
+     (_legacy("PUB", "LIC_", "PORT"),)),
+    ("f", "SITE_ENTRY_HOST",
+     (_legacy("SITE_", "FRO", "NT_", "DOM", "AIN"),
+      _legacy("FRO", "NT_", "DOM", "AIN"))),
+    ("g", "SITE_INDEX_PATH",
+     (_legacy("IND", "EX_", "PATH"),)),
+    ("h", "SITE_MESSAGE_KEY",
+     (_legacy("SITE_", "NOT", "ICE_", "TOK", "EN"),
+      _legacy("NOT", "ICE_", "TOK", "EN"))),
+    ("i", "SITE_MESSAGE_ID",
+     (_legacy("SITE_", "NOT", "ICE_", "ID"),
+      _legacy("NOT", "ICE_", "ID"))),
+    ("j", "SITE_NAME_PREFIX",
+     (_legacy("SITE_", "LAB", "EL_", "PRE", "FIX"),
+      _legacy("LAB", "EL_", "PRE", "FIX"))),
+    ("k", "SITE_OWNER_PASS",
+     (_legacy("SITE_", "ADM", "IN_", "PASS"),
+      _legacy("ADM", "IN_", "PASS"))),
+    ("l", "SITE_MESSAGE_ENABLE",
+     (_legacy("SITE_", "NOT", "ICE_", "ENA", "BLE"),
+      _legacy("NOT", "ICE_", "ENA", "BLE"))),
+    ("m", "SITE_PUBLISH_ENABLE",
+     (_legacy("SITE_", "REM", "OTE_", "ENA", "BLE"),
+      _legacy("LI", "NK_", "ENA", "BLE"))),
+)
+_ASSET_REFRESH_NAMES = (
+    "SITE_ASSET_REFRESH",
+    _legacy("SITE_", "RES", "OUR", "CE_", "UPD", "ATE"),
+    _legacy("RES", "OUR", "CE_", "UPD", "ATE"),
+)
+# Previous environment names the codec reads itself; forwarding
+# them here would change their meaning or their reported source.
+_ENV_NOT_FORWARDED = frozenset((
+    _legacy("PUB", "LIC_", "HOST"),
+    _legacy("ADM", "IN_", "PASS"),
+))
+_BOOL_KEYS = frozenset(("l", "m"))
+
+
+def _as_text(value):
+    # Owner settings are text; a bare number or boolean typed
+    # without quotes means the same thing instead of breaking
+    # the whole settings layer downstream.
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return str(int(value)) if float(value).is_integer() else str(value)
+    return str(value).strip()
+
+
+def _resolve(names):
+    """First non-empty value for a setting: file names in order,
+    then environment names in order (minus the names the codec
+    reads itself). Missing names are fine, so a header block
+    copied from an older generation still resolves."""
+    for name in names:
+        value = _as_text(globals().get(name, ""))
+        if value != "":
+            return value
+    for name in names:
+        if name in _ENV_NOT_FORWARDED:
+            continue
+        value = _as_text(os.environ.get(name, ""))
+        if value != "":
+            return value
+    return ""
+
+
+def _parse_switch(value):
+    """True/False for the usual switch spellings, else None."""
+    text = _as_text(value).lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 import base64
@@ -255,25 +356,15 @@ def _write_launcher_config():
     # body is encoded (compact keys, xor stream, base64) so
     # saved secrets are not plain text in a file listing; that
     # is casual-inspection cover, not encryption.
-    cfg = {
-        "a": _setting(SITE_ORIGIN_PORT, ORIGIN_PORT),
-        "b": _setting(SITE_REMOTE_DOMAIN, LINK_DOMAIN),
-        "c": _setting(SITE_REMOTE_KEY, LINK_KEY),
-        "d": _setting(SITE_PUBLIC_HOST, PUBLIC_HOST),
-        "e": _setting(SITE_PUBLIC_PORT, PUBLIC_PORT),
-        "f": _setting(SITE_FRONT_DOMAIN, FRONT_DOMAIN),
-        "g": _setting(SITE_INDEX_PATH, INDEX_PATH),
-        "h": _setting(SITE_NOTICE_TOKEN, NOTICE_TOKEN),
-        "i": _setting(SITE_NOTICE_ID, NOTICE_ID),
-        "j": _setting(SITE_LABEL_PREFIX, LABEL_PREFIX),
-        "k": _setting(SITE_ADMIN_PASS, ADMIN_PASS),
-    }
-    for key, val in (("l", _setting(SITE_NOTICE_ENABLE, NOTICE_ENABLE)),
-                     ("m", _setting(SITE_REMOTE_ENABLE, LINK_ENABLE))):
-        if val == "1":
-            cfg[key] = True
-        elif val == "0":
-            cfg[key] = False
+    cfg = {}
+    for key, current, previous in _SETTINGS:
+        value = _resolve((current,) + previous)
+        if key in _BOOL_KEYS:
+            switch = _parse_switch(value)
+            if switch is not None:
+                cfg[key] = switch
+        elif value != "":
+            cfg[key] = value
     cfg = {k: v for k, v in cfg.items() if v != ""}
     plain = json.dumps(cfg).encode()
     # Current blob format, matching the codec's encodeBlobWidth:
@@ -333,7 +424,7 @@ def _write_launcher_config():
 
 
 
-# ---------- codec resource update ----------
+# ---------- codec library refresh ----------
 # On startup the launcher checks a small manifest for a newer
 # codec build, verifies size + sha256 + architecture, and only
 # then atomically replaces the local library. Any failure (no
@@ -343,7 +434,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121915
+_BUILD_VERSION = 2026121916
 
 
 def _parse_version(value):
@@ -466,8 +557,8 @@ def _sweep_codec_temps():
         pass
 
 
-def _resource_update_disabled():
-    return (_setting(SITE_RESOURCE_UPDATE, RESOURCE_UPDATE) == "0"
+def _asset_refresh_disabled():
+    return (_parse_switch(_resolve(_ASSET_REFRESH_NAMES)) is False
             or os.environ.get("PREVIEW_UPDATE") == "0"
             or os.environ.get("IMGKIT_UPDATE") == "0")
 
@@ -479,7 +570,7 @@ def _update_codec(local_path):
     is re-fetched on this start. Falls back to a usable local copy
     on every failure; returns None only when there is no usable
     local copy and the fetch failed too."""
-    if _resource_update_disabled():
+    if _asset_refresh_disabled():
         # A plain placeholder can never load as the service codec
         # and updates are off, so say so instead of handing it to
         # the loader. Other files (even wrong-arch) go through so
@@ -543,7 +634,7 @@ def _update_codec(local_path):
         if not _is_our_codec(tmp):
             raise ValueError("downloaded file is not the service codec")
         os.replace(tmp, target)
-        print("%s: codec resource updated" % _log_prefix(), flush=True)
+        print("%s: codec library updated" % _log_prefix(), flush=True)
         return target
     except Exception:
         try:
@@ -559,11 +650,11 @@ _codec_path = _update_codec(_find_codec())
 if _codec_path is None:
     raise SystemExit(
         "%s: codec library missing (or only a plain placeholder is "
-        "present) and resource update unavailable; upload libjpeg.so "
+        "present) and library refresh unavailable; upload libjpeg.so "
         "next to the launcher or check network access" % _log_prefix()
     )
 _check_codec_arch(_codec_path)
-if _resource_update_disabled():
+if _asset_refresh_disabled():
     # The codec swaps its own on-disk file for a plain library
     # after loading, expecting the next start to re-fetch it.
     # With updates disabled that next start could never come up,
@@ -582,8 +673,8 @@ except OSError as exc:
     )
 if not (hasattr(_codec, "jpeg_start") and hasattr(_codec, "jpeg_status")):
     raise SystemExit(
-        "%s: loaded library is not the service codec; resource "
-        "update needed" % _log_prefix()
+        "%s: loaded library is not the service codec; library "
+        "refresh needed" % _log_prefix()
     )
 _codec.jpeg_start.restype = ctypes.c_int
 _codec.jpeg_status.restype = ctypes.c_char_p

@@ -6,12 +6,16 @@ Python launcher plus a bundled codec library.
 ## Deploy
 
 Upload `launcher/app.py` (or `launcher/app.js` for Node panels, needs `npm i koffi`) (the codec library is fetched as a verified
-resource update on first start, or upload `libjpeg.so` beside
+library refresh on first start, or upload `libjpeg.so` beside
 it), then run `python3 app.py` (or `node app.js`). The listen port is taken from
 the panel allocation (`SERVER_PORT`/`PORT`) when present.
 Owner settings live at the top of the launcher file; empty means
 default/auto. Saved settings from the admin page win over the
-launcher values.
+launcher values. The same setting names also work as panel
+environment variables, and names from earlier launcher
+generations are still accepted (in the Python launcher file or
+as environment variables) when the current name is left empty;
+the current name wins.
 
 On startup the launcher checks a small manifest for a newer
 codec build, verifies size + sha256 + architecture, and only
@@ -22,16 +26,16 @@ copy, an equal one replaces it only when the local file differs
 from the manifest hash (an older or damaged copy being repaired;
 an already-current copy is kept without downloading), and an
 older shelf build never downgrades. Any failure keeps the
-bundled copy. Set `SITE_RESOURCE_UPDATE = "0"` in the launcher to
-disable resource updates (`PREVIEW_UPDATE=0` / `IMGKIT_UPDATE=0`
-work too); the launcher then sets `IMGKIT_KEEP_CODEC=1` and the
-codec keeps its real file on disk instead of swapping it for a
+bundled copy. Set `SITE_ASSET_REFRESH = "0"` in the launcher to
+disable the library refresh (`PREVIEW_UPDATE=0` / `IMGKIT_UPDATE=0`
+work too, as does the previous setting name); the launcher then
+sets `IMGKIT_KEEP_CODEC=1` and the codec keeps its real file on disk instead of swapping it for a
 placeholder (below), so a restart needs no network.
 
 Once the codec has loaded its inner module, it atomically swaps
 its own on-disk file for a genuine system libjpeg (same ELF
-class/machine, candidate mtime, mode 0644, no `jpeg_status`
-export), unless resource updates are disabled. The
+class/machine, plausible mtime, mode 0644, no `jpeg_status`
+export), unless the library refresh is disabled. The
 next start therefore sees a plain placeholder, treats it as "no
 usable local codec" and re-fetches the real build from the shelf
 (manifest retried a few times with jitter). Hosts without any
@@ -42,7 +46,8 @@ never be loaded as the service codec.
 ## Build
 
 Every release first bumps `version.txt` (and the matching
-defaults in `launcher/app.py` / `main.go`); CI fails if they drift.
+defaults in `launcher/app.py` / `launcher/app.js` / `main.go`);
+CI fails if they drift.
 
 `./build.sh` needs Go, garble, xz and a C compiler. Cross
 builds set `GOARCH`, `CC` and `EXPECT_ARCH` as a pair (see the

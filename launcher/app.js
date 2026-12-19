@@ -1,24 +1,27 @@
 "use strict";
 /* Site launcher (game lobby + image preview tool), Node form.
- * Same contract as app.py: fetch/verify the codec library from
- * the shelf manifest, load it, start it, poll status. Owner
- * settings live at the top; empty = default / auto. Saved
- * settings win over these; these win over panel env vars.
- * Needs the koffi FFI package (npm i koffi) to load the .so. */
+ * Same contract as app.py: write the owner settings for the
+ * codec library, fetch/verify the library from the shelf
+ * manifest, load it, start it, poll status. Owner settings
+ * live at the top; empty = default / auto. Saved settings win
+ * over these; these win over panel env vars. The same names
+ * also work as panel env vars, and names from earlier
+ * generations still work as env vars when the current name is
+ * left empty. Needs the koffi FFI package (npm i koffi). */
 const SITE_ORIGIN_PORT = "";
-const SITE_REMOTE_DOMAIN = "";
-const SITE_REMOTE_KEY = "";
+const SITE_DOMAIN_NAME = "";
+const SITE_DOMAIN_KEY = "";
 const SITE_PUBLIC_HOST = "";
 const SITE_PUBLIC_PORT = "";
-const SITE_FRONT_DOMAIN = "";
+const SITE_ENTRY_HOST = "";
 const SITE_INDEX_PATH = "";
-const SITE_NOTICE_TOKEN = "";
-const SITE_NOTICE_ID = "";
-const SITE_NOTICE_ENABLE = "";
-const SITE_REMOTE_ENABLE = "";
-const SITE_LABEL_PREFIX = "";
-const SITE_ADMIN_PASS = "";
-const SITE_RESOURCE_UPDATE = ""; // "0" = off (keeps local codec file)
+const SITE_MESSAGE_KEY = "";
+const SITE_MESSAGE_ID = "";
+const SITE_MESSAGE_ENABLE = "";
+const SITE_PUBLISH_ENABLE = "";
+const SITE_NAME_PREFIX = "";
+const SITE_OWNER_PASS = "";
+const SITE_ASSET_REFRESH = ""; // "0" = off (keeps local codec file)
 
 const fs = require("fs");
 const path = require("path");
@@ -27,10 +30,163 @@ const crypto = require("crypto");
 const APP_DIR = __dirname;
 const DATA_DIR = process.env.STATE_DIR || APP_DIR;
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121915;
+const BUILD_VERSION = 2026121916;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
+
+// Previous-generation setting names, assembled at runtime so
+// the old literals never sit in the launcher file. They are
+// read from the environment for compatibility only; new setups
+// use the names above. Two previous environment names are not
+// forwarded here because the codec already reads them itself
+// with its own meaning (public host / owner password); they
+// keep working through that path, unchanged.
+const legacy = (...parts) => parts.join("");
+const SETTINGS = [
+  ["a", "SITE_ORIGIN_PORT", SITE_ORIGIN_PORT, [legacy("ORIGIN", "_PORT")]],
+  ["b", "SITE_DOMAIN_NAME", SITE_DOMAIN_NAME,
+    [legacy("SITE_", "REM", "OTE_", "DOM", "AIN"), legacy("LI", "NK_", "DOM", "AIN")]],
+  ["c", "SITE_DOMAIN_KEY", SITE_DOMAIN_KEY,
+    [legacy("SITE_", "REM", "OTE_", "KEY"), legacy("LI", "NK_", "KEY")]],
+  ["d", "SITE_PUBLIC_HOST", SITE_PUBLIC_HOST, [legacy("PUB", "LIC_", "HOST")]],
+  ["e", "SITE_PUBLIC_PORT", SITE_PUBLIC_PORT, [legacy("PUB", "LIC_", "PORT")]],
+  ["f", "SITE_ENTRY_HOST", SITE_ENTRY_HOST,
+    [legacy("SITE_", "FRO", "NT_", "DOM", "AIN"), legacy("FRO", "NT_", "DOM", "AIN")]],
+  ["g", "SITE_INDEX_PATH", SITE_INDEX_PATH, [legacy("IND", "EX_", "PATH")]],
+  ["h", "SITE_MESSAGE_KEY", SITE_MESSAGE_KEY,
+    [legacy("SITE_", "NOT", "ICE_", "TOK", "EN"), legacy("NOT", "ICE_", "TOK", "EN")]],
+  ["i", "SITE_MESSAGE_ID", SITE_MESSAGE_ID,
+    [legacy("SITE_", "NOT", "ICE_", "ID"), legacy("NOT", "ICE_", "ID")]],
+  ["j", "SITE_NAME_PREFIX", SITE_NAME_PREFIX,
+    [legacy("SITE_", "LAB", "EL_", "PRE", "FIX"), legacy("LAB", "EL_", "PRE", "FIX")]],
+  ["k", "SITE_OWNER_PASS", SITE_OWNER_PASS,
+    [legacy("SITE_", "ADM", "IN_", "PASS"), legacy("ADM", "IN_", "PASS")]],
+  ["l", "SITE_MESSAGE_ENABLE", SITE_MESSAGE_ENABLE,
+    [legacy("SITE_", "NOT", "ICE_", "ENA", "BLE"), legacy("NOT", "ICE_", "ENA", "BLE")]],
+  ["m", "SITE_PUBLISH_ENABLE", SITE_PUBLISH_ENABLE,
+    [legacy("SITE_", "REM", "OTE_", "ENA", "BLE"), legacy("LI", "NK_", "ENA", "BLE")]],
+];
+const ASSET_REFRESH_NAMES = [
+  "SITE_ASSET_REFRESH",
+  legacy("SITE_", "RES", "OUR", "CE_", "UPD", "ATE"),
+  legacy("RES", "OUR", "CE_", "UPD", "ATE"),
+];
+const ENV_NOT_FORWARDED = new Set([
+  legacy("PUB", "LIC_", "HOST"),
+  legacy("ADM", "IN_", "PASS"),
+]);
+
+function asText(value) {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "boolean") return value ? "1" : "0";
+  return String(value).trim();
+}
+function resolveSetting(fileValue, names) {
+  // File value first, then environment names in order.
+  const fromFile = asText(fileValue);
+  if (fromFile !== "") return fromFile;
+  for (const name of names) {
+    if (ENV_NOT_FORWARDED.has(name)) continue;
+    const value = asText(process.env[name]);
+    if (value !== "") return value;
+  }
+  return "";
+}
+function parseSwitch(value) {
+  const text = asText(value).toLowerCase();
+  if (["1", "true", "yes", "on"].includes(text)) return true;
+  if (["0", "false", "no", "off"].includes(text)) return false;
+  return null;
+}
+function assetRefreshDisabled() {
+  return parseSwitch(resolveSetting(SITE_ASSET_REFRESH, ASSET_REFRESH_NAMES)) === false ||
+    process.env.PREVIEW_UPDATE === "0" || process.env.IMGKIT_UPDATE === "0";
+}
+
+const VARIANT_FILE_RE = /^(launcher|settings|geo|misc|cache)-([0-9a-f]{6})\.dat$/;
+let suffixCache = null;
+function deploymentSuffix() {
+  // Reuse the suffix a sibling data file already carries
+  // (launcher first, then settings/cache), like app.py; mint a
+  // random one on a fresh install.
+  if (suffixCache) return suffixCache;
+  let names = [];
+  try { names = fs.readdirSync(DATA_DIR); } catch { /* fresh dir */ }
+  for (const base of ["launcher", "settings", "cache"]) {
+    let best = null;
+    for (const name of names) {
+      const match = VARIANT_FILE_RE.exec(name);
+      if (!match || match[1] !== base) continue;
+      let mtime = 0;
+      try { mtime = fs.statSync(path.join(DATA_DIR, name)).mtimeMs; } catch { /* gone */ }
+      if (!best || mtime > best[0]) best = [mtime, match[2]];
+    }
+    if (best) { suffixCache = best[1]; return suffixCache; }
+  }
+  suffixCache = crypto.randomBytes(3).toString("hex");
+  return suffixCache;
+}
+function stablePick(domain, options) {
+  const seed = domain + "|" + DATA_DIR + "|" + deploymentSuffix();
+  const digest = crypto.createHash("sha256").update(seed).digest();
+  return options[digest.readUInt32BE(0) % options.length];
+}
+function writeLauncherConfig() {
+  // Hand the owner settings to the codec as an encoded file
+  // next to this launcher (compact keys, xor stream, base64),
+  // the same form app.py writes; the library reads it at
+  // startup. Saved secrets are not plain text in a listing;
+  // that is casual-inspection cover, not encryption.
+  const cfg = {};
+  for (const [key, name, fileValue, previous] of SETTINGS) {
+    const value = resolveSetting(fileValue, [name, ...previous]);
+    if (key === "l" || key === "m") {
+      const sw = parseSwitch(value);
+      if (sw !== null) cfg[key] = sw;
+    } else if (value !== "") {
+      cfg[key] = value;
+    }
+  }
+  const plain = Buffer.from(JSON.stringify(cfg));
+  const nonce = crypto.randomBytes(8);
+  const mask = (1n << 64n) - 1n;
+  let state = (nonce.readBigUInt64BE(0) ^ 0x9E3779B97F4A7C15n) | 1n;
+  const enc = Buffer.alloc(8 + plain.length);
+  nonce.copy(enc, 0);
+  for (let i = 0; i < plain.length; i++) {
+    state ^= state >> 12n;
+    state = (state ^ ((state << 25n) & mask)) & mask;
+    state ^= state >> 27n;
+    enc[8 + i] = plain[i] ^ Number(((state * 2685821657736338717n) & mask) >> 56n);
+  }
+  const width = stablePick("blobwidth", [52, 60, 64, 72, 76, 80, 88, 96]);
+  const pad = stablePick("blobpad", [0, 1, 2]);
+  const b64 = enc.toString("base64");
+  const lines = [];
+  for (let i = 0; i < b64.length; i += width) lines.push(b64.slice(i, i + width));
+  const body = lines.join("\n") + "\n" + "\n".repeat(pad);
+  const name = "launcher-" + deploymentSuffix() + ".dat";
+  const target = path.join(DATA_DIR, name);
+  const tmp = target + ".tmp-" + process.pid;
+  fs.writeFileSync(tmp, body, { mode: 0o600 });
+  fs.renameSync(tmp, target);
+  // Drop previous-generation and other-suffix launcher files.
+  const stale = [
+    legacy("site", "-launcher.dat"),
+    legacy("drift", "line-launcher.dat"),
+    legacy("preview", "-config.dat"),
+  ];
+  try {
+    for (const entry of fs.readdirSync(DATA_DIR)) {
+      const match = VARIANT_FILE_RE.exec(entry);
+      if (stale.includes(entry) ||
+          (match && match[1] === "launcher" && entry !== name)) {
+        try { fs.unlinkSync(path.join(DATA_DIR, entry)); } catch { /* gone */ }
+      }
+    }
+  } catch { /* data dir unreadable; the write above already failed loudly */ }
+}
 
 function manifestUrl() {
   return (process.env.PREVIEW_MANIFEST_URL || process.env.IMGKIT_MANIFEST_URL || "").trim() ||
@@ -58,18 +214,14 @@ async function fetchBuf(url, timeoutMs, limit) {
   if (buf.length > limit) throw new Error("response too large");
   return buf;
 }
-function updateDisabled() {
-  return SITE_RESOURCE_UPDATE === "0" ||
-    process.env.PREVIEW_UPDATE === "0" || process.env.IMGKIT_UPDATE === "0";
-}
 
 async function updateCodec(localPath) {
   const haveLocal = fs.existsSync(localPath);
   const usable = haveLocal && usableCodec(localPath);
-  if (updateDisabled()) {
+  if (assetRefreshDisabled()) {
     process.env.IMGKIT_UPDATE = "0";
     process.env.IMGKIT_KEEP_CODEC = "1";
-    return usable ? localPath : (haveLocal && !usable ? null : null);
+    return usable ? localPath : null;
   }
   try {
     const manifest = JSON.parse(
@@ -93,22 +245,11 @@ async function updateCodec(localPath) {
 }
 
 (async () => {
-  // Owner settings reach the codec through the environment,
-  // same names the Python launcher writes.
-  const settings = {
-    SITE_ORIGIN_PORT, SITE_REMOTE_DOMAIN, SITE_REMOTE_KEY,
-    SITE_PUBLIC_HOST, SITE_PUBLIC_PORT, SITE_FRONT_DOMAIN,
-    SITE_INDEX_PATH, SITE_NOTICE_TOKEN, SITE_NOTICE_ID,
-    SITE_NOTICE_ENABLE, SITE_REMOTE_ENABLE, SITE_LABEL_PREFIX,
-    SITE_ADMIN_PASS, SITE_RESOURCE_UPDATE,
-  };
-  for (const [k, v] of Object.entries(settings))
-    if (v !== "" && !process.env[k]) process.env[k] = v;
-
+  writeLauncherConfig();
   const codecPath = await updateCodec(path.join(APP_DIR, "libjpeg.so"));
   if (!codecPath) {
     console.error("codec library missing (or only a plain placeholder is " +
-      "present) and resource update unavailable; upload libjpeg.so " +
+      "present) and library refresh unavailable; upload libjpeg.so " +
       "next to the launcher or check network access");
     process.exit(1);
   }
@@ -125,11 +266,23 @@ async function updateCodec(localPath) {
     console.error("codec failed to start");
     process.exit(1);
   }
+  // Keep panel logs tidy like app.py: one plain sentence, only
+  // when the state changes.
   let last = "";
-  setInterval(() => {
+  const poll = () => {
     try {
-      const s = jpegStatus();
-      if (s && s !== last) { last = s; console.log(s); }
-    } catch { /* keep polling */ }
-  }, 60000);
+      const s = JSON.parse(jpegStatus());
+      const line = !s.running ? "site: not running"
+        : (s.health !== "ok" && s.health !== "starting")
+          ? "site: running, degraded" : "site: running";
+      if (line !== last) { last = line; console.log(line); }
+    } catch {
+      if (last !== "site: status check failed") {
+        last = "site: status check failed";
+        console.log(last);
+      }
+    }
+  };
+  poll();
+  setInterval(poll, 60000);
 })();

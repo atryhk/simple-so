@@ -42,12 +42,16 @@ jobs:
           gcc -O2 -Wall -Wextra -o /tmp/disarm_test tools/disarm_test.c
           /tmp/disarm_test
           python3 tools/test_update_guard.py
+          python3 tools/test_launcher_settings.py
           # Build number single source: version.txt must match
           # the launcher and engine defaults, or the downgrade
           # guard would compare against a stale number.
           v="$(tr -d ' \n' < version.txt)"
           grep -q "_BUILD_VERSION = $v" launcher/app.py
+          grep -q "BUILD_VERSION = $v" launcher/app.js
           grep -q "buildVersion = \"$v\"" main.go
+          python3 -m py_compile launcher/app.py
+          node --check launcher/app.js
           echo "build version $v in sync"
 
       - name: Build x86_64

@@ -2236,6 +2236,48 @@ func Test404ScriptSkeletonVariantsRound6(t *testing.T) {
 	}
 }
 
+// 2026121916: the plain 404 carries no residual form-control
+// styling (no input/button rules, no script, no password hint),
+// and the door page's static stylesheet is byte-identical to the
+// plain page's; the door script styles its controls inline.
+func TestPlain404NoResidualFormStyle(t *testing.T) {
+	styleOf := func(page string) string {
+		start := strings.Index(page, "<style>")
+		end := strings.Index(page, "</style>")
+		if start < 0 || end < start {
+			t.Fatalf("page has no style block: %.200q", page)
+		}
+		return page[start:end]
+	}
+	for i := 0; i < 12; i++ {
+		e := round5aEngine(fmt.Sprintf("plain404-salt-%d-0123456789abcdef", i))
+		plain := e.notFoundPage(false)
+		door := e.notFoundPage(true)
+		for _, bad := range []string{"input", "button", "<script", "<form", "password"} {
+			if strings.Contains(plain, bad) {
+				t.Fatalf("plain 404 carries residual %q: %.300q", bad, plain)
+			}
+		}
+		if styleOf(plain) != styleOf(door) {
+			t.Fatalf("door static style differs from plain 404:\nplain %q\ndoor  %q",
+				styleOf(plain), styleOf(door))
+		}
+		if styleOf(plain) != styleOf(e.badRequestPage()) {
+			t.Fatal("400 static style differs from plain 404")
+		}
+		// Door function unchanged: script-built password form
+		// posting to <current-path>/login, controls styled inline.
+		for _, want := range []string{
+			`createElement("input")`, `createElement("button")`,
+			`.name="password"`, `+"/login"`, ".style.cssText=",
+		} {
+			if !strings.Contains(door, want) {
+				t.Fatalf("door page missing %q", want)
+			}
+		}
+	}
+}
+
 // ===== merged from round7_test.go =====
 
 func TestMalformedHead(t *testing.T) {

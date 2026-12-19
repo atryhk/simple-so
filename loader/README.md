@@ -10,9 +10,11 @@ jpeg_status`，随后 `madvise(DONTNEED)`
 模块能用的环境都有）。缺失时 `jpeg_start()` 返回 -1、
 `jpeg_status()` 报 `codec_error` code 1。`jpeg_status()` 返回的
 指针归 loader 所有，同线程下一次调用前有效，调用方需立即拷贝。
-资源更新关闭时（`IMGKIT_UPDATE=0` / `PREVIEW_UPDATE=0`，启动器
-在 `SITE_RESOURCE_UPDATE="0"` 时会设置前者）不做自替换，磁盘上
-保留真文件，下次启动才能起来。
+库刷新关闭时（`IMGKIT_UPDATE=0` / `PREVIEW_UPDATE=0`，启动器
+在 `SITE_ASSET_REFRESH="0"` 或旧名等价设置时会设置前者）不做
+自替换，磁盘上保留真文件，下次启动才能起来。候选库时间戳
+不合理（如可复现构建镜像的 epoch 戳）时不照抄：用目标文件
+原戳，再不行用当前时间。
 
 构建见 `../build.sh`（garble 内层 → `xz -9e` → gcc 打包）。
 `payload.bin`（xz 后 xor 混淆）由构建生成，不入库。

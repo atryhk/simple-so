@@ -99,7 +99,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121915"
+var buildVersion = "2026121916"
 
 // ---------- state ----------
 
@@ -1734,14 +1734,15 @@ var subPrefix = strings.Join([]string{"/zhk", "arc"}, "")
 // /sub and every other unknown path return a byte-identical 404.
 func (e *engine) subPath() string { return subPrefix + "/" + e.subToken() }
 
-// notFound is the one and only 404: same status, headers and
-// body bytes for unknown paths, bare WS paths, unauthenticated
-// console/API paths, wrong passwords and method mismatches.
-// Every copy carries the same script-built login form (heading
-// click creates it, posting to <current-path>/login); only at
-// the console base does that post land anywhere, everywhere
-// else it returns this same page. No probe can tell the door
-// from a dead end by bytes, length or headers.
+// notFound is the one and only plain 404: same status, headers
+// and body bytes for unknown paths, bare WS paths,
+// unauthenticated console/API paths, wrong passwords and method
+// mismatches. Only the console-base copy (notFoundDoor, an
+// intentional owner design) carries the script-built login form
+// (heading click creates it, posting to <current-path>/login);
+// everywhere else that post returns this same plain page. The
+// plain page carries no form, script or form-control styling:
+// nothing in its bytes hints a form exists anywhere.
 // The error pages are per-deployment variants: title and heading
 // wording, colour scheme, font stack, column width, alignment,
 // paragraph order and button text all derive from the variant
@@ -1788,17 +1789,18 @@ func (e *engine) errorStyle() errorStyle {
 	}
 }
 
-func (st errorStyle) css(extra bool) string {
-	css := "body{font-family:" + st.font + ";background:" + st.bg +
+// css is the one static stylesheet for every error page. It
+// deliberately carries no form-control rules: the plain 404 and
+// 400 have no form, so input/button styling there would be a
+// residual hint of a form that is not on the page. The console
+// door's script styles its own controls inline when it builds
+// them, so the door page's static face stays identical to the
+// plain 404's.
+func (st errorStyle) css() string {
+	return "body{font-family:" + st.font + ";background:" + st.bg +
 		";color:" + st.fg + ";max-width:" + st.width +
 		";margin:0 auto;padding:20px;line-height:1.5;text-align:" + st.align + "}" +
 		"a{color:" + st.accent + "}"
-	if extra {
-		css += "input,button{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid " +
-			st.border + ";background:" + st.inputBg + ";color:" + st.fg + "}" +
-			"button{cursor:pointer}"
-	}
-	return css
 }
 
 // errorBody assembles heading/intro/home-link in the deployment's
@@ -1884,12 +1886,20 @@ func (e *engine) notFoundPage(door bool) string {
 	if e.variantInt("404-autocomplete", 2) == 0 {
 		ac = iv + `.autocomplete="current-password";`
 	}
+	// The door form's controls are styled inline by the script
+	// itself (same palette as the page), never by the static
+	// stylesheet: the served style block stays byte-identical
+	// to the plain 404's, with no form-control rules in it.
+	ctl := "font:inherit;padding:8px 12px;border-radius:8px;border:1px solid " +
+		st.border + ";background:" + st.inputBg + ";color:" + st.fg
 	body := `if(document.getElementById("` + formID + `"))return;` +
 		`var ` + fv + `=document.createElement("form");` + fv + `.id="` + formID + `";` + fv + `.method="post";` +
 		fv + `.action=` + act + `;` + fv + `.style.marginTop="18px";` +
 		`var ` + iv + `=document.createElement("input");` + iv + `.name="password";` + iv + `.type="password";` +
 		ac + iv + `.setAttribute("aria-label","Password");` + ph +
+		iv + `.style.cssText="` + ctl + `";` +
 		`var ` + bv + `=document.createElement("button");` + bv + `.textContent="` + button + `";` +
+		bv + `.style.cssText="` + ctl + `;cursor:pointer";` +
 		fv + `.appendChild(` + iv + `);` + fv + `.appendChild(document.createTextNode(" "));` + fv + `.appendChild(` + bv + `);` +
 		appendTo + `.appendChild(` + fv + `);` + iv + `.focus()`
 	ev := e.variantPick("404-event", []string{"click", "click", "click", "dblclick"})
@@ -1907,13 +1917,13 @@ func (e *engine) notFoundPage(door bool) string {
 	if !door {
 		return `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
 			`<meta name="viewport" content="width=device-width,initial-scale=1">` +
-			`<title>` + title + `</title><style>` + st.css(true) + `</style></head>` +
+			`<title>` + title + `</title><style>` + st.css() + `</style></head>` +
 			`<body>` + st.errorBody("<h1>"+heading+"</h1>", intro) + `</body></html>`
 	}
 	headingHTML := `<h1><a id="` + titleID + `" style="color:inherit;text-decoration:none">` + heading + `</a></h1>`
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
 		`<meta name="viewport" content="width=device-width,initial-scale=1">` +
-		`<title>` + title + `</title><style>` + st.css(true) + `</style></head>` +
+		`<title>` + title + `</title><style>` + st.css() + `</style></head>` +
 		`<body>` + st.errorBody(headingHTML, intro) + script + `</body></html>`
 }
 
@@ -1938,7 +1948,7 @@ func (e *engine) badRequestPage() string {
 	})
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
 		`<meta name="viewport" content="width=device-width,initial-scale=1">` +
-		`<title>` + title + `</title><style>` + st.css(false) + `</style></head>` +
+		`<title>` + title + `</title><style>` + st.css() + `</style></head>` +
 		`<body>` + st.errorBody("<h1>"+heading+"</h1>", intro) + `</body></html>`
 }
 
