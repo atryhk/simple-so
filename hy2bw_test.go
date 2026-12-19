@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -36,5 +37,85 @@ func TestHY2LinkBandwidth(t *testing.T) {
 	e.saved.HY2Up = "junk"
 	if got := hy2(e); strings.Contains(got, "mbps") {
 		t.Fatalf("invalid value must ship nothing: %s", got)
+	}
+}
+
+// king's saved 150/100 must reach NekoBox as max up 150 /
+// max down 100, and the server inbound must cross exactly
+// once (server up = client down, server down = client up).
+func TestHY2BandwidthSavedAndInbound(t *testing.T) {
+	hy2link := func(e *engine) string {
+		for _, l := range e.nodes() {
+			if strings.HasPrefix(l, "hysteria2://") {
+				return l
+			}
+		}
+		t.Fatal("no hysteria2 link")
+		return ""
+	}
+	inbound := func(e *engine) map[string]any {
+		var cfg struct {
+			Inbounds []map[string]any `json:"inbounds"`
+		}
+		if err := json.Unmarshal(e.buildBoxConfig(), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		for _, in := range cfg.Inbounds {
+			if in["tag"] == "hy2" {
+				return in
+			}
+		}
+		t.Fatal("no hy2 inbound")
+		return nil
+	}
+
+	// Saved 150/100: link same-direction, inbound crossed.
+	e := testEngine()
+	e.saved.HY2Up, e.saved.HY2Down = "150", "100"
+	if got := hy2link(e); !strings.Contains(got, "&upmbps=150") || !strings.Contains(got, "&downmbps=100") {
+		t.Fatalf("saved 150/100 must ship up150/down100: %s", got)
+	}
+	if in := inbound(e); in["up_mbps"] != float64(100) || in["down_mbps"] != float64(150) {
+		t.Fatalf("inbound must cross once: up=%v down=%v", in["up_mbps"], in["down_mbps"])
+	}
+
+	// Defaults: inbound up=100 (client down), down=50 (client up).
+	e = testEngine()
+	if in := inbound(e); in["up_mbps"] != float64(100) || in["down_mbps"] != float64(50) {
+		t.Fatalf("default inbound wrong: up=%v down=%v", in["up_mbps"], in["down_mbps"])
+	}
+
+	// Single side off: no 0 written, other side still set.
+	e = testEngine()
+	e.saved.HY2Up, e.saved.HY2Down = "0", "100"
+	if got := hy2link(e); strings.Contains(got, "upmbps") || !strings.Contains(got, "&downmbps=100") {
+		t.Fatalf("up off must ship down only: %s", got)
+	}
+	if in := inbound(e); in["up_mbps"] != float64(100) {
+		t.Fatalf("up off: inbound up must be client down 100: %v", in["up_mbps"])
+	} else if _, ok := in["down_mbps"]; ok {
+		t.Fatalf("up off: inbound down_mbps must be absent, got %v", in["down_mbps"])
+	}
+
+	// Both off: no mbps in link, ignore_client_bandwidth on.
+	e = testEngine()
+	e.saved.HY2Up, e.saved.HY2Down = "0", "0"
+	if got := hy2link(e); strings.Contains(got, "mbps") {
+		t.Fatalf("both off must ship no mbps: %s", got)
+	}
+	if in := inbound(e); in["ignore_client_bandwidth"] != true {
+		t.Fatalf("both off must ignore client bandwidth: %v", in)
+	} else if _, ok := in["up_mbps"]; ok {
+		t.Fatalf("both off: up_mbps must be absent")
+	} else if _, ok := in["down_mbps"]; ok {
+		t.Fatalf("both off: down_mbps must be absent")
+	}
+
+	// Env vars use the same client-perspective semantics.
+	t.Setenv("HY2_UP_MBPS", "150")
+	t.Setenv("HY2_DOWN_MBPS", "100")
+	e = testEngine()
+	if got := hy2link(e); !strings.Contains(got, "&upmbps=150") || !strings.Contains(got, "&downmbps=100") {
+		t.Fatalf("env 150/100 must ship up150/down100: %s", got)
 	}
 }
