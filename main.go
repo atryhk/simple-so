@@ -98,7 +98,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121908"
+var buildVersion = "2026121909"
 
 // ---------- state ----------
 
@@ -1596,14 +1596,19 @@ func (e *engine) buildBoxConfig() []byte {
 			"key":         []string{st.KeyPEM},
 		},
 	}
-	up, _ := strconv.Atoi(e.cfg("hy2_up"))
-	down, _ := strconv.Atoi(e.cfg("hy2_down"))
-	if up > 0 || down > 0 {
-		if up > 0 {
-			hy2["up_mbps"] = up
+	// hy2_up/hy2_down are CLIENT-perspective (console matches
+	// NekoBox: up = client upload, down = client download).
+	// The server inbound speaks server-perspective, so the
+	// directions cross here and only here: server up carries
+	// client download, server down carries client upload.
+	clientUp, _ := strconv.Atoi(e.cfg("hy2_up"))
+	clientDown, _ := strconv.Atoi(e.cfg("hy2_down"))
+	if clientUp > 0 || clientDown > 0 {
+		if clientDown > 0 {
+			hy2["up_mbps"] = clientDown
 		}
-		if down > 0 {
-			hy2["down_mbps"] = down
+		if clientUp > 0 {
+			hy2["down_mbps"] = clientUp
 		}
 	} else {
 		hy2["ignore_client_bandwidth"] = true
@@ -3889,16 +3894,18 @@ func (e *engine) nodesFrom(s publishSnapshot) []string {
 	if sni == "" {
 		sni = "www.iij.ad.jp"
 	}
-	// HY2 bandwidth in the link is client-perspective, so the
-	// directions swap: client up is bounded by server down and
-	// client down by server up. Only configured sides ship;
-	// unconfigured keeps the plain link (BBR) unchanged.
+	// HY2 bandwidth is client-perspective everywhere the user
+	// sees it: console hy2_up = client upload = link upmbps
+	// (NekoBox max up), hy2_down = client download = link
+	// downmbps (NekoBox max down). No swap here; the only
+	// crossing is at the server inbound above. Only configured
+	// sides ship; explicit 0 turns a side off.
 	hy2bw := ""
 	if up, _ := strconv.Atoi(e.cfg("hy2_up")); up > 0 {
-		hy2bw += fmt.Sprintf("&downmbps=%d", up)
+		hy2bw += fmt.Sprintf("&upmbps=%d", up)
 	}
 	if down, _ := strconv.Atoi(e.cfg("hy2_down")); down > 0 {
-		hy2bw += fmt.Sprintf("&upmbps=%d", down)
+		hy2bw += fmt.Sprintf("&downmbps=%d", down)
 	}
 	links := []string{}
 	if s.nodeReady {

@@ -366,8 +366,9 @@ func (e *engine) cfg(key string) string {
 		}
 	}
 	// Built-in defaults (king's standard profile): REALITY/HY2
-	// borrow www.iij.ad.jp, HY2 50 up / 100 down Mbps ships in
-	// the link so clients sync it. Saving "0" for a bandwidth
+	// borrow www.iij.ad.jp, HY2 client 50 up (upload) / 100
+	// down (download) Mbps ships in the link so clients sync
+	// it, same direction as NekoBox. Saving "0" for a bandwidth
 	// side turns that side off explicitly.
 	switch key {
 	case "sni":
@@ -1595,8 +1596,8 @@ func (e *engine) consolePage() string {
 <div class="hint" id="passSource"></div>
 <div class="row" style="margin-top:10px"><span>Early Data</span><select id="early_data"><option value="">默认关</option><option value="1">开</option><option value="0">关</option></select></div>
 <div class="hint">默认关。打开需客户端支持，个别网络会不通。</div>
-<label>HY2 上行带宽 Mbps</label><input id="hy2_up" inputmode="numeric" placeholder="没填默认 50，填 0 关">
-<label>HY2 下行带宽 Mbps</label><input id="hy2_down" inputmode="numeric" placeholder="没填默认 100，填 0 关">
+<label>HY2 客户端上行带宽 Mbps（上传）</label><input id="hy2_up" inputmode="numeric" placeholder="没填默认 50，填 0 关">
+<label>HY2 客户端下行带宽 Mbps（下载）</label><input id="hy2_down" inputmode="numeric" placeholder="没填默认 100，填 0 关">
 <label>REALITY 借用域名 <code>SNI</code></label><input id="sni" placeholder="没填默认 www.iij.ad.jp">
 <label>客户端指纹 <code>fp</code></label><input id="fp" placeholder="没填默认 chrome">
 <label>DNS 服务器</label><input id="dns" placeholder="没填默认 1.1.1.1，填 system 用系统解析">
@@ -1752,7 +1753,7 @@ func parseBoolSel(v string) *bool {
 
 func validateSettings(s, old settings, e *engine) string {
 	for _, kv := range [][2]string{{"隧道端口", s.ArgoPort}, {"直连端口", s.NodePort},
-		{"HY2上行", s.HY2Up}, {"HY2下行", s.HY2Down}, {"最大连接数", s.MaxConn}} {
+		{"HY2客户端上行", s.HY2Up}, {"HY2客户端下行", s.HY2Down}, {"最大连接数", s.MaxConn}} {
 		if kv[1] == "" {
 			continue
 		}

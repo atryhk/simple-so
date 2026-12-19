@@ -5,9 +5,10 @@ import (
 	"testing"
 )
 
-// HY2 link bandwidth is client-perspective: directions swap
-// against the server-side hy2_up/hy2_down settings, and an
-// defaults 50/100 ship; explicit 0 turns a side off.
+// HY2 bandwidth is client-perspective end to end: console
+// hy2_up (client upload) ships as link upmbps and hy2_down
+// (client download) as downmbps, same direction NekoBox
+// shows. Defaults 50/100 ship; explicit 0 turns a side off.
 func TestHY2LinkBandwidth(t *testing.T) {
 	hy2 := func(e *engine) string {
 		for _, l := range e.nodes() {
@@ -19,17 +20,17 @@ func TestHY2LinkBandwidth(t *testing.T) {
 		return ""
 	}
 	e := testEngine()
-	// Defaults ship: server 50 up / 100 down, swapped for client.
+	// Defaults ship same-direction: client up 50, down 100.
 	got := hy2(e)
-	if !strings.Contains(got, "&downmbps=50") || !strings.Contains(got, "&upmbps=100") {
-		t.Fatalf("default bandwidth must ship swapped: %s", got)
+	if !strings.Contains(got, "&upmbps=50") || !strings.Contains(got, "&downmbps=100") {
+		t.Fatalf("default bandwidth must ship client-direction: %s", got)
 	}
 	if !strings.Contains(got, "sni=www.iij.ad.jp") {
 		t.Fatalf("default SNI must be www.iij.ad.jp: %s", got)
 	}
 	e.saved.HY2Down = "0"
 	got = hy2(e)
-	if !strings.Contains(got, "&downmbps=50") || strings.Contains(got, "upmbps") {
+	if !strings.Contains(got, "&upmbps=50") || strings.Contains(got, "downmbps") {
 		t.Fatalf("explicit 0 side must ship alone: %s", got)
 	}
 	e.saved.HY2Up = "junk"
