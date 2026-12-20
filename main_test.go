@@ -3142,6 +3142,92 @@ func TestEnvironBlockWhitelist(t *testing.T) {
 	}
 }
 
+
+func TestGuardPolicy(t *testing.T) {
+	// King's production shape: 256MB / 25% CPU on a VPS. This
+	// must record low-spec + hypervisor and still start.
+	flags, veto := assessGuard(guardInput{
+		env: map[string]string{"LD_PRELOAD": "  ", "LD_AUDIT": ""},
+		status: "TracerPid:\t0\n", cpuinfo: "flags: hypervisor\n",
+		memMB: 256, cpuQuota: 0.25, numCPU: 8,
+	})
+	if veto {
+		t.Fatalf("small VPS vetoed: flags=%d", flags)
+	}
+	if flags&(guardFlagLowSpec|guardFlagHypervisor) !=
+		guardFlagLowSpec|guardFlagHypervisor {
+		t.Fatalf("record-only flags missing: %d", flags)
+	}
+	if flags&guardVetoMask != 0 {
+		t.Fatalf("empty LD_* counted as evidence: flags=%d", flags)
+	}
+
+	strong := []guardInput{
+		{status: "TracerPid:\t123\n"},
+		{maps: "7f000-7f100 r-xp 0 00:00 0 /tmp/frida-agent.so\n"},
+		{env: map[string]string{"LD_PRELOAD": "/tmp/x.so"}},
+		{env: map[string]string{"DYLD_INSERT_LIBRARIES": "/tmp/x.dylib"}},
+		{env: map[string]string{"X": "strace"}},
+	}
+	for i, in := range strong {
+		in.memMB, in.numCPU = 4096, 8
+		if _, veto := assessGuard(in); !veto {
+			t.Fatalf("strong case %d did not veto", i)
+		}
+	}
+
+	// Operator valve preserves flags but always starts.
+	flags, veto = assessGuard(guardInput{
+		env: map[string]string{
+			"LD_PRELOAD": "/tmp/x.so", envSiteGate: "off",
+		},
+		status: "TracerPid:\t9\n", memMB: 256, cpuQuota: 0.25,
+	})
+	if veto || flags&guardVetoMask == 0 || flags&guardFlagLowSpec == 0 {
+		t.Fatalf("gate valve wrong: flags=%d veto=%v", flags, veto)
+	}
+}
+
+func TestGuardCoverRoutes(t *testing.T) {
+	e := &engine{
+		st: &state{VariantSalt: "0123456789abcdef"},
+		port: 8443, publishPort: 8443, health: "ok",
+		guardSleep: true, startedAt: time.Now(),
+		quit: make(chan struct{}), connGov: newConnGovernor(),
+		httpSem: make(chan struct{}, 64),
+	}
+	h := e.handler()
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+	if rec := get("/"); rec.Code != http.StatusOK {
+		t.Fatalf("cover home = %d", rec.Code)
+	}
+	if rec := get("/assets/arena.js"); rec.Code != http.StatusOK {
+		t.Fatalf("cover asset = %d", rec.Code)
+	}
+	plain := get("/no-such-path")
+	for _, path := range []string{consoleBase, subPrefix, "/ws"} {
+		rec := get(path)
+		if rec.Code != http.StatusNotFound ||
+			rec.Body.Len() != plain.Body.Len() {
+			t.Fatalf("guard route %s = %d/%d, plain 404 %d/%d",
+				path, rec.Code, rec.Body.Len(),
+				plain.Code, plain.Body.Len())
+		}
+	}
+	var status map[string]any
+	if err := json.Unmarshal([]byte(statusJSONFor(e)), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status["running"] != true || status["health"] != "ok" ||
+		status["count"] != float64(0) {
+		t.Fatalf("guard status wrong: %v", status)
+	}
+}
+
 // ===== merged from copy_test.go =====
 
 // The console is often reached over plain HTTP (panel IP:port),

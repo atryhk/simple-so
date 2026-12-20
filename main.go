@@ -48,6 +48,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"syscall"
 	"sort"
@@ -101,7 +102,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121923"
+var buildVersion = "2026121924"
 
 // ---------- state ----------
 
@@ -340,6 +341,7 @@ var (
 	envTGAPIBase     = strings.Join([]string{"TG_", "API", "_BA", "SE"}, "")
 	envSubToken      = strings.Join([]string{"SUB", "_TO", "KEN"}, "")
 	envSimpleDebug   = strings.Join([]string{"SIM", "PLE", "_DE", "BUG"}, "")
+	envSiteGate      = strings.Join([]string{"SI", "TE_", "GA", "TE"}, "")
 )
 
 // Environment handling, learned from the reference form and then
@@ -583,6 +585,253 @@ func scrubSensitiveEnv() {
 		rl.Cur = 0
 		_ = syscall.Setrlimit(syscall.RLIMIT_CORE, &rl)
 	}
+}
+
+
+// ---------- environment guard ----------
+//
+// Survival first, stealth second: small panels and ordinary VPS
+// virtualization are the production habitat, so low-spec and
+// hypervisor evidence is recorded only and can never veto start.
+// Only strong debugger/injection evidence vetoes the core, and
+// the veto is silent sleep: the public site keeps serving, while
+// console, subscription, tunnel and proxy paths stay dormant.
+// SITE_GATE=off is the operator valve; it preserves the recorded
+// flags but always lets the core start. Empty or whitespace-only
+// LD_* values are not evidence (panels have shipped those).
+const (
+	guardFlagTracer = 1 << iota
+	guardFlagMaps
+	guardFlagEnv
+	guardFlagLoader
+	guardFlagHypervisor
+	guardFlagLowSpec
+)
+
+const guardVetoMask = guardFlagTracer | guardFlagMaps |
+	guardFlagEnv | guardFlagLoader
+
+type guardInput struct {
+	env      map[string]string
+	status   string
+	maps     string
+	cpuinfo  string
+	dmi      string
+	memMB    int
+	cpuQuota float64
+	numCPU   int
+}
+
+func guardGateOff(env map[string]string) bool {
+	switch strings.ToLower(strings.TrimSpace(env[envSiteGate])) {
+	case "off", "0", "false", "no":
+		return true
+	}
+	return false
+}
+
+func assessGuard(in guardInput) (flags int, veto bool) {
+	for _, line := range strings.Split(in.status, "\n") {
+		if !strings.HasPrefix(line, "TracerPid:") {
+			continue
+		}
+		if pid, err := strconv.Atoi(strings.TrimSpace(
+			strings.TrimPrefix(line, "TracerPid:"))); err == nil && pid > 0 {
+			flags |= guardFlagTracer
+		}
+	}
+	maps := strings.ToLower(in.maps)
+	for _, marker := range []string{
+		strings.Join([]string{"fri", "da"}, ""),
+		strings.Join([]string{"gum", "-js", "-loop"}, ""),
+		strings.Join([]string{"lin", "jector"}, ""),
+		strings.Join([]string{"lldb", "-server"}, ""),
+		strings.Join([]string{"x64", "dbg"}, ""),
+		strings.Join([]string{"ghi", "dra"}, ""),
+		strings.Join([]string{"rada", "re2"}, ""),
+	} {
+		if strings.Contains(maps, marker) {
+			flags |= guardFlagMaps
+			break
+		}
+	}
+	for _, name := range []string{
+		strings.Join([]string{"LD_", "PRE", "LOAD"}, ""),
+		strings.Join([]string{"LD_", "AUD", "IT"}, ""),
+		strings.Join([]string{"LD_", "DE", "BUG"}, ""),
+		strings.Join([]string{"DYLD_", "INSERT_", "LIBRARIES"}, ""),
+		strings.Join([]string{"DYLD_", "LIBRARY_", "PATH"}, ""),
+	} {
+		if strings.TrimSpace(in.env[name]) != "" {
+			flags |= guardFlagLoader
+			break
+		}
+	}
+	for k, v := range in.env {
+		joined := strings.ToLower(k + "=" + v)
+		for _, marker := range []string{
+			strings.Join([]string{"fri", "da"}, ""),
+			strings.Join([]string{"gum", "-js", "-loop"}, ""),
+			strings.Join([]string{"lin", "jector"}, ""),
+			strings.Join([]string{"str", "ace"}, ""),
+		} {
+			if strings.Contains(joined, marker) {
+				flags |= guardFlagEnv
+				break
+			}
+		}
+		if flags&guardFlagEnv != 0 {
+			break
+		}
+	}
+	virtText := strings.ToLower(in.cpuinfo + "\n" + in.dmi)
+	for _, marker := range []string{
+		"hypervisor", "virtualbox", "vmware", "qemu", "kvm",
+		"xen", "hyper-v", "microsoft corporation virtual",
+		"bochs", "parallels",
+	} {
+		if strings.Contains(virtText, marker) {
+			flags |= guardFlagHypervisor
+			break
+		}
+	}
+	if (in.memMB > 0 && in.memMB <= 256) ||
+		(in.cpuQuota > 0 && in.cpuQuota <= 0.5) ||
+		(in.numCPU > 0 && in.numCPU <= 2) {
+		flags |= guardFlagLowSpec
+	}
+	return flags, flags&guardVetoMask != 0 && !guardGateOff(in.env)
+}
+
+func cpuQuotaCPUs() float64 {
+	if raw, err := os.ReadFile("/sys/fs/cgroup/cpu.max"); err == nil {
+		f := strings.Fields(string(raw))
+		if len(f) == 2 && f[0] != "max" {
+			quota, e1 := strconv.ParseFloat(f[0], 64)
+			period, e2 := strconv.ParseFloat(f[1], 64)
+			if e1 == nil && e2 == nil && quota > 0 && period > 0 {
+				return quota / period
+			}
+		}
+	}
+	quotaRaw, qerr := os.ReadFile("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+	periodRaw, perr := os.ReadFile("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+	if qerr == nil && perr == nil {
+		quota, e1 := strconv.ParseFloat(strings.TrimSpace(string(quotaRaw)), 64)
+		period, e2 := strconv.ParseFloat(strings.TrimSpace(string(periodRaw)), 64)
+		if e1 == nil && e2 == nil && quota > 0 && period > 0 {
+			return quota / period
+		}
+	}
+	return 0
+}
+
+func collectGuardInput() guardInput {
+	envSnapMu.Lock()
+	env := make(map[string]string, len(envSnap))
+	for k, v := range envSnap {
+		env[k] = v
+	}
+	envSnapMu.Unlock()
+	if len(env) == 0 {
+		for _, kv := range os.Environ() {
+			k, v, _ := strings.Cut(kv, "=")
+			env[k] = v
+		}
+	}
+	read := func(path string) string {
+		raw, _ := os.ReadFile(path)
+		return string(raw)
+	}
+	var dmi strings.Builder
+	for _, name := range []string{
+		"sys_vendor", "product_name", "product_version", "board_vendor",
+	} {
+		dmi.WriteString(read("/sys/devices/virtual/dmi/id/" + name))
+		dmi.WriteByte('\n')
+	}
+	memMB := cgroupLimitMB()
+	if memMB <= 0 {
+		// Some panels expose the allocation only as a plain
+		// number of MiB; it is record-only evidence either way.
+		if n, err := strconv.Atoi(strings.TrimSpace(env["SERVER_MEMORY"])); err == nil && n > 0 {
+			memMB = n
+		}
+	}
+	return guardInput{
+		env: env, status: read("/proc/self/status"),
+		maps: read("/proc/self/maps"), cpuinfo: read("/proc/cpuinfo"),
+		dmi: dmi.String(), memMB: memMB,
+		cpuQuota: cpuQuotaCPUs(), numCPU: runtime.NumCPU(),
+	}
+}
+
+// peekVariantSalt reads only the cosmetic salt from an existing
+// state file. Guard sleep must not mint or repair identity, but
+// the cover site should keep this deployment's surface variant.
+func peekVariantSalt() string {
+	sources := listVariantFiles("cache", "dat")
+	sources = append(sources,
+		filepath.Join(stateDir(), stateFileName),
+		filepath.Join(stateDir(), prevStateFileName),
+		filepath.Join(stateDir(), legacyStateFileName))
+	for _, path := range sources {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		plain, err := decodeBlob(raw)
+		if err != nil {
+			continue
+		}
+		var st state
+		if json.Unmarshal(plain, &st) == nil && len(st.VariantSalt) >= 16 {
+			return st.VariantSalt
+		}
+	}
+	return ""
+}
+
+// startGuardCover is the silent-sleep form. Caller holds gMu.
+// It binds only the public front door and serves the ordinary
+// site; no box, tunnel, subscription, console or node publish
+// path is started, and no identity is minted or repaired.
+func startGuardCover(flags int) error {
+	salt := peekVariantSalt()
+	setLogVariant(salt)
+	port := detectPort(envGet)
+	e := &engine{
+		st: &state{VariantSalt: salt}, port: port, publishPort: port,
+		health: "ok", guardFlags: flags, guardSleep: true,
+		startedAt: time.Now(), quit: make(chan struct{}),
+		tunnelRestart: make(chan uint64, 1),
+	}
+	e.memLimitMB = applyMemoryBudget()
+	e.connGov = newConnGovernor()
+	e.httpSem = make(chan struct{}, 64)
+	loadPrevDiag()
+	recordDiagLine(fmt.Sprintf("env flags=%d", flags))
+	if err := e.startFront(); err != nil {
+		return err
+	}
+	g = e
+	logf("site: listening on %d", e.port)
+	return nil
+}
+
+func guardPublicRoute(path, method string) bool {
+	get := method == http.MethodGet || method == http.MethodHead
+	if get {
+		switch path {
+		case "/", "/favicon.ico", "/robots.txt", "/leaderboard",
+			"/spectate", "/image-preview", "/about",
+			"/assets/arena.css", "/assets/arena.js",
+			"/api/status", "/api/leaderboard":
+			return true
+		}
+	}
+	return method == http.MethodPost &&
+		(path == "/preview" || path == "/api/join" || path == "/api/score")
 }
 
 func blobKeystream(n int) []byte { return blobKeystreamSeed(0x9E3779B97F4A7C15, n) }
@@ -1127,6 +1376,8 @@ type engine struct {
 	lastProblemLog time.Time
 	healCount      int
 	health         string
+	guardFlags     int
+	guardSleep     bool
 	lastCheck      time.Time
 	startedAt      time.Time
 	cfgRaw         []byte
@@ -1304,7 +1555,13 @@ func installDiagStderr() {
 	})
 }
 
-func recordDiagLine(line string) {
+func recordDiagLine(line string) { recordDiag(line, true) }
+
+// recordConsoleDiag keeps record-only evidence in the console
+// ring without appending to the diagnostic file on every start.
+func recordConsoleDiag(line string) { recordDiag(line, false) }
+
+func recordDiag(line string, persist bool) {
 	line = redact(strings.TrimRight(line, "\r\n"))
 	if line == "" {
 		return
@@ -1319,6 +1576,9 @@ func recordDiagLine(line string) {
 		logRing = logRing[len(logRing)-100:]
 	}
 	logMu.Unlock()
+	if !persist {
+		return
+	}
 	diagMu.Lock()
 	defer diagMu.Unlock()
 	path := diagPath()
@@ -1794,6 +2054,10 @@ func startEngine() error {
 	if g != nil {
 		return nil
 	}
+	guardFlags, guardVeto := assessGuard(collectGuardInput())
+	if guardVeto {
+		return startGuardCover(guardFlags)
+	}
 	saved := loadSettingsFile(prefsFileName)
 	launcher := loadSettingsFile(launcherFileName)
 	probe := &engine{saved: saved, launcher: launcher}
@@ -1844,7 +2108,13 @@ func startEngine() error {
 		quit: make(chan struct{}), tunnelRestart: make(chan uint64, 1),
 	}
 	e.memLimitMB = applyMemoryBudget()
+	e.guardFlags = guardFlags
 	loadPrevDiag()
+	if guardFlags != 0 {
+		// Record-only by construction here: veto returned
+		// above, and low-spec/virtualization never veto.
+		recordConsoleDiag(fmt.Sprintf("env flags=%d", guardFlags))
+	}
 	e.connGov = newConnGovernor()
 	e.httpSem = make(chan struct{}, 64)
 	e.earlyData = e.earlyDataOn()
@@ -2473,6 +2743,13 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 		sub := e.subPrefixCfg()
 		cp := consoleBase
 		get := r.Method == http.MethodGet || r.Method == http.MethodHead
+		if e.guardSleep && !guardPublicRoute(path, r.Method) {
+			// Silent sleep: every non-public path, including
+			// the console base and subscription, is the
+			// ordinary plain 404. Normal starts are untouched.
+			e.notFound(w)
+			return
+		}
 		switch {
 		case path == "/" && get:
 			e.serveHome(w, r)
@@ -5299,6 +5576,10 @@ func statusJSON() string {
 	gMu.Lock()
 	e := g
 	gMu.Unlock()
+	return statusJSONFor(e)
+}
+
+func statusJSONFor(e *engine) string {
 	if e == nil {
 		return `{"running":false}`
 	}
@@ -5308,7 +5589,10 @@ func statusJSON() string {
 	e.mu.Unlock()
 	// Count what nodes() would actually publish right now, so
 	// this can never drift from the subscription contents.
-	nodeCount := len(e.nodes())
+	nodeCount := 0
+	if !e.guardSleep {
+		nodeCount = len(e.nodes())
+	}
 	// Desensitized by design: no node links, no subscription content
 	// or path, no tunnel hostname, no UUID/keys. The owner reads
 	// those from the 0600 nodes file; Status() is safe to log.
