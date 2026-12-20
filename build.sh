@@ -92,6 +92,16 @@ case "$EXPECT_ARCH" in
     export GOARM64=v8.0
     ;;
 esac
+# zig cc injects UBSan runtime calls (__ubsan_handle_*) into cgo
+# objects; the inner .so then fails dlopen with undefined symbols
+# (codec_error code 8). Sanitizers off for zig builds, both layers.
+case "$CC" in
+  *zig*)
+    CGO_CFLAGS="${CGO_CFLAGS:-} -fno-sanitize=all"
+    export CGO_CFLAGS
+    LOADER_CFLAGS="$LOADER_CFLAGS -fno-sanitize=all"
+    ;;
+esac
 echo "== isa floor: arch=$EXPECT_ARCH GOAMD64=${GOAMD64:-} GOARM64=${GOARM64:-} CGO_CFLAGS=${CGO_CFLAGS:-}"
 
 # SIGILL gate, verify-before-strip: garble output has no symtab, so
