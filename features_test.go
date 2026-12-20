@@ -560,9 +560,14 @@ func TestHY2LinkBandwidth(t *testing.T) {
 		strings.Contains(got, "downmbps") || strings.Contains(got, "&down=") {
 		t.Fatalf("explicit 0 side must ship alone: %s", got)
 	}
+	// Invalid saved value no longer masks lower layers or
+	// silently becomes 0/BBR: it falls through to the
+	// built-in default (client up 50), while the explicit
+	// down=0 above still ships nothing for that side.
 	e.saved.HY2Up = "junk"
-	if got := hy2(e); strings.Contains(got, "mbps") || strings.Contains(got, "&up=") || strings.Contains(got, "&down=") {
-		t.Fatalf("invalid value must ship nothing: %s", got)
+	if got := hy2(e); !strings.Contains(got, "&upmbps=50") || !strings.Contains(got, "&up=50") ||
+		strings.Contains(got, "downmbps") || strings.Contains(got, "&down=") {
+		t.Fatalf("invalid value must fall through to default, explicit 0 stays off: %s", got)
 	}
 }
 

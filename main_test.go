@@ -2453,8 +2453,14 @@ func TestTruncatedStatePreservedNotSilent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st2.UUID == "" || st2.UUID == st1.UUID {
-		t.Fatalf("expected a fresh identity after unrecoverable truncation")
+	// Truncated main file: the known-good .prev generation
+	// restores the SAME identity (no silent node churn);
+	// damaged bytes are still preserved and announced below.
+	if st2.UUID == "" || st2.UUID != st1.UUID {
+		t.Fatalf("expected identity recovered from known-good backup after truncation")
+	}
+	if !logRingHas("saved data recovered from backup copy") {
+		t.Fatalf("backup recovery must be announced in the log")
 	}
 	bads := badVariantFiles(t, dir)
 	if len(bads) != 1 {
