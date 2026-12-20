@@ -68,6 +68,12 @@ jobs:
           cp launcher/app.js dist/app.js
           cp dist/libjpeg.so shelf/libjpeg-x86_64.so
 
+      - name: Inner dlopen diagnostic
+        run: |
+          readelf -d .build/inner.so | head -n 30 || true
+          ldd -r .build/inner.so 2>&1 | head -n 30 || true
+          python3 -c "import ctypes; ctypes.CDLL('.build/inner.so'); print('inner dlopen ok')" 2>&1 | tail -n 5 | while IFS= read -r l; do echo "::error::inner: $l"; done || true
+
       - name: Runtime disarm + next-start re-fetch test
         run: |
           set -euo pipefail
