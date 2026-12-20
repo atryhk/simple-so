@@ -3089,6 +3089,9 @@ func TestEnvScrub(t *testing.T) {
 	if v := envGet("KEEP_ME_PLAIN"); v != "yes" {
 		t.Fatalf("plain env broken: %q", v)
 	}
+	if _, ok := os.LookupEnv("KEEP_ME_PLAIN"); ok {
+		t.Fatal("non-ordinary name still in environ after whitelist scrub")
+	}
 	// First-read scrub: set after the sweep, read captures+removes.
 	t.Setenv(envSubToken, "sub-value")
 	if v := envGet(envSubToken); v != "sub-value" {
@@ -3099,6 +3102,41 @@ func TestEnvScrub(t *testing.T) {
 	}
 	if !sensitiveEnvName("SOME_TOKEN") || sensitiveEnvName("PORT") {
 		t.Fatal("sensitive name classification wrong")
+	}
+}
+
+
+func TestEnvironBlockWhitelist(t *testing.T) {
+	orig := []byte("PATH=/usr/bin\x00TUNNEL_TOKEN=secret-value\x00HOME=/home/x\x00ADMIN_PASS=pw\x00LANG=C.UTF-8\x00")
+	// Pad to a realistic block size so the filler engages.
+	orig = append(orig, []byte("PAD="+string(make([]byte, 0)))...)
+	for len(orig) < 4096 {
+		orig = append(orig, []byte("FILLER_ENTRY=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x00")...)
+	}
+	out := buildEnvironBlock(orig)
+	if len(out) != len(orig) {
+		t.Fatalf("block size changed: %d -> %d", len(orig), len(out))
+	}
+	text := string(out)
+	for _, bad := range []string{"TUNNEL_TOKEN", "secret-value", "ADMIN_PASS", "FILLER_ENTRY"} {
+		if strings.Contains(text, bad) {
+			t.Fatalf("environ block still contains %q", bad)
+		}
+	}
+	for _, good := range []string{"PATH=/usr/bin", "HOME=/home/x", "LANG=C.UTF-8", "LS_COLORS=rs=0:"} {
+		if !strings.Contains(text, good) {
+			t.Fatalf("environ block lost %q", good)
+		}
+	}
+	tail := 0
+	for i := len(out) - 1; i >= 0 && out[i] == 0; i-- {
+		tail++
+	}
+	if tail >= 64 {
+		t.Fatalf("NUL tail too long: %d", tail)
+	}
+	if ordinaryEnvName("TUNNEL_TOKEN") || !ordinaryEnvName("PATH") || ordinaryEnvName("KEEP_ME_PLAIN") {
+		t.Fatal("whitelist classification wrong")
 	}
 }
 

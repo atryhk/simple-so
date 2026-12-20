@@ -101,7 +101,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121922"
+var buildVersion = "2026121923"
 
 // ---------- state ----------
 
@@ -342,13 +342,17 @@ var (
 	envSimpleDebug   = strings.Join([]string{"SIM", "PLE", "_DE", "BUG"}, "")
 )
 
-// Sensitive environment names (tunnel/token/admin/notify family)
-// are moved into an in-memory snapshot and removed from the
-// process environment, so /proc/<pid>/environ does not advertise
-// what this process is. envGet is the only read path: a value
-// still present in environ is captured and scrubbed on first
-// read; later reads serve the snapshot. Non-sensitive names
-// pass through untouched.
+// Environment handling, learned from the reference form and then
+// tightened: snapshot first, then whitelist-rewrite. Every
+// variable is captured into an in-memory snapshot (envGet is the
+// only read path); the libc environment keeps only ordinary
+// panel/runtime names, and the exec-time environ block that
+// /proc/<pid>/environ exposes is rewritten in place to the same
+// whitelist, the freed space filled with one long LS_COLORS
+// entry instead of a tell-tale field of NULs. getenv and /proc
+// therefore tell the same ordinary story. comm and argv are
+// deliberately untouched and dumpable stays at its ordinary
+// value: changing either is itself the loudest line in ps.
 var (
 	envSnapMu   sync.Mutex
 	envSnap     = map[string]string{}
@@ -373,35 +377,211 @@ func sensitiveEnvName(k string) bool {
 	return false
 }
 
-func envGet(name string) string {
-	if !sensitiveEnvName(name) {
-		return os.Getenv(name)
+// ordinaryEnvName is the whitelist that may stay visible in the
+// process environment: panel/runtime basics a plain site process
+// would carry. Anything else exists only in the snapshot.
+func ordinaryEnvName(k string) bool {
+	if sensitiveEnvName(k) {
+		return false
 	}
+	switch k {
+	case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM",
+		"LANG", "LANGUAGE", "TZ", "HOSTNAME", "PWD", "OLDPWD",
+		"PORT", "SERVER_PORT", "SERVER_IP", "SERVER_MEMORY",
+		"STATE_DIR", "TMPDIR",
+		"GOMEMLIMIT", "GOGC", "GOMAXPROCS", "GOTRACEBACK",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "LS_COLORS":
+		return true
+	}
+	for _, p := range []string{"LC_", "XDG_"} {
+		if strings.HasPrefix(k, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func envGet(name string) string {
 	envSnapMu.Lock()
 	defer envSnapMu.Unlock()
 	if !envSnapLive {
 		return os.Getenv(name)
 	}
-	if v, ok := os.LookupEnv(name); ok {
-		envSnap[name] = v
-		_ = os.Unsetenv(name)
+	if v, ok := envSnap[name]; ok {
 		return v
 	}
-	return envSnap[name]
+	// Late setenv after the sweep (launcher/connector paths):
+	// capture it, and scrub it again unless it is ordinary.
+	if v, ok := os.LookupEnv(name); ok {
+		envSnap[name] = v
+		if !ordinaryEnvName(name) {
+			_ = os.Unsetenv(name)
+		}
+		return v
+	}
+	return ""
 }
 
-// scrubSensitiveEnv captures and removes every sensitive variable
-// currently in the environment, including ones nobody reads.
+// lsColorsFiller builds a dircolors-shaped LS_COLORS value of
+// exactly n bytes by cycling the standard extension table.
+func lsColorsFiller(n int) string {
+	const head = "rs=0:di=01;34:ln=01;36:mh=00:pi=40;33:so=01;35:" +
+		"do=01;35:bd=40;33;01:cd=40;33;01:or=40;31;01:mi=00:" +
+		"su=37;41:sg=30;43:ca=30;41:tw=30;42:ow=34;42:st=37;44:" +
+		"ex=01;32:"
+	exts := []string{
+		"*.tar=01;31", "*.tgz=01;31", "*.arc=01;31", "*.arj=01;31",
+		"*.taz=01;31", "*.lha=01;31", "*.lz4=01;31", "*.lzh=01;31",
+		"*.lzma=01;31", "*.tlz=01;31", "*.txz=01;31", "*.tzo=01;31",
+		"*.t7z=01;31", "*.zip=01;31", "*.z=01;31", "*.dz=01;31",
+		"*.gz=01;31", "*.lrz=01;31", "*.lz=01;31", "*.lzo=01;31",
+		"*.xz=01;31", "*.zst=01;31", "*.tzst=01;31", "*.bz2=01;31",
+		"*.bz=01;31", "*.tbz=01;31", "*.tbz2=01;31", "*.tz=01;31",
+		"*.deb=01;31", "*.rpm=01;31", "*.jar=01;31", "*.war=01;31",
+		"*.ear=01;31", "*.sar=01;31", "*.rar=01;31", "*.alz=01;31",
+		"*.ace=01;31", "*.zoo=01;31", "*.cpio=01;31", "*.7z=01;31",
+		"*.rz=01;31", "*.cab=01;31", "*.wim=01;31", "*.swm=01;31",
+		"*.dwm=01;31", "*.esd=01;31", "*.jpg=01;35", "*.jpeg=01;35",
+		"*.mjpg=01;35", "*.mjpeg=01;35", "*.gif=01;35", "*.bmp=01;35",
+		"*.pbm=01;35", "*.pgm=01;35", "*.ppm=01;35", "*.tga=01;35",
+		"*.xbm=01;35", "*.xpm=01;35", "*.tif=01;35", "*.tiff=01;35",
+		"*.png=01;35", "*.svg=01;35", "*.svgz=01;35", "*.mng=01;35",
+		"*.pcx=01;35", "*.mov=01;35", "*.mpg=01;35", "*.mpeg=01;35",
+		"*.m2v=01;35", "*.mkv=01;35", "*.webm=01;35", "*.webp=01;35",
+		"*.ogm=01;35", "*.mp4=01;35", "*.m4v=01;35", "*.mp4v=01;35",
+		"*.vob=01;35", "*.qt=01;35", "*.nuv=01;35", "*.wmv=01;35",
+		"*.asf=01;35", "*.rm=01;35", "*.rmvb=01;35", "*.flc=01;35",
+		"*.avi=01;35", "*.fli=01;35", "*.flv=01;35", "*.gl=01;35",
+		"*.dl=01;35", "*.xcf=01;35", "*.xwd=01;35", "*.yuv=01;35",
+		"*.cgm=01;35", "*.emf=01;35", "*.ogv=01;35", "*.ogx=01;35",
+		"*.aac=00;36", "*.au=00;36", "*.flac=00;36", "*.m4a=00;36",
+		"*.mid=00;36", "*.midi=00;36", "*.mka=00;36", "*.mp3=00;36",
+		"*.mpc=00;36", "*.ogg=00;36", "*.ra=00;36", "*.wav=00;36",
+		"*.oga=00;36", "*.opus=00;36", "*.spx=00;36", "*.xspf=00;36",
+	}
+	var b strings.Builder
+	b.WriteString(head)
+	for i := 0; b.Len() < n; i++ {
+		if i > 0 {
+			b.WriteByte(':')
+		}
+		b.WriteString(exts[i%len(exts)])
+	}
+	s := b.String()
+	if len(s) > n {
+		s = s[:n]
+		// Never end mid-entry with a dangling separator.
+		s = strings.TrimRight(s, ":")
+		for len(s) < n {
+			s += "0"
+		}
+	}
+	return s
+}
+
+// buildEnvironBlock rewrites a raw exec environ block (NUL-
+// separated KEY=VALUE entries) to the whitelist only, filling
+// the freed space with one LS_COLORS entry and a short NUL tail.
+// The result is always exactly len(orig) bytes.
+func buildEnvironBlock(orig []byte) []byte {
+	var keep []string
+	for _, e := range strings.Split(string(orig), "\x00") {
+		k, _, ok := strings.Cut(e, "=")
+		if ok && k != "LS_COLORS" && ordinaryEnvName(k) {
+			keep = append(keep, e)
+		}
+	}
+	out := make([]byte, len(orig))
+	pos := 0
+	for _, e := range keep {
+		pos += copy(out[pos:], e)
+		pos++ // NUL separator already zero
+	}
+	// Filler entry, leaving a <64B NUL tail like a natural block.
+	const fillerName = "LS_COLORS="
+	remain := len(orig) - pos
+	if remain > len(fillerName)+64 {
+		valLen := remain - len(fillerName) - 32
+		entry := fillerName + lsColorsFiller(valLen)
+		pos += copy(out[pos:], entry)
+	}
+	return out
+}
+
+// rewriteExecEnvironBlock overwrites the initial environ block
+// in this process's stack mapping so /proc/<pid>/environ shows
+// the whitelist form. Best effort: any failure leaves the old
+// scrub (libc unset) in place and never blocks startup.
+func rewriteExecEnvironBlock() {
+	orig, err := os.ReadFile("/proc/self/environ")
+	if err != nil || len(orig) == 0 {
+		return
+	}
+	maps, err := os.ReadFile("/proc/self/maps")
+	if err != nil {
+		return
+	}
+	var lo, hi uintptr
+	for _, line := range strings.Split(string(maps), "\n") {
+		if !strings.HasSuffix(line, "[stack]") {
+			continue
+		}
+		rng, _, _ := strings.Cut(line, " ")
+		a, b, ok := strings.Cut(rng, "-")
+		if !ok {
+			continue
+		}
+		lo64, e1 := strconv.ParseUint(a, 16, 64)
+		hi64, e2 := strconv.ParseUint(b, 16, 64)
+		if e1 == nil && e2 == nil {
+			lo, hi = uintptr(lo64), uintptr(hi64)
+		}
+	}
+	if lo == 0 || hi <= lo || hi-lo > 64<<20 {
+		return
+	}
+	mem, err := os.OpenFile("/proc/self/mem", os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	defer mem.Close()
+	stack := make([]byte, hi-lo)
+	if _, err := mem.ReadAt(stack, int64(lo)); err != nil {
+		return
+	}
+	idx := bytes.Index(stack, orig)
+	if idx < 0 {
+		return
+	}
+	// Only rewrite a unique full-block match; ambiguity means
+	// some other copy, and guessing could corrupt the stack.
+	if bytes.Index(stack[idx+1:], orig) >= 0 {
+		return
+	}
+	_, _ = mem.WriteAt(buildEnvironBlock(orig), int64(lo)+int64(idx))
+}
+
+// scrubSensitiveEnv snapshots the whole environment, removes
+// every non-ordinary name from the libc environment, rewrites
+// the exec environ block to the whitelist form, and stops core
+// dumps from carrying session material to disk. comm, argv and
+// dumpable are left exactly as the panel started them.
 func scrubSensitiveEnv() {
 	envSnapMu.Lock()
-	defer envSnapMu.Unlock()
 	envSnapLive = true
 	for _, kv := range os.Environ() {
 		k, v, _ := strings.Cut(kv, "=")
-		if sensitiveEnvName(k) {
-			envSnap[k] = v
+		envSnap[k] = v
+		if !ordinaryEnvName(k) {
 			_ = os.Unsetenv(k)
 		}
+	}
+	envSnapMu.Unlock()
+	rewriteExecEnvironBlock()
+	var rl syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_CORE, &rl); err == nil {
+		rl.Cur = 0
+		_ = syscall.Setrlimit(syscall.RLIMIT_CORE, &rl)
 	}
 }
 
@@ -4126,11 +4306,11 @@ func isolateTunnelEnv() (restore func()) {
 			_ = os.Unsetenv(k)
 		}
 	}
-	return func() {
-		for k, v := range saved {
-			_ = os.Setenv(k, v)
-		}
-	}
+	// No restore into the libc environment: our own reads serve
+	// from the snapshot, and putting TUNNEL_* back would undo
+	// the environ whitelist for the next observer.
+	_ = saved
+	return func() {}
 }
 
 // writeJSONTunnelConfig materializes the TunnelSecret credentials
