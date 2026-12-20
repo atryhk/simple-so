@@ -30,7 +30,7 @@ const crypto = require("crypto");
 const APP_DIR = __dirname;
 const DATA_DIR = process.env.STATE_DIR || APP_DIR;
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121918;
+const BUILD_VERSION = 2026121919;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -259,7 +259,11 @@ async function updateCodec(localPath) {
       "the launcher, or use the Python launcher (app.py)");
     process.exit(1);
   }
-  const lib = koffi.load(codecPath);
+  let lib;
+  try { lib = koffi.load(codecPath); } catch (e) {
+    console.error("codec failed to load (" + e.message + "); this machine may need a matching build (older glibc or musl)");
+    process.exit(1);
+  }
   const jpegStart = lib.func("int jpeg_start()");
   const jpegStatus = lib.func("const char *jpeg_status()");
   if (jpegStart() !== 0) {

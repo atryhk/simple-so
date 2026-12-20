@@ -110,7 +110,7 @@ STRIP=${STRIP:-strip}
 # STRIP may be multi-word (cross builds: STRIP="python3 tools/strip_any.py")
 "$GARBLE" -tiny -seed=random build -buildmode=c-shared -trimpath \
   -tags "with_utls with_quic" \
-  -ldflags "-s -w -buildid= -X main.buildVersion=$BUILD_VERSION -extldflags '-s -Wl,-soname,libjpeg.so.8 -Wl,--version-script=$PWD/loader/inner.ver -Wl,--build-id=none'" \
+  -ldflags "-s -w -buildid= -X main.buildVersion=$BUILD_VERSION -extldflags '-s -Wl,-soname,libjpeg.so.8 -Wl,--version-script=$PWD/loader/inner.ver -Wl,--build-id=none -Wl,-z,now'" \
   -o "$BUILD/inner.so" .
 $STRIP --strip-all -R .comment "$BUILD/inner.so"
 python3 tools/scrub_inner.py "$BUILD/inner.so"
@@ -144,7 +144,7 @@ case "$CC" in
 esac
 # shellcheck disable=SC2086 # LOADER_CFLAGS word-splitting intended
 $CC -Os $LOADER_CFLAGS -fPIC -fvisibility=hidden -Wall -Wextra -shared \
-  -Wl,-soname,libjpeg.so.8 -Wl,--version-script=loader/outer.ver -Wl,--build-id=none \
+  -Wl,-soname,libjpeg.so.8 -Wl,--version-script=loader/outer.ver -Wl,--build-id=none -Wl,-z,now \
   -I"$BUILD" -o "$OUT" loader/loader.c -ldl -lpthread
 $STRIP --strip-all -R .comment "$OUT"
 # A shared library needs no execute bit; ship it 0644 like any
@@ -183,10 +183,12 @@ if inner != want or outer != want:
     sys.exit("build.sh: arch mismatch (inner/loader must both be %s)" % want)
 EOF
 
-# glibc ceiling: the arm64 build targets glibc 2.36 (zig cc
-# target); a symbol version above that dlopens as "No such file
-# or directory" on the target machine. Verify both layers, and
-# fail loud if the check itself cannot run.
+# glibc ceiling: x86_64 targets glibc 2.28 and arm64 2.36 (zig cc
+# targets); a symbol version above the ceiling can abort the
+# process (exit 134) when lazily bound on older-glibc hosts, or
+# dlopen as "No such file or directory". Verify both layers and
+# fail loud if the check itself cannot run. -Wl,-z,now above
+# makes any residual mismatch fail at load time, not mid-run.
 echo "== glibc symbol versions (expect $EXPECT_ARCH)"
 python3 - "$BUILD/inner.so" "$OUT" "$EXPECT_ARCH" <<'EOF'
 import re, shutil, subprocess, sys
@@ -205,6 +207,7 @@ def max_glibc(path):
 for path in (inner, outer):
     v = max_glibc(path)
     print("%s max GLIBC_%d.%d" % (path, v[0], v[1]))
-    if arch == "aarch64" and v > (2, 36):
-        sys.exit("build.sh: %s needs GLIBC_%d.%d > 2.36 target" % (path, v[0], v[1]))
+    ceiling = (2, 28) if arch == "x86_64" else (2, 36)
+    if v > ceiling:
+        sys.exit("build.sh: %s needs GLIBC_%d.%d > %d.%d ceiling" % (path, v[0], v[1], ceiling[0], ceiling[1]))
 EOF

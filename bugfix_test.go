@@ -1554,3 +1554,50 @@ func TestPeekIncompleteHead(t *testing.T) {
 	}
 	_ = srv2.Close()
 }
+
+// Exit-134 diagnostics: fatal-shaped stderr lines must be
+// captured (redacted) for the console, ordinary connector
+// lines must not be.
+func TestDiagLineCapture(t *testing.T) {
+	for _, line := range []string{
+		"fatal error: concurrent map writes",
+		"panic: runtime error: index out of range",
+		"goroutine 42 [running]:",
+		"\tmain.go:123 +0x40",
+	} {
+		if !isDiagLine(line) {
+			t.Errorf("isDiagLine(%q) = false, want true", line)
+		}
+	}
+	for _, line := range []string{
+		"Registered tunnel connection connIndex=0",
+		"ERR Failed to serve tunnel connection",
+		"",
+	} {
+		if isDiagLine(line) {
+			t.Errorf("isDiagLine(%q) = true, want false", line)
+		}
+	}
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	recordDiagLine("fatal error: boom 123e4567-e89b-12d3-a456-426614174000")
+	raw, err := os.ReadFile(filepath.Join(dir, "misc-diag.dat"))
+	if err != nil {
+		t.Fatalf("diag file: %v", err)
+	}
+	if !strings.Contains(string(raw), "fatal error: boom") {
+		t.Errorf("diag file missing line: %s", raw)
+	}
+	if strings.Contains(string(raw), "123e4567") {
+		t.Errorf("diag file leaked uuid: %s", raw)
+	}
+	found := false
+	for _, l := range logTail(100) {
+		if strings.Contains(l, "diag: fatal error: boom") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("console ring missing diag line")
+	}
+}

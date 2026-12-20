@@ -99,7 +99,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121918"
+var buildVersion = "2026121919"
 
 // ---------- state ----------
 
@@ -1046,6 +1046,80 @@ func debugf(format string, args ...any) {
 	logf("debug: "+format, args...)
 }
 
+// ---------- crash diagnostics (console only) ----------
+//
+// A runtime fatal/panic writes its stack to stderr; while the
+// tunnel connector runs, stderr is our pipe, and unrecognised
+// lines used to be dropped -- the panel showed only exit 134
+// with no stack. Capture fatal-shaped lines into the console
+// log ring and a capped on-disk diagnostic file (redacted,
+// never panel stdout), and replay the previous run's tail into
+// the console ring at startup so the owner can see why the
+// last process died.
+var diagMu sync.Mutex
+
+func diagPath() string { return filepath.Join(stateDir(), "misc-diag.dat") }
+
+func isDiagLine(line string) bool {
+	return strings.HasPrefix(line, "fatal error:") ||
+		strings.HasPrefix(line, "panic:") ||
+		strings.HasPrefix(line, "goroutine ") ||
+		strings.Contains(line, "runtime stack:") ||
+		strings.HasPrefix(line, "\t") && strings.Contains(line, ".go:")
+}
+
+func recordDiagLine(line string) {
+	line = redact(strings.TrimRight(line, "\r\n"))
+	if line == "" {
+		return
+	}
+	if len(line) > 512 {
+		line = line[:512]
+	}
+	stamped := time.Now().Format("15:04:05") + " diag: " + line
+	logMu.Lock()
+	logRing = append(logRing, stamped)
+	if len(logRing) > 100 {
+		logRing = logRing[len(logRing)-100:]
+	}
+	logMu.Unlock()
+	diagMu.Lock()
+	defer diagMu.Unlock()
+	path := diagPath()
+	if fi, err := os.Stat(path); err == nil && fi.Size() > 64<<10 {
+		_ = os.Truncate(path, 0)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(stamped + "\n")
+	_ = f.Close()
+}
+
+// loadPrevDiag replays the tail of the diagnostic file into the
+// console ring (not stdout) once at startup.
+func loadPrevDiag() {
+	raw, err := os.ReadFile(diagPath())
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	if len(lines) > 20 {
+		lines = lines[len(lines)-20:]
+	}
+	logMu.Lock()
+	for _, l := range lines {
+		if l != "" {
+			logRing = append(logRing, "prev "+l)
+		}
+	}
+	if len(logRing) > 100 {
+		logRing = logRing[len(logRing)-100:]
+	}
+	logMu.Unlock()
+}
+
 func logTail(n int) []string {
 	logMu.Lock()
 	defer logMu.Unlock()
@@ -1533,6 +1607,7 @@ func startEngine() error {
 		quit: make(chan struct{}), tunnelRestart: make(chan uint64, 1),
 	}
 	e.memLimitMB = applyMemoryBudget()
+	loadPrevDiag()
 	e.connGov = newConnGovernor()
 	e.httpSem = make(chan struct{}, 64)
 	e.earlyData = e.earlyDataOn()
@@ -4261,6 +4336,9 @@ func (e *engine) runTunnel() (manualRestart bool) {
 			line, err := br.ReadString('\n')
 			if len(line) > 64<<10 {
 				line = line[:64<<10] // judge a prefix, keep draining
+			}
+			if trimmed := strings.TrimRight(line, "\r\n"); isDiagLine(trimmed) {
+				recordDiagLine(trimmed)
 			}
 			if line != "" && e.handleTunnelLogLineEpoch(strings.TrimRight(line, "\r\n"), epoch) {
 				select {
