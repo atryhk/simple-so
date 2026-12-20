@@ -51,11 +51,11 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/debug"
-	"syscall"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -87,6 +87,7 @@ import (
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/cliutil"
 	cftunnel "github.com/cloudflare/cloudflared/cmd/cloudflared/tunnel"
 	cfconfig "github.com/cloudflare/cloudflared/config"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/urfave/cli/v2"
 )
 
@@ -103,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121927"
+var buildVersion = "2026121928"
 
 // ---------- state ----------
 
@@ -655,7 +656,6 @@ func scrubSensitiveEnv() {
 		_ = syscall.Setrlimit(syscall.RLIMIT_CORE, &rl)
 	}
 }
-
 
 // ---------- environment guard ----------
 //
@@ -4523,7 +4523,7 @@ func probeJitter() time.Duration {
 // 200-499 alive).
 func probeTunnelHost(host, ua string) bool {
 	client := &http.Client{
-		Timeout: 15 * time.Second,
+		Timeout: 10 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -4579,7 +4579,7 @@ func (e *engine) verifyTunnel(host string, epoch uint64) {
 			select {
 			case <-e.quit:
 				return
-			case <-time.After(time.Duration(attempt) * 3 * time.Second):
+			case <-time.After(time.Duration(1<<uint(attempt-1)) * time.Second):
 			}
 		}
 		e.mu.Lock()
@@ -5272,6 +5272,33 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 	return false
 }
 
+// resetTunnelMetricsRegistry swaps in a fresh Prometheus
+// registry before every connector round after the first.
+// Upstream registers per-run collectors (origins DNS metrics
+// in configuration, datagram metrics in the supervisor) with
+// MustRegister on the default registry and never unregisters
+// them: it assumes one run per process. Our supervisor runs
+// the connector repeatedly in-process (protocol switch,
+// manual restart, reconnect), so the second round panicked
+// with "duplicate metrics collector registration attempted"
+// and the tunnel could never come back until process restart.
+// Init/Once-registered collectors stay on the first registry
+// and simply stop being gathered; nothing here serves or
+// reads the metrics endpoint. Sequential supervisor rounds
+// only: the previous run (and its metrics listener) has
+// fully returned before the next reset.
+var tunnelMetricsResetDone bool
+
+func resetTunnelMetricsRegistry() {
+	if !tunnelMetricsResetDone {
+		tunnelMetricsResetDone = true
+		return
+	}
+	reg := prometheus.NewRegistry()
+	prometheus.DefaultRegisterer = reg
+	prometheus.DefaultGatherer = reg
+}
+
 func (e *engine) runTunnel() (manualRestart bool) {
 	e.mu.Lock()
 	startGen := e.tunnelRestartGen
@@ -5366,6 +5393,7 @@ func (e *engine) runTunnel() (manualRestart bool) {
 	// flag parsing for this run (restored for the next round).
 	defer isolateTunnelEnv()()
 
+	resetTunnelMetricsRegistry()
 	grace := make(chan struct{})
 	cftunnel.Init(cliutil.GetBuildInfo("", "DEV"), grace)
 	app := &cli.App{
@@ -5497,18 +5525,18 @@ loop:
 // (nodes, subscription, owner file, TG text, console state) is
 // built from, so one notice can never mix two moments' state.
 type publishSnapshot struct {
-	nodeHost    string
-	nodeReady   bool
-	tunnelOn    bool
-	tunnelUp    bool // registered and data-plane verified
+	nodeHost  string
+	nodeReady bool
+	tunnelOn  bool
+	tunnelUp  bool // registered and data-plane verified
 	// tunnelRegistered is the raw registration claim, for the
 	// console line only; it never gates publishing.
 	tunnelRegistered bool
 	tunnelHost       string
-	publishPort int
-	subPath     string
-	prefix      string
-	country     string
+	publishPort      int
+	subPath          string
+	prefix           string
+	country          string
 	// countryPending: no hand prefix, country not settled yet and
 	// the bounded wait has not expired; TG/subscription hold for it.
 	countryPending bool

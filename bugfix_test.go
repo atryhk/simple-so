@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"context"
 	"crypto/ecdh"
-	"crypto/tls"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -24,6 +24,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudflare/cloudflared/ingress/origins"
+	v3 "github.com/cloudflare/cloudflared/quic/v3"
+	"github.com/prometheus/client_golang/prometheus"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/certificate"
@@ -2419,4 +2422,20 @@ func prepareClientBox(cfgRaw []byte) (*box.Box, error) {
 		return nil, err
 	}
 	return box.New(box.Options{Context: ctx, Options: opts})
+}
+
+// Regression (king real-device, protocol switch quic->http2):
+// upstream registers per-run metrics collectors with
+// MustRegister on the default registry and never unregisters,
+// so the second in-process connector round panicked with
+// "duplicate metrics collector registration attempted" and
+// the tunnel looped unavailable until process restart.
+// resetTunnelMetricsRegistry before each round (as runTunnel
+// does) must make repeated rounds register cleanly.
+func TestTunnelMetricsReregisterAcrossRounds(t *testing.T) {
+	for round := 0; round < 3; round++ {
+		resetTunnelMetricsRegistry()
+		origins.NewMetrics(prometheus.DefaultRegisterer)
+		v3.NewMetrics(prometheus.DefaultRegisterer)
+	}
 }
