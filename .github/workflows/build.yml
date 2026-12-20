@@ -122,6 +122,43 @@ jobs:
             dist-arm64/
             shelf/
 
+      # Monotonic gate: a rerun/late old run must not downgrade
+      # the release or the shelf. Compare against both live
+      # manifests; publish_shelf.py re-checks the cloned shelf
+      # as the authority. Unreadable remote manifest warns and
+      # continues (the shelf-side gate still applies).
+      - name: Monotonic publish gate
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          local_v="$(tr -d ' \n' < version.txt)"
+          check() {
+            remote_v="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$1" 2>/dev/null || true)"
+            case "$remote_v" in
+              ''|*[!0-9]*) echo "::warning::$2 manifest version unreadable; continuing" ;;
+              *)
+                if [ "$remote_v" -gt "$local_v" ]; then
+                  echo "::error::$2 already at $remote_v, refusing to downgrade to $local_v (old run rerun?)"
+                  exit 1
+                fi
+                echo "$2 at $remote_v, local $local_v: monotonic ok" ;;
+            esac
+          }
+          if curl -fsSL --max-time 20 -o /tmp/shelf-manifest.json \
+               https://raw.githubusercontent.com/atryhk/edge-kit/main/imgkit/assets/lib/manifest.json; then
+            check /tmp/shelf-manifest.json shelf
+          else
+            echo "::warning::shelf manifest unreachable; publish step re-checks"
+          fi
+          if gh release download latest --pattern manifest.json \
+               --output /tmp/release-manifest.json --clobber 2>/dev/null; then
+            check /tmp/release-manifest.json release
+          else
+            echo "::warning::release manifest unreadable; continuing"
+          fi
+
       - name: Release latest (upload, then prune stale assets)
         if: github.ref == 'refs/heads/main'
         env:

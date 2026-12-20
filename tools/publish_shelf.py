@@ -6,12 +6,15 @@ imgkit/assets/lib/ (isolated from the other kit's subtree,
 which is never touched), commits and pushes. The token comes
 from EDGE_TOKEN and reaches git through a credential helper
 reading the environment: never in a URL, config or log line.
-Missing token: exit 2 (the workflow fails the job: a green
-build must mean the shelf actually updated). After pushing,
+Missing token: exit 2 (the workflow warns and manual sync is
+the established workaround). A shelf manifest newer than the
+local build refuses the publish (exit 3): an old run rerun
+must never downgrade the shelf. After pushing,
 the published files are fetched back by commit and their
 sha256 compared with the local builds.
 """
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -61,6 +64,22 @@ def verify_published(src, commit):
     return True
 
 
+def manifest_version(path):
+    """Strict build number from a manifest file, else None."""
+    try:
+        with open(path) as fh:
+            value = json.load(fh).get("version")
+    except Exception:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
 def main():
     src = sys.argv[1] if len(sys.argv) > 1 else "shelf"
     token = os.environ.get("EDGE_TOKEN", "")
@@ -82,6 +101,20 @@ def main():
             env=env)
         dest = os.path.join(repo, SUBDIR)
         os.makedirs(dest, exist_ok=True)
+        # Monotonic gate: a rerun or late-finishing old run must
+        # never downgrade the shelf. The cloned shelf manifest
+        # is the authority; refusing here fails the job loudly
+        # instead of publishing a rollback with green hashes.
+        local_version = manifest_version(os.path.join(src, "manifest.json"))
+        shelf_version = manifest_version(os.path.join(dest, "manifest.json"))
+        if local_version is None:
+            print("local manifest version unreadable; refusing to publish",
+                  file=sys.stderr)
+            return 1
+        if shelf_version is not None and shelf_version > local_version:
+            print("shelf already at %d, refusing to downgrade to %d"
+                  % (shelf_version, local_version), file=sys.stderr)
+            return 3
         for name in FILES:
             shutil.copyfile(os.path.join(src, name), os.path.join(dest, name))
         run(["git", "add", "--", SUBDIR], cwd=repo, env=env)

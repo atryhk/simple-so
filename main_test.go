@@ -45,7 +45,12 @@ func testEngine() *engine {
 		port: 8443, nodeHost: "203.0.113.7",
 		vmessPort: 18081,
 		health:    "ok", startedAt: time.Now(), quit: make(chan struct{}),
-		tunnelHost: testHost, tunnelUp: true,
+		tunnelHost: testHost, tunnelUp: true, tunnelVerified: true,
+		// Fixture default: data-plane probe off so registration
+		// publishes synchronously; production default-on is
+		// covered by TestHalfPairNoteAndProbeDefault, the
+		// verify gate by TestTunnelPublishRequiresVerify.
+		saved: settings{TunnelProbe: func() *bool { f := false; return &f }()},
 	}
 }
 
@@ -2015,7 +2020,7 @@ func TestOutboundUANoChromeArchRound5c(t *testing.T) {
 	}))
 	defer tg.Close()
 	t.Setenv("TG_API_BASE", tg.URL)
-	e.saved = settings{BotToken: "test-bot", ChatID: "test-chat"}
+	e.saved = settings{BotToken: "123:test-bot", ChatID: "456"}
 	if err := e.tgSend("hello"); err != nil {
 		t.Fatalf("tgSend: %v", err)
 	}
@@ -2504,6 +2509,7 @@ func TestPartialStateBackup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	origPriv := st1.PrivateKey
 	st1.PrivateKey = ""
 	raw, _ := json.Marshal(st1)
 	path := variantPath(t, dir, "cache", "dat")
@@ -2523,8 +2529,13 @@ func TestPartialStateBackup(t *testing.T) {
 	if got := badVariantFiles(t, dir); len(got) != 1 {
 		t.Fatalf("partial damage must keep a backup copy: %v", got)
 	}
-	if !logRingHas("saved data incomplete") {
-		t.Fatalf("partial damage must be announced")
+	// The known-good .prev generation restores the original
+	// key instead of regenerating a new identity piece.
+	if st2.PrivateKey != origPriv {
+		t.Fatalf("partial damage must restore the known-good key")
+	}
+	if !logRingHas("recovered from backup") {
+		t.Fatalf("partial damage recovery must be announced")
 	}
 }
 
@@ -2557,7 +2568,7 @@ func TestDamagedPrefsPreserved(t *testing.T) {
 // explicit credentials, unless explicitly allowed.
 func TestBareBinaryNeverSendsTG(t *testing.T) {
 	e := testEngine()
-	e.saved = settings{BotToken: "tok", ChatID: "123"}
+	e.saved = settings{BotToken: "123:tok", ChatID: "123"}
 	old := bareBinary
 	bareBinary = true
 	defer func() { bareBinary = old }()

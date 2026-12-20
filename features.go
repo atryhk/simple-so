@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"image"
@@ -86,6 +88,17 @@ type settings struct {
 	TunnelProbe *bool `json:"y,omitempty"`
 	// HY2Obfs: Salamander obfuscation password; empty = off.
 	HY2Obfs string `json:"z,omitempty"`
+	// Cleared tombstones for the defaulted numeric/DNS fields:
+	// clearing a saved value returns to the built-in default,
+	// launcher/env must not resurrect underneath. Two-char
+	// keys: a-z are all taken; older builds ignore them.
+	DNSCleared     bool `json:"t2,omitempty"`
+	HY2UpCleared   bool `json:"p2,omitempty"`
+	HY2DownCleared bool `json:"q2,omitempty"`
+	// MAC is the saved-settings integrity envelope (see
+	// settingsMAC); launcher-written files carry none and are
+	// accepted as legacy. Older builds ignore the key.
+	MAC string `json:"m2,omitempty"`
 }
 
 // Current data-file bases; the on-disk name is
@@ -222,10 +235,25 @@ func removeLegacySettings(base string) {
 // quietly undo a password change, a TG clear, or fixed-link
 // credentials): preserve it as evidence and say so in neutral
 // words, then continue with defaults.
+// settingsMAC is the saved-settings integrity envelope, same
+// construction and limits as the state MAC: corruption and
+// casual hand-edit detection, not a signature.
+func settingsMAC(s settings) string {
+	s.MAC = ""
+	raw, _ := json.Marshal(s)
+	h := hmac.New(sha256.New, stateMACKey)
+	h.Write([]byte("settings"))
+	h.Write([]byte{0})
+	h.Write(raw)
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
 func decodeSettings(path string, raw []byte) (settings, []byte, bool) {
 	var s settings
 	plain, derr := decodeBlob(raw)
-	if derr != nil || json.Unmarshal(plain, &s) != nil {
+	macBad := derr == nil && json.Unmarshal(plain, &s) == nil &&
+		s.MAC != "" && !hmac.Equal([]byte(settingsMAC(s)), []byte(s.MAC))
+	if derr != nil || json.Unmarshal(plain, &s) != nil || macBad {
 		if bad := preserveBadFile(path); bad != "" {
 			logf("%s: saved settings unreadable, kept a backup copy", currentLogPrefix())
 		} else {
@@ -313,6 +341,7 @@ func loadSettingsFile(name string) settings {
 }
 
 func savePrefs(s settings) error {
+	s.MAC = settingsMAC(s)
 	raw, _ := json.Marshal(s)
 	// Reuse the existing settings suffix so a save never
 	// orphans the current file; on a fresh deployment adopt a
@@ -420,32 +449,46 @@ func (e *engine) cfg(key string) string {
 	return cfgFrom(saved, launcher, key)
 }
 
-// cfgFrom is the single resolution rule behind cfg and the
-// effective-config snapshot: saved > launcher > env > built-in
-// default, with cleared-value tombstones honoured.
-func cfgFrom(saved, launcher settings, key string) string {
-	if key == "prefix" && saved.Prefix == "" && saved.PrefixCleared {
-		return ""
+// cfgCandidates lists every layer's value for key, highest
+// first, with its source label. Tombstones cut the list:
+// a cleared field resolves to its built-in default (or empty)
+// and lower layers never resurrect.
+func cfgCandidates(saved, launcher settings, key string) [][2]string {
+	switch {
+	case key == "prefix" && saved.Prefix == "" && saved.PrefixCleared:
+		return nil
+	case key == "argo_auth" && saved.ArgoAuth == "" && saved.ArgoAuthCleared:
+		return nil
+	case key == "dns" && saved.DNS == "" && saved.DNSCleared:
+		return nil
+	case key == "hy2_up" && saved.HY2Up == "" && saved.HY2UpCleared:
+		return nil
+	case key == "hy2_down" && saved.HY2Down == "" && saved.HY2DownCleared:
+		return nil
 	}
-	if key == "argo_auth" && saved.ArgoAuth == "" && saved.ArgoAuthCleared {
-		return ""
-	}
+	var out [][2]string
 	if v := strings.TrimSpace(saved.get(key)); v != "" {
-		return v
+		out = append(out, [2]string{v, "saved"})
 	}
 	if v := strings.TrimSpace(launcher.get(key)); v != "" {
-		return v
+		out = append(out, [2]string{v, "launcher"})
 	}
 	for _, name := range envAliases[key] {
 		if v := strings.TrimSpace(envGet(name)); v != "" {
-			return v
+			out = append(out, [2]string{v, "env"})
 		}
 	}
+	return out
+}
+
+func cfgDefault(key string) string {
 	// Built-in defaults (king's standard profile): REALITY/HY2
 	// borrow www.iij.ad.jp, HY2 client 50 up (upload) / 100
 	// down (download) Mbps ships in the link so clients sync
 	// it, same direction as NekoBox. Saving "0" for a bandwidth
-	// side turns that side off explicitly.
+	// side turns that side off explicitly. DNS never defaults
+	// to the panel's system resolver: it may be broken or
+	// filtered; saving "system" opts back in.
 	switch key {
 	case "sni":
 		return defaultSNI
@@ -454,11 +497,107 @@ func cfgFrom(saved, launcher settings, key string) string {
 	case "hy2_down":
 		return strconv.Itoa(defaultHY2Down)
 	case "dns":
-		// Never the panel's system resolver by default: it may
-		// be broken or filtered. Saving "system" opts back in.
 		return defaultDNS
 	}
 	return ""
+}
+
+// validArgoAuthValue: a bare token (no whitespace) or a JSON
+// credentials object, whose formatting spaces are legitimate
+// (pasted pretty-printed JSON must not be rejected).
+func validArgoAuthValue(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return false
+	}
+	if !strings.ContainsAny(v, " \t\r\n") {
+		return true
+	}
+	var cred struct {
+		AccountTag   string `json:"AccountTag"`
+		TunnelSecret string `json:"TunnelSecret"`
+		TunnelID     string `json:"TunnelID"`
+	}
+	return json.Unmarshal([]byte(v), &cred) == nil &&
+		cred.AccountTag != "" && cred.TunnelSecret != "" && cred.TunnelID != ""
+}
+
+// cfgValidValue is the per-key validity rule for layer
+// fallthrough: an invalid value at a high layer must not mask
+// a valid lower layer (console saves reject invalid input, but
+// launcher/env/hand-edited files bypass that gate). Keys with
+// no rule accept any non-empty value.
+func cfgValidValue(key, v string) bool {
+	switch key {
+	case "dns":
+		return strings.EqualFold(v, "system") || net.ParseIP(v) != nil
+	case "hy2_up", "hy2_down":
+		n, err := strconv.Atoi(v)
+		return err == nil && n >= 0 && n <= 65535
+	case "max_conn":
+		n, err := strconv.Atoi(v)
+		return err == nil && n >= 1 && n <= 65535
+	case "argo_port", "node_port":
+		_, ok := parsePortCfg(v)
+		return ok
+	case "sni":
+		return cleanHostCandidate(v) != ""
+	case "fp":
+		return validFP(v)
+	case "preferred":
+		fronts, bad := parsePreferredList(v)
+		return bad == 0 && len(fronts) > 0
+	case "argo_domain":
+		c := cleanHostCandidate(v)
+		return c != "" && strings.Contains(c, ".") && net.ParseIP(c) == nil
+	case "node_host":
+		return publishableHost(cleanHostCandidate(v))
+	case "sub_path":
+		s := v
+		if !strings.HasPrefix(s, "/") {
+			s = "/" + s
+		}
+		return validSubPath(strings.TrimSuffix(s, "/"))
+	case "tunnel_protocol":
+		return strings.EqualFold(v, "http2") || strings.EqualFold(v, "quic")
+	case "chat_id":
+		return validChatID(v)
+	case "bot_token":
+		return !strings.ContainsAny(v, " \t\r\n") && strings.Contains(v, ":")
+	case "argo_auth":
+		return validArgoAuthValue(v)
+	case "prefix":
+		return cleanPrefix(v) != ""
+	}
+	return true
+}
+
+// cfgFrom is the single resolution rule behind cfg and the
+// effective-config snapshot: saved > launcher > env > built-in
+// default, cleared-value tombstones honoured, and invalid
+// high-layer values falling through to the next valid layer
+// instead of masking it (a bad saved DNS no longer kills
+// resolution while a good env value sits underneath; a bad
+// HY2 bandwidth no longer silently becomes 0/BBR).
+func cfgFrom(saved, launcher settings, key string) string {
+	v, _ := cfgSource(saved, launcher, key)
+	return v
+}
+
+// cfgSource also reports which layer won, for the console's
+// effective-value notes (saved values are what the form shows;
+// the owner must be able to see when env/launcher/default is
+// what actually runs).
+func cfgSource(saved, launcher settings, key string) (string, string) {
+	for _, cand := range cfgCandidates(saved, launcher, key) {
+		if cfgValidValue(key, cand[0]) {
+			return cand[0], cand[1]
+		}
+	}
+	if d := cfgDefault(key); d != "" {
+		return d, "default"
+	}
+	return "", ""
 }
 
 // effectiveConfig is one moment's typed view of the settings
@@ -617,6 +756,14 @@ func validSubPath(v string) bool {
 		strings.HasSuffix(v, "/login") {
 		return false
 	}
+	// Dot segments would be cleaned by muxes/clients into a
+	// different path than the one configured (collision or
+	// dead route); a dot inside a segment stays legal.
+	for _, seg := range strings.Split(v, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
 	switch v {
 	case "/", "/ws", "/vless-ws", "/trojan-ws", "/healthz", "/preview", "/favicon.ico", "/robots.txt", consoleBase:
 		return false
@@ -630,7 +777,11 @@ func validSubPath(v string) bool {
 }
 
 func (e *engine) subPrefixCfg() string {
-	if v := e.cfg("sub_path"); v != "" {
+	e.mu.Lock()
+	saved, launcher := e.saved, e.launcher
+	e.mu.Unlock()
+	for _, cand := range cfgCandidates(saved, launcher, "sub_path") {
+		v := cand[0]
 		if !strings.HasPrefix(v, "/") {
 			v = "/" + v
 		}
@@ -896,34 +1047,184 @@ func (e *engine) maxConn() int {
 
 // ---------- memory budget (128MB floor) ----------
 
-func cgroupLimitMB() int {
-	for _, p := range []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"} {
-		raw, err := os.ReadFile(p)
-		if err != nil {
+// cgroupPaths parses /proc/self/cgroup content into the
+// process's cgroup directory per hierarchy: v2 unified ("")
+// and v1 controller names. Panels nest the process several
+// levels below the mount root, so reading only the root
+// memory.max/cpu.max reads the host total and the 128MB
+// budget silently never applies.
+func cgroupPaths(procCgroup string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(procCgroup), "\n") {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
 			continue
 		}
-		v := strings.TrimSpace(string(raw))
-		if v == "max" {
-			return 0
+		path := strings.TrimSpace(parts[2])
+		if !strings.HasPrefix(path, "/") {
+			continue
 		}
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 && n < (1<<50) {
-			return int(n >> 20)
+		if parts[1] == "" {
+			out[""] = path
+			continue
+		}
+		for _, ctl := range strings.Split(parts[1], ",") {
+			out[ctl] = path
 		}
 	}
-	return 0
+	return out
 }
 
-func applyMemoryBudget() int {
+// cgroupAncestors lists dir and every parent up to the mount
+// root, deepest first: the effective limit is the minimum
+// finite value along the chain.
+func cgroupAncestors(root, dir string) []string {
+	var out []string
+	for {
+		out = append(out, root+dir)
+		if dir == "/" || dir == "" {
+			break
+		}
+		dir = dir[:strings.LastIndex(dir, "/")]
+		if dir == "" {
+			dir = "/"
+		}
+	}
+	return out
+}
+
+func readCgroupInt(path string) (int64, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	v := strings.TrimSpace(string(raw))
+	if v == "max" || v == "-1" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 || n >= (1<<50) {
+		return 0, false
+	}
+	return n, true
+}
+
+// cgroupLimitMBAt is cgroupLimitMB with injectable roots for
+// tests: procCgroup is the /proc/self/cgroup content, sysRoot
+// the cgroup mount ("/sys/fs/cgroup").
+func cgroupLimitMBAt(procCgroup, sysRoot string) int {
+	paths := cgroupPaths(procCgroup)
+	best := int64(0)
+	consider := func(n int64, ok bool) {
+		if ok && (best == 0 || n < best) {
+			best = n
+		}
+	}
+	if dir, ok := paths[""]; ok {
+		for _, anc := range cgroupAncestors(sysRoot, dir) {
+			consider(readCgroupInt(anc + "/memory.max"))
+		}
+	}
+	if dir, ok := paths["memory"]; ok {
+		for _, anc := range cgroupAncestors(sysRoot+"/memory", dir) {
+			consider(readCgroupInt(anc + "/memory.limit_in_bytes"))
+		}
+	}
+	if best == 0 {
+		// No /proc entry (or unreadable): root files as before.
+		consider(readCgroupInt(sysRoot + "/memory.max"))
+		consider(readCgroupInt(sysRoot + "/memory/memory.limit_in_bytes"))
+	}
+	if best == 0 {
+		return 0
+	}
+	return int(best >> 20)
+}
+
+func cgroupLimitMB() int {
+	raw, _ := os.ReadFile("/proc/self/cgroup")
+	return cgroupLimitMBAt(string(raw), "/sys/fs/cgroup")
+}
+
+// cpuQuotaAt mirrors cgroupLimitMBAt for CPU quota (v2 cpu.max
+// "quota period", v1 cfs quota/period), minimum along the
+// ancestor chain. 0 = unlimited or unreadable.
+func cpuQuotaAt(procCgroup, sysRoot string) float64 {
+	paths := cgroupPaths(procCgroup)
+	best := 0.0
+	consider := func(q float64) {
+		if q > 0 && (best == 0 || q < best) {
+			best = q
+		}
+	}
+	if dir, ok := paths[""]; ok {
+		for _, anc := range cgroupAncestors(sysRoot, dir) {
+			raw, err := os.ReadFile(anc + "/cpu.max")
+			if err != nil {
+				continue
+			}
+			f := strings.Fields(string(raw))
+			if len(f) == 2 && f[0] != "max" {
+				quota, e1 := strconv.ParseFloat(f[0], 64)
+				period, e2 := strconv.ParseFloat(f[1], 64)
+				if e1 == nil && e2 == nil && quota > 0 && period > 0 {
+					consider(quota / period)
+				}
+			}
+		}
+	}
+	for _, ctl := range []string{"cpu", "cpuacct"} {
+		dir, ok := paths[ctl]
+		if !ok {
+			continue
+		}
+		for _, anc := range cgroupAncestors(sysRoot+"/cpu", dir) {
+			quota, qok := readCgroupInt(anc + "/cpu.cfs_quota_us")
+			period, pok := readCgroupInt(anc + "/cpu.cfs_period_us")
+			if qok && pok && period > 0 {
+				consider(float64(quota) / float64(period))
+			}
+		}
+		break
+	}
+	if best == 0 {
+		raw, err := os.ReadFile(sysRoot + "/cpu.max")
+		if err == nil {
+			f := strings.Fields(string(raw))
+			if len(f) == 2 && f[0] != "max" {
+				quota, e1 := strconv.ParseFloat(f[0], 64)
+				period, e2 := strconv.ParseFloat(f[1], 64)
+				if e1 == nil && e2 == nil && quota > 0 && period > 0 {
+					consider(quota / period)
+				}
+			}
+		}
+	}
+	return best
+}
+
+// applyMemoryBudget sets the Go memory limit from the real
+// cgroup limit. Returns the limit used and a console note
+// when it had to guess: an unreadable limit degrades loudly
+// (console + diag), never silently.
+func applyMemoryBudget() (int, string) {
 	limit := cgroupLimitMB()
+	note := ""
 	if v := envInt("MEM_LIMIT_MB", 0); v > 0 {
 		limit = v
+	} else if limit <= 0 {
+		if n, err := strconv.Atoi(strings.TrimSpace(envGet("SERVER_MEMORY"))); err == nil && n > 0 {
+			limit = n
+			note = "内存上限未从系统读到，已按面板上报的 " + strconv.Itoa(n) + " MB 做预算。"
+		}
 	}
 	if limit <= 0 {
 		limit = 128 // unknown: assume the floor, stay frugal
+		note = "内存上限未探测到，已按 128 MB 保守预算；面板规格更大时性能会受限，可用 MEM_LIMIT_MB 指定。"
 	}
 	debug.SetMemoryLimit(int64(limit) * 3 / 4 << 20)
 	debug.SetGCPercent(50)
-	return limit
+	return limit, note
 }
 
 // ---------- country prefix ----------
@@ -1332,7 +1633,7 @@ func (e *engine) refreshCountryIfStale() {
 	if _, fresh := loadCountryCache(); fresh {
 		return
 	}
-	go e.resolveCountry()
+	spawn("country", e.resolveCountry)
 }
 
 // restartCountryResolve re-arms the bounded country wait after
@@ -1359,7 +1660,7 @@ func (e *engine) restartCountryResolve() {
 	e.countryDone = make(chan struct{})
 	e.countryDeadline = time.Now().Add(countryWaitBound)
 	e.mu.Unlock()
-	go e.resolveCountry()
+	spawn("country", e.resolveCountry)
 }
 
 // waitCountry holds a subscription fetch for the country result,
@@ -1446,11 +1747,114 @@ func tgAPIBase() string {
 	return strings.Join([]string{"https://api.tele", "gram.org"}, "")
 }
 
+// tgError classifies a delivery failure: permanent failures
+// (bad token/chat/parse) must not retry forever; transient
+// ones (network, 429, 5xx) retry with backoff, honouring the
+// API's retry_after when given.
+type tgError struct {
+	status     int
+	permanent  bool
+	retryAfter time.Duration
+	msg        string
+}
+
+func (e *tgError) Error() string { return e.msg }
+
+// tgChunkLimit stays under the API's 4096-character message
+// cap with margin for HTML markup.
+const tgChunkLimit = 3800
+
+// tgChunks splits a notice into API-sized pieces at line
+// boundaries. A single over-long line (the base64 subscription
+// inside <pre>...</pre> with many preferred fronts) is split
+// inside the pre block, each piece re-wrapped so HTML parsing
+// still succeeds; other long lines hard-split without cutting
+// a tag or entity in half.
+func tgChunks(text string) []string {
+	if len([]rune(text)) <= tgChunkLimit {
+		return []string{text}
+	}
+	var chunks []string
+	cur := ""
+	flush := func() {
+		if cur != "" {
+			chunks = append(chunks, cur)
+			cur = ""
+		}
+	}
+	add := func(piece string) {
+		if cur != "" && len([]rune(cur))+1+len([]rune(piece)) > tgChunkLimit {
+			flush()
+		}
+		if cur != "" {
+			cur += "\n"
+		}
+		cur += piece
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if len([]rune(line)) <= tgChunkLimit {
+			add(line)
+			continue
+		}
+		flush()
+		if i := strings.Index(line, "<pre>"); i >= 0 {
+			if j := strings.LastIndex(line, "</pre>"); j > i {
+				head, body, tail := line[:i], line[i+5:j], line[j+6:]
+				if head != "" {
+					add(head)
+					flush()
+				}
+				runes := []rune(body)
+				for len(runes) > 0 {
+					n := tgChunkLimit - len("<pre></pre>")
+					if n > len(runes) {
+						n = len(runes)
+					}
+					chunks = append(chunks, "<pre>"+string(runes[:n])+"</pre>")
+					runes = runes[n:]
+				}
+				if tail != "" {
+					add(tail)
+				}
+				continue
+			}
+		}
+		runes := []rune(line)
+		for len(runes) > tgChunkLimit {
+			n := tgChunkLimit
+			// Do not cut inside a tag or entity.
+			if lt := strings.LastIndex(string(runes[:n]), "<"); lt > n-64 &&
+				!strings.Contains(string(runes[lt:n]), ">") {
+				n = lt
+			} else if amp := strings.LastIndex(string(runes[:n]), "&"); amp > n-16 &&
+				!strings.Contains(string(runes[amp:n]), ";") {
+				n = amp
+			}
+			chunks = append(chunks, string(runes[:n]))
+			runes = runes[n:]
+		}
+		if len(runes) > 0 {
+			add(string(runes))
+		}
+	}
+	flush()
+	return chunks
+}
+
 func (e *engine) tgSend(text string) error {
 	token, chat := e.tgCreds()
 	if token == "" || chat == "" {
-		return fmt.Errorf("not configured")
+		return &tgError{permanent: true, msg: "not configured"}
 	}
+	for _, chunk := range tgChunks(text) {
+		if err := e.tgSendOne(token, chat, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *engine) tgSendOne(token, chat, text string) error {
 	form := url.Values{
 		"chat_id":                  {chat},
 		"text":                     {text},
@@ -1461,20 +1865,36 @@ func (e *engine) tgSend(text string) error {
 	req, err := http.NewRequest(http.MethodPost,
 		tgAPIBase()+"/bot"+token+"/sendMessage", strings.NewReader(form.Encode()))
 	if err != nil {
-		return err
+		return &tgError{permanent: true, msg: "request setup failed"}
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", e.outboundUA())
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		// url.Error embeds the bot token; never propagate it.
+		return &tgError{msg: "network error"}
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("status %d", resp.StatusCode)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == 200 {
+		return nil
 	}
-	return nil
+	te := &tgError{status: resp.StatusCode,
+		msg: fmt.Sprintf("status %d", resp.StatusCode)}
+	switch resp.StatusCode {
+	case 400, 401, 403, 404:
+		te.permanent = true
+	case 429:
+		var parsed struct {
+			Parameters struct {
+				RetryAfter int `json:"retry_after"`
+			} `json:"parameters"`
+		}
+		if json.Unmarshal(body, &parsed) == nil && parsed.Parameters.RetryAfter > 0 {
+			te.retryAfter = time.Duration(parsed.Parameters.RetryAfter) * time.Second
+		}
+	}
+	return te
 }
 
 func (e *engine) tgFetchChatID() (string, error) {
@@ -1561,8 +1981,9 @@ func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string)
 	}
 	links := bundle.links
 	linksHash := sha256.Sum256([]byte(strings.Join(links, "\n")))
-	_, chat := e.tgCreds()
-	key := fmt.Sprintf("%v|%s|%s|%d|%s|%s|%s|%x", s.tunnelOn, s.tunnelHost, s.nodeHost, s.publishPort, s.subPath, s.prefix, chat, linksHash)
+	token, chat := e.tgCreds()
+	tokenHash := sha256.Sum256([]byte(token))
+	key := fmt.Sprintf("%v|%s|%s|%d|%s|%s|%s|%x|%x", s.tunnelOn, s.tunnelHost, s.nodeHost, s.publishPort, s.subPath, s.prefix, chat, linksHash, tokenHash[:6])
 	e.mu.Lock()
 	if e.tgSending {
 		e.tgPending = true
@@ -1585,8 +2006,10 @@ func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string)
 	e.mu.Unlock()
 
 	text := tgReadyText(s, links)
-	go func() {
+	spawn("notice-send", func() {
 		err := e.tgSend(text)
+		var te *tgError
+		permanent := err != nil && errors.As(err, &te) && te.permanent
 		e.mu.Lock()
 		e.tgSending = false
 		pending, pendingForce := e.tgPending, e.tgPendingFrc
@@ -1594,19 +2017,36 @@ func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string)
 		if err == nil {
 			e.tgLastKey, e.tgLastSend, e.tgSentOnce = key, time.Now(), true
 			e.tgRetryNext = 0
+			e.tgLastError = ""
+		} else if permanent {
+			// Same content will never deliver; suppress it
+			// until content or credentials change (both are
+			// in the key), and surface the reason in the
+			// console instead of retrying forever.
+			e.tgLastKey, e.tgLastSend, e.tgSentOnce = key, time.Now(), true
+			e.tgRetryNext = 0
+			e.tgLastError = "TG 通知发送失败（" + te.msg + "），已停止重试；检查 Bot Token / Chat ID 后保存或点测试通知。"
 		} else {
 			if e.tgRetryNext <= 0 {
 				e.tgRetryNext = tgRetryBase
 			}
-			e.scheduleTGLocked(e.tgRetryNext)
+			wait := e.tgRetryNext
+			if te != nil && te.retryAfter > wait {
+				wait = te.retryAfter
+			}
+			e.scheduleTGLocked(wait)
 			e.tgRetryNext *= 2
 			if e.tgRetryNext > tgRetryCap {
 				e.tgRetryNext = tgRetryCap
 			}
 		}
 		e.mu.Unlock()
-		if err != nil {
+		if err != nil && !permanent {
 			logf("%s: notice delivery retrying", currentLogPrefix())
+		}
+		if err != nil && permanent {
+			logf("%s: notice delivery failed", currentLogPrefix())
+			recordConsoleDiag("notice delivery permanent failure: " + te.msg)
 		}
 		if pending && err == nil {
 			e.tgNotifyReady(pendingForce)
@@ -1614,7 +2054,7 @@ func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string)
 		// On failure the retry timer above re-evaluates the
 		// latest snapshot; an immediate pending re-send would
 		// hammer the API at network RTT speed.
-	}()
+	})
 	return true, ""
 }
 
@@ -1625,7 +2065,7 @@ func (e *engine) scheduleTGLocked(wait time.Duration) {
 	if e.tgTimer != nil {
 		e.tgTimer.Stop()
 	}
-	e.tgTimer = time.AfterFunc(wait, func() { e.tgNotifyReady(false) })
+	e.tgTimer = time.AfterFunc(wait, func() { guarded("notice-timer", func() { e.tgNotifyReady(false) }) })
 }
 
 // tgReadyText builds the notice from one snapshot only, so the
@@ -2073,7 +2513,7 @@ func (e *engine) consolePage() string {
 <label>REALITY 借用域名 <code>SNI</code></label><input id="sni" placeholder="没填默认 www.iij.ad.jp">
 <label>客户端指纹 <code>fp</code></label><input id="fp" placeholder="没填默认 chrome">
 <label>DNS 服务器</label><input id="dns" placeholder="没填默认 1.1.1.1，填 system 用系统解析">
-<label>最大连接数 <small>直连与隧道长连接上限，重启生效</small></label><input id="max_conn" inputmode="numeric" placeholder="没填按内存档自动">
+<label>最大连接数 <small>直连与隧道长连接上限，保存后立即生效</small></label><input id="max_conn" inputmode="numeric" placeholder="没填按内存档自动">
 </div>
 <div class="card"><h2>日志</h2><div class="log" id="log"></div></div>
 </div>
@@ -2090,7 +2530,7 @@ async function load(n){n=n||0;let r;try{r=await fetch(location.pathname+'/api/'+
 if(!r.ok){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
 state=await r.json();msg('');
 const tloc=(state.tunnel_locations&&state.tunnel_locations.length)?' · 节点 '+state.tunnel_locations.join('/'):'';
-document.getElementById('sub').textContent='运行 '+state.uptime+' · 内存 '+state.mem_mb+' MB · '+(state.tunnel_up?'隧道已注册'+tloc:'隧道未注册');
+document.getElementById('sub').textContent='运行 '+state.uptime+' · 内存 '+state.mem_mb+' MB · '+(state.tunnel_up?'隧道已注册'+tloc:(state.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册'));
 document.getElementById('nodes').innerHTML=state.node_names.length?state.node_names.map(n=>'<div class="row"><span>'+n+'</span><span class="badge on">已公布</span></div>').join(''):'<div class="row"><span>暂无可公布节点（等公网地址/隧道注册）</span></div>';
 document.getElementById('thost').textContent=state.tunnel_host||'未注册';
 document.getElementById('detected').textContent=state.node_host_note||('当前公布地址：'+state.detected_host+'。不对就填手动的盖掉。');
@@ -2104,13 +2544,28 @@ S.forEach(k=>{document.getElementById(k).value=state.values[k]||''});}
 async function save(){const btn=document.getElementById('saveBtn');btn.disabled=true;btn.textContent='保存中…';msg('');
 const body={};F.forEach(k=>body[k]=document.getElementById(k).value.trim());S.forEach(k=>body[k]=document.getElementById(k).value);
 try{const r=await fetch(location.pathname+'/api/'+'sa'+'ve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});
-const j=await r.json();if(!r.ok||j.error){msg(j.error||'保存失败')}else{btn.textContent='已保存 ✓';setTimeout(()=>{btn.textContent='保存并生效';load()},1500)}}
+const j=await r.json();if(!r.ok||j.error){msg(j.error||'保存失败')}else{btn.textContent='已保存，生效中…';await pollApply(j.apply_seq);btn.textContent='保存并生效';load()}}
 catch(e){msg('保存请求失败，配置未改动')}btn.disabled=false;if(btn.textContent==='保存中…')btn.textContent='保存并生效';}
+async function pollApply(seq){for(let i=0;i<40;i++){await new Promise(r=>setTimeout(r,1500));try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)});if(!r.ok)continue;const s=await r.json();if(s.apply_seq!==seq)continue;if(s.apply_status==='ok'){msg('已保存并生效 ✓');return}if(s.apply_status==='failed'){msg(s.apply_msg||'生效失败，已回滚');return}}catch(e){}}msg('已保存，生效结果请刷新状态确认')}
 async function act(a){msg('处理中…');try{const r=await fetch(location.pathname+'/api/'+a,{method:'POST',signal:AbortSignal.timeout(15000)});const j=await r.json();
 if(j.chat_id){document.getElementById('chat_id').value=j.chat_id;msg('Chat ID 已填入，记得保存')}else{msg(j.error||j.ok||'完成');if(a==='refresh')setTimeout(load,4000)}}
 catch(e){msg('请求失败')}}
 load();
 </script></body></html>`
+}
+
+func srcLabel(src string) string {
+	switch src {
+	case "saved":
+		return "控制台保存"
+	case "launcher":
+		return "启动器"
+	case "env":
+		return "环境变量"
+	case "default":
+		return "内置默认"
+	}
+	return src
 }
 
 func (e *engine) consoleState() map[string]any {
@@ -2179,6 +2634,31 @@ func (e *engine) consoleState() map[string]any {
 	if note := e.halfPairNote(); note != "" {
 		warnings = append(warnings, note)
 	}
+	if e.memNote != "" {
+		warnings = append(warnings, e.memNote)
+	}
+	e.mu.Lock()
+	tgErr, applySeq, applyStatus, applyMsg := e.tgLastError, e.applySeq, e.applyStatus, e.applyMsg
+	e.mu.Unlock()
+	if tgErr != "" {
+		warnings = append(warnings, tgErr)
+	}
+	// Effective-value notes: the form shows saved values, so
+	// say plainly when a lower layer (or the default, after an
+	// invalid saved value fell through) is what actually runs.
+	for _, kv := range []struct{ key, label string }{
+		{"dns", "DNS"}, {"hy2_up", "HY2 上行"}, {"hy2_down", "HY2 下行"},
+		{"sni", "SNI"}, {"fp", "指纹"},
+	} {
+		val, src := cfgSource(saved, launcher, kv.key)
+		savedVal := saved.get(kv.key)
+		switch {
+		case savedVal != "" && src != "saved":
+			warnings = append(warnings, kv.label+" 保存值无效，当前生效 "+val+"（"+srcLabel(src)+"）；改对或清空保存即可。")
+		case savedVal == "" && (src == "env" || src == "launcher"):
+			warnings = append(warnings, kv.label+" 当前生效 "+val+"（"+srcLabel(src)+"），控制台填值保存可覆盖。")
+		}
+	}
 	_, passSrc := e.consolePasswordSource()
 	if passSrc == "default" {
 		warnings = append(warnings, "控制台还在用内置默认密码，建议在下面改掉。")
@@ -2191,7 +2671,8 @@ func (e *engine) consoleState() map[string]any {
 	uptime := time.Since(started)
 	return map[string]any{
 		"uptime": fmt.Sprintf("%d 小时 %d 分", int(uptime.Hours()), int(uptime.Minutes())%60),
-		"mem_mb": rssMB(), "tunnel_up": snap.tunnelUp, "tunnel_host": snap.tunnelHost,
+		"mem_mb": rssMB(), "tunnel_up": snap.tunnelUp, "tunnel_registered": snap.tunnelRegistered, "tunnel_host": snap.tunnelHost,
+		"apply_seq": applySeq, "apply_status": applyStatus, "apply_msg": applyMsg,
 		"tunnel_locations": e.tunnelLocationsList(),
 		"node_names":       names, "detected_host": detected, "node_host_note": note,
 		"pass_source": passSource, "country": snap.country, "warnings": warnings,
@@ -2243,15 +2724,21 @@ func parseBoolSel(v string) *bool {
 	return nil
 }
 
+// validateSettings rejects invalid values the owner is
+// changing now. A field unchanged from the saved settings is
+// grandfathered: an old bad value (hand-edited file, older
+// version) must not lock every unrelated save, and runtime
+// layer-fallthrough already neutralises it. Clearing a field
+// is always allowed.
 func validateSettings(s, old settings, e *engine) string {
 	// HY2 bandwidth sides accept 0 = off (placeholder promise);
 	// ports and max_conn start at 1.
 	for _, kv := range []struct {
-		name, val string
-		min       int
-	}{{"隧道端口", s.ArgoPort, 1}, {"直连端口", s.NodePort, 1},
-		{"HY2客户端上行", s.HY2Up, 0}, {"HY2客户端下行", s.HY2Down, 0}, {"最大连接数", s.MaxConn, 1}} {
-		if kv.val == "" {
+		name, val, oldVal string
+		min               int
+	}{{"隧道端口", s.ArgoPort, old.ArgoPort, 1}, {"直连端口", s.NodePort, old.NodePort, 1},
+		{"HY2客户端上行", s.HY2Up, old.HY2Up, 0}, {"HY2客户端下行", s.HY2Down, old.HY2Down, 0}, {"最大连接数", s.MaxConn, old.MaxConn, 1}} {
+		if kv.val == "" || kv.val == kv.oldVal {
 			continue
 		}
 		n, err := strconv.Atoi(kv.val)
@@ -2259,7 +2746,7 @@ func validateSettings(s, old settings, e *engine) string {
 			return kv.name + " 必须是 " + strconv.Itoa(kv.min) + "-65535 的数字"
 		}
 	}
-	if s.ArgoPort != "" {
+	if s.ArgoPort != "" && s.ArgoPort != old.ArgoPort {
 		n, _ := strconv.Atoi(s.ArgoPort)
 		if n == e.port {
 			return "隧道端口不能和面板分配端口相同"
@@ -2269,13 +2756,12 @@ func validateSettings(s, old settings, e *engine) string {
 		}
 		// An explicit move onto an occupied port is rejected at
 		// save time, not discovered after the tunnel has been
-		// pointed at whatever else listens there. An unchanged
-		// value that startup already adjusted away from is fine.
-		if s.ArgoPort != old.ArgoPort && n != e.currentArgoPort() && !portFree(n) {
+		// pointed at whatever else listens there.
+		if n != e.currentArgoPort() && !portFree(n) {
 			return "隧道端口已被占用，换一个"
 		}
 	}
-	if s.NodeHost != "" {
+	if s.NodeHost != "" && s.NodeHost != old.NodeHost {
 		if cleanHostCandidate(s.NodeHost) == "" {
 			return "直连地址格式不对"
 		}
@@ -2283,7 +2769,7 @@ func validateSettings(s, old settings, e *engine) string {
 			return "直连地址不能是本机/内网地址，留空自动探测"
 		}
 	}
-	if s.SubPath != "" {
+	if s.SubPath != "" && s.SubPath != old.SubPath {
 		v := s.SubPath
 		if !strings.HasPrefix(v, "/") {
 			v = "/" + v
@@ -2293,26 +2779,26 @@ func validateSettings(s, old settings, e *engine) string {
 			return "订阅路径格式不对或与保留路径冲突"
 		}
 	}
-	if s.ArgoDomain != "" {
+	if s.ArgoDomain != "" && s.ArgoDomain != old.ArgoDomain {
 		if cleanHostCandidate(s.ArgoDomain) == "" ||
 			!strings.Contains(s.ArgoDomain, ".") ||
 			net.ParseIP(s.ArgoDomain) != nil {
 			return "固定隧道域名格式不对"
 		}
 	}
-	if s.SNI != "" && cleanHostCandidate(s.SNI) == "" {
+	if s.SNI != "" && s.SNI != old.SNI && cleanHostCandidate(s.SNI) == "" {
 		return "SNI 格式不对"
 	}
-	if s.DNS != "" && !strings.EqualFold(s.DNS, "system") && net.ParseIP(s.DNS) == nil {
+	if s.DNS != "" && s.DNS != old.DNS && !strings.EqualFold(s.DNS, "system") && net.ParseIP(s.DNS) == nil {
 		return "DNS 必须是 IP 地址，如 8.8.8.8，或填 system 用系统解析"
 	}
-	if s.TunnelProtocol != "" && s.TunnelProtocol != "http2" && s.TunnelProtocol != "quic" {
+	if s.TunnelProtocol != "" && s.TunnelProtocol != old.TunnelProtocol && s.TunnelProtocol != "http2" && s.TunnelProtocol != "quic" {
 		return "隧道协议只能填 http2 或 quic"
 	}
-	if s.FP != "" && !validFP(s.FP) {
+	if s.FP != "" && s.FP != old.FP && !validFP(s.FP) {
 		return "指纹 fp 不支持，填 chrome/firefox/safari 等"
 	}
-	if s.Preferred != "" {
+	if s.Preferred != "" && s.Preferred != old.Preferred {
 		fronts, bad := parsePreferredList(s.Preferred)
 		if bad > 0 {
 			return "优选地址第 " + strconv.Itoa(bad) + " 条格式不对，可填域名或域名:端口，端口须为 1-65535 的数字"
@@ -2321,7 +2807,7 @@ func validateSettings(s, old settings, e *engine) string {
 			return "优选入口最多填 8 条"
 		}
 	}
-	if s.Prefix != "" {
+	if s.Prefix != "" && s.Prefix != old.Prefix {
 		if len([]rune(s.Prefix)) > 32 ||
 			strings.ContainsAny(s.Prefix, " \t\r\n&#?/\\") {
 			return "节点名前缀不能含空格或特殊符号"
@@ -2332,15 +2818,15 @@ func validateSettings(s, old settings, e *engine) string {
 			}
 		}
 	}
-	if s.ChatID != "" && !validChatID(s.ChatID) {
+	if s.ChatID != "" && s.ChatID != old.ChatID && !validChatID(s.ChatID) {
 		return "Chat ID 格式不对，填数字 ID 或 @频道名"
 	}
-	if s.BotToken != "" &&
+	if s.BotToken != "" && s.BotToken != old.BotToken &&
 		(strings.ContainsAny(s.BotToken, " \t\r\n") || !strings.Contains(s.BotToken, ":")) {
 		return "Bot Token 格式不对"
 	}
-	if strings.ContainsAny(s.ArgoAuth, " \t\r\n") {
-		return "隧道密钥不能含空格"
+	if s.ArgoAuth != "" && s.ArgoAuth != old.ArgoAuth && !validArgoAuthValue(s.ArgoAuth) {
+		return "隧道密钥格式不对：填 token，或完整的 JSON 凭据"
 	}
 	return ""
 }
@@ -2390,9 +2876,16 @@ func (e *engine) reservedSubPath(v string) bool {
 // persist-first, respond, then apply in the background with
 // rollback on failure. The page never bounces, the session and
 // listeners survive every tier.
-func (e *engine) applySettings(old, next settings) {
+func (e *engine) applySettings(old, next settings, seq int64) {
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		if e.applySeq == seq && e.applyStatus == "applying" {
+			e.applyStatus, e.applyMsg = "ok", ""
+		}
+		e.mu.Unlock()
+	}()
 	// Snapshot the published direct endpoint so a failed core
 	// rebuild rolls it back too, not just the saved settings.
 	e.mu.Lock()
@@ -2440,7 +2933,7 @@ func (e *engine) applySettings(old, next settings) {
 			e.mu.Lock()
 			e.nodeHost, e.hostSource = "", ""
 			e.mu.Unlock()
-			go e.resolveEgress(gen)
+			spawn("egress", func() { e.resolveEgress(gen) })
 		}
 	}
 	if n, err := strconv.Atoi(next.NodePort); err == nil && n > 0 {
@@ -2462,6 +2955,12 @@ func (e *engine) applySettings(old, next settings) {
 	if coreChanged {
 		if err := e.rebuildCore(); err != nil {
 			logf("%s: settings apply failed, rolled back", currentLogPrefix())
+			e.mu.Lock()
+			if e.applySeq == seq {
+				e.applyStatus = "failed"
+				e.applyMsg = "保存已落盘但生效失败，已回滚到上一份配置；检查刚改的值后重试。"
+			}
+			e.mu.Unlock()
 			e.mu.Lock()
 			if e.saved == next {
 				e.saved = old
@@ -2485,10 +2984,9 @@ func (e *engine) applySettings(old, next settings) {
 		// gate holds the notice until the new form registers
 		// (or fires the direct-only form when now disabled).
 		e.mu.Lock()
-		e.tunnelUp, e.tunnelHost, e.tunnelDomain = false, "", ""
-		e.tunnelConnMask = nil
+		e.withdrawTunnelLocked()
+		e.tunnelHost, e.tunnelDomain = "", ""
 		e.tunnelEpoch++
-		e.clearTunnelLocationsLocked()
 		e.mu.Unlock()
 		e.publishNodes()
 		e.restartTunnel()
@@ -2504,10 +3002,8 @@ func (e *engine) restartTunnel() {
 	gen := e.tunnelRestartGen
 	// Show unregistered immediately; the supervisor round
 	// withdraws and republishes nodes as before.
-	e.tunnelUp = false
-	e.tunnelConnMask = nil
+	e.withdrawTunnelLocked()
 	e.tunnelCfgFP = ""
-	e.clearTunnelLocationsLocked()
 	e.mu.Unlock()
 	select {
 	case e.tunnelRestart <- gen:

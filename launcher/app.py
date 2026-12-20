@@ -154,8 +154,16 @@ _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # to the codec so both components always agree, even when the
 # panel starts the launcher from a different cwd.
 _DATA_DIR = os.environ.get("STATE_DIR") or _APP_DIR
-if not os.environ.get("STATE_DIR"):
-    os.environ["STATE_DIR"] = _DATA_DIR
+_DATA_DIR_FALLBACK = False
+try:
+    os.makedirs(_DATA_DIR, exist_ok=True)
+except OSError:
+    # A STATE_DIR that does not exist and cannot be created
+    # must not crash the launcher before it can say anything:
+    # fall back to the launcher directory and say so plainly.
+    _DATA_DIR = _APP_DIR
+    _DATA_DIR_FALLBACK = True
+os.environ["STATE_DIR"] = _DATA_DIR
 
 # ELF e_machine values we can name in a plain-language message.
 _ELF_MACHINES = {62: "x86_64", 183: "aarch64", 3: "x86", 40: "arm", 243: "riscv64"}
@@ -226,6 +234,11 @@ def _log_prefix():
         ["site", "web", "home", "portal", "www", "host"])
 
 
+if _DATA_DIR_FALLBACK:
+    print("%s: data directory unavailable, using launcher directory"
+          % _log_prefix(), flush=True)
+
+
 def _outbound_ua():
     # Plain tool-style agent, consistent with a Python HTTP
     # client's TLS fingerprint (no browser costume), with the
@@ -238,7 +251,7 @@ def _outbound_ua():
 
 
 _VARIANT_FILE_RE = re.compile(
-    r"^(lobby|launcher|profile|settings|geo|misc|cache)-([0-9a-f]{6})\.dat$")
+    r"^(lobby|launcher|profile|settings|geo|misc|cache|build)-([0-9a-f]{6})\.dat$")
 
 _suffix_cache = None
 
@@ -258,7 +271,7 @@ def _deployment_suffix():
         names = os.listdir(_DATA_DIR)
     except OSError:
         names = []
-    for base in ("lobby", "launcher", "profile", "settings", "cache"):
+    for base in ("lobby", "launcher", "profile", "settings", "cache", "build"):
         best = None
         for name in names:
             match = _VARIANT_FILE_RE.match(name)
@@ -348,6 +361,44 @@ def _check_codec_arch(path):
         )
 
 
+def _encode_blob(plain):
+    """Nonce-form blob, matching the codec's encodeBlobWidth."""
+    nonce = secrets.token_bytes(8)
+    mask = (1 << 64) - 1
+    state = (int.from_bytes(nonce, "big") ^ 0x9E3779B97F4A7C15) | 1
+    enc = bytearray(nonce)
+    for byte in plain:
+        state ^= state >> 12
+        state = (state ^ ((state << 25) & mask)) & mask
+        state ^= state >> 27
+        enc.append(byte ^ (((state * 2685821657736338717) & mask) >> 56))
+    width = _stable_pick("blobwidth", [52, 60, 64, 72, 76, 80, 88, 96])
+    pad = _stable_pick("blobpad", [0, 1, 2])
+    b64 = base64.b64encode(bytes(enc)).decode()
+    lines = [b64[i:i + width] for i in range(0, len(b64), width)]
+    return ("\n".join(lines) + "\n" + "\n" * pad).encode()
+
+
+def _decode_blob(raw):
+    """Inverse of _encode_blob (nonce form only; that is the
+    only form this launcher writes). Returns None on damage."""
+    try:
+        enc = base64.b64decode(b"".join(raw.split()))
+    except Exception:
+        return None
+    if len(enc) <= 8:
+        return None
+    mask = (1 << 64) - 1
+    state = (int.from_bytes(enc[:8], "big") ^ 0x9E3779B97F4A7C15) | 1
+    out = bytearray()
+    for byte in enc[8:]:
+        state ^= state >> 12
+        state = (state ^ ((state << 25) & mask)) & mask
+        state ^= state >> 27
+        out.append(byte ^ (((state * 2685821657736338717) & mask) >> 56))
+    return bytes(out)
+
+
 def _write_launcher_config():
     # The codec library snapshots the process environment at
     # start, so os.environ writes here would never reach it.
@@ -367,28 +418,7 @@ def _write_launcher_config():
             cfg[key] = value
     cfg = {k: v for k, v in cfg.items() if v != ""}
     plain = json.dumps(cfg).encode()
-    # Current blob format, matching the codec's encodeBlobWidth:
-    # an 8-byte random nonce in clear, keystream seeded by it.
-    # (The legacy fixed-keystream form is still read by the codec,
-    # but short payloads in that form can be mistaken for the
-    # nonce form, so the launcher no longer writes it.)
-    nonce = secrets.token_bytes(8)
-    mask = (1 << 64) - 1
-    state = (int.from_bytes(nonce, "big") ^ 0x9E3779B97F4A7C15) | 1
-    enc = bytearray(nonce)
-    for byte in plain:
-        state ^= state >> 12
-        state = (state ^ ((state << 25) & mask)) & mask
-        state ^= state >> 27
-        enc.append(byte ^ (((state * 2685821657736338717) & mask) >> 56))
-    # Per-deployment wrapping (line width / trailing blank
-    # lines); the reader ignores whitespace, so every
-    # generation reads every other.
-    width = _stable_pick("blobwidth", [52, 60, 64, 72, 76, 80, 88, 96])
-    pad = _stable_pick("blobpad", [0, 1, 2])
-    b64 = base64.b64encode(bytes(enc)).decode()
-    lines = [b64[i:i + width] for i in range(0, len(b64), width)]
-    body = ("\n".join(lines) + "\n" + "\n" * pad).encode()
+    body = _encode_blob(plain)
     suffix = _deployment_suffix()
     name = "lobby-%s.dat" % suffix
     path = os.path.join(_DATA_DIR, name)
@@ -434,7 +464,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121924
+_BUILD_VERSION = 2026121925
 
 
 def _parse_version(value):
@@ -448,19 +478,64 @@ def _parse_version(value):
     return None
 
 
-def _should_replace(manifest_version, have_usable_local):
-    """Replace with a newer build, or with the launcher's own
-    build when the local file differs from it (the caller has
-    already returned early on a sha256 match, so an equal version
-    here means an older or damaged local copy that the shelf
-    build repairs). No usable local copy (first install, wrong
-    arch, truncated, or a plain placeholder left by the runtime
-    self-replacement) always fetches; an unparseable or
-    older-than-launcher manifest never downgrades."""
-    if not have_usable_local:
-        return True
+def _should_replace(manifest_version, have_usable_local, floor=0):
+    """Monotonic replace rule. floor is the highest build this
+    deployment has verifiably seen (persisted across the
+    runtime self-replacement, when no usable local file
+    remains): a shelf rollback below the floor is refused even
+    with no usable local copy. With a usable local copy the
+    floor also covers the launcher's own build. A fresh
+    install (floor 0, no usable local) may still bootstrap
+    from an older shelf build; the mismatch is then reported
+    after load instead of bricking the first start."""
     version = _parse_version(manifest_version)
-    return version is not None and version >= _BUILD_VERSION
+    if version is None:
+        return not have_usable_local and not floor
+    if have_usable_local:
+        return version >= max(_BUILD_VERSION, floor or 0)
+    return version >= (floor or 0)
+
+
+# Highest-seen build floor, persisted beside the other data
+# files in the same encoded form. Recorded only for builds
+# verified by sha256 against the manifest or actually loaded
+# and reported by the codec itself, never for a manifest that
+# merely claimed a high version.
+def _seen_version_path():
+    return os.path.join(_DATA_DIR, "build-%s.dat" % _deployment_suffix())
+
+
+def _read_seen_version():
+    try:
+        with open(_seen_version_path(), "rb") as fh:
+            plain = _decode_blob(fh.read())
+        value = json.loads(plain).get("v")
+        return value if isinstance(value, int) and value > 0 else 0
+    except Exception:
+        return 0
+
+
+def _record_seen_version(version):
+    try:
+        version = int(version)
+    except (TypeError, ValueError):
+        return
+    if version <= _read_seen_version():
+        return
+    path = _seen_version_path()
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(_encode_blob(json.dumps({"v": version}).encode()))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 # The manifest URL is stored encoded so the literal does not sit
@@ -477,14 +552,65 @@ def _manifest_url():
     return base64.b64decode(_MANIFEST_B64).decode()
 
 
+_MAX_CODEC_SIZE = 64 << 20
+
+
 def _fetch(url, timeout, limit):
+    """Small response (manifest) with a total deadline, not
+    just a per-read socket timeout a slow drip can outlive."""
+    deadline = time.monotonic() + timeout
     req = urllib.request.Request(
         url, headers={"User-Agent": _outbound_ua()})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read(limit + 1)
-    if len(body) > limit:
-        raise ValueError("response too large")
-    return body
+        chunks, total = [], 0
+        while True:
+            if time.monotonic() > deadline:
+                raise ValueError("response too slow")
+            chunk = resp.read(16384)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError("response too large")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _fetch_to_file(url, total_timeout, want_size, tmp_path):
+    """Stream the codec download to disk in bounded chunks,
+    hashing as it lands: peak memory stays at one chunk
+    however large the package is (the whole-package-in-RAM
+    form could OOM a 128MB panel before verification even
+    started). Total deadline plus exact size cap; returns the
+    sha256 hex of what landed."""
+    deadline = time.monotonic() + total_timeout
+    req = urllib.request.Request(
+        url, headers={"User-Agent": _outbound_ua()})
+    digest = hashlib.sha256()
+    total = 0
+    with urllib.request.urlopen(
+            req, timeout=min(30.0, total_timeout)) as resp:
+        declared = resp.headers.get("Content-Length")
+        if declared is not None and int(declared) != want_size:
+            raise ValueError("download size mismatch")
+        read_chunk = getattr(resp, "read1", resp.read)
+        with open(tmp_path, "wb") as fh:
+            while True:
+                if time.monotonic() > deadline:
+                    raise ValueError("download too slow")
+                chunk = read_chunk(256 << 10)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > want_size:
+                    raise ValueError("download too large")
+                digest.update(chunk)
+                fh.write(chunk)
+            fh.flush()
+            os.fsync(fh.fileno())
+    if total != want_size:
+        raise ValueError("download size mismatch")
+    return digest.hexdigest()
 
 
 def _fetch_manifest(timeout, attempts):
@@ -603,37 +729,46 @@ def _update_codec(local_path):
         entry = manifest["files"][arch]
         name = entry["file"]
         want_sha = entry["sha256"].lower()
-        want_size = int(entry["size"])
-        if name != "libjpeg-%s.so" % arch or len(want_sha) != 64:
+        want_size = entry["size"]
+        if (name != "libjpeg-%s.so" % arch or len(want_sha) != 64
+                or any(c not in "0123456789abcdef" for c in want_sha)
+                or isinstance(want_size, bool)
+                or not isinstance(want_size, int)
+                or not 0 < want_size <= _MAX_CODEC_SIZE):
             raise ValueError("manifest entry mismatch")
     except Exception:
         return fallback()
+    manifest_version = _parse_version(manifest.get("version"))
     if have_local:
         try:
             if (os.path.getsize(local_path) == want_size
                     and _sha256_file(local_path) == want_sha):
+                if manifest_version:
+                    _record_seen_version(manifest_version)
                 return local_path  # already current
         except OSError:
             pass
-        if not _should_replace(manifest.get("version"), usable):
-            return local_path  # shelf build is not newer: keep local
+    if not _should_replace(manifest.get("version"), usable,
+                            _read_seen_version()):
+        # Shelf build would downgrade this deployment: keep a
+        # usable local copy, refuse a placeholder bootstrap.
+        return fallback()
     base = _manifest_url().rsplit("/", 1)[0]
     target = os.path.join(_APP_DIR, "libjpeg.so")
     tmp = "%s.tmp-%d" % (target, os.getpid())
     try:
-        body = _fetch(base + "/" + name, max(timeout, 30.0), want_size)
-        if len(body) != want_size or hashlib.sha256(body).hexdigest() != want_sha:
+        got_sha = _fetch_to_file(base + "/" + name,
+                                  max(timeout, 120.0), want_size, tmp)
+        if got_sha != want_sha:
             raise ValueError("download integrity check failed")
-        with open(tmp, "wb") as fh:
-            fh.write(body)
-            fh.flush()
-            os.fsync(fh.fileno())
         os.chmod(tmp, 0o644)
         if not _arch_matches(tmp):
             raise ValueError("downloaded codec architecture mismatch")
         if not _is_our_codec(tmp):
             raise ValueError("downloaded file is not the service codec")
         os.replace(tmp, target)
+        if manifest_version:
+            _record_seen_version(manifest_version)
         print("%s: codec library updated" % _log_prefix(), flush=True)
         return target
     except Exception:
@@ -693,6 +828,18 @@ _codec.jpeg_status.restype = ctypes.c_char_p
 
 if _codec.jpeg_start() != 0:
     raise SystemExit("%s: failed to start" % _log_prefix())
+try:
+    _running = json.loads(_codec.jpeg_status().decode())
+    _running_version = _parse_version(_running.get("build_version"))
+    if _running_version:
+        _record_seen_version(_running_version)
+        if _running_version != _BUILD_VERSION:
+            print("%s: codec library build %d does not match "
+                  "launcher build %d; upload matching files together"
+                  % (_log_prefix(), _running_version, _BUILD_VERSION),
+                  flush=True)
+except Exception:
+    pass
 
 # Keep panel logs tidy: one plain sentence, printed only when
 # the state changes (plus a jittered heartbeat, roughly

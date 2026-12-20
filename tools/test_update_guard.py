@@ -1,16 +1,31 @@
 #!/usr/bin/env python3
-"""Downgrade-guard truth table, exercised against the real
-functions extracted from app.py (importing app.py would start
-the service, so the pure helpers are lifted out by AST)."""
+"""Update-guard + publish-monotonic + streaming-download tests,
+exercised against the real functions extracted from app.py
+(importing app.py would start the service, so the pure helpers
+are lifted out by AST) and the real tools modules."""
 import ast
+import base64
+import hashlib
+import http.server
+import importlib.util
+import json
 import os
+import secrets
 import sys
+import tempfile
+import threading
+import time
+import tracemalloc
+import urllib.request
 
-SRC = os.path.join(os.path.dirname(__file__), "..", "launcher", "app.py")
-WANT = {"_parse_version", "_should_replace"}
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(HERE, "..", "launcher", "app.py")
+WANT = {"_parse_version", "_should_replace", "_encode_blob",
+        "_decode_blob", "_seen_version_path", "_read_seen_version",
+        "_record_seen_version", "_fetch_to_file"}
 
 
-def load():
+def load(data_dir):
     tree = ast.parse(open(SRC).read())
     keep, version = [], None
     for node in tree.body:
@@ -20,34 +35,145 @@ def load():
                 node.targets[0], "id", "") == "_BUILD_VERSION":
             version = ast.literal_eval(node.value)
     assert version and len(keep) == len(WANT), "guard helpers not found"
-    ns = {"_BUILD_VERSION": version}
+    ns = {
+        "_BUILD_VERSION": version,
+        "_DATA_DIR": data_dir,
+        "_stable_pick": lambda domain, options: options[0],
+        "_deployment_suffix": lambda: "abc123",
+        "_outbound_ua": lambda: "test/1.0",
+        "base64": base64, "hashlib": hashlib, "json": json,
+        "os": os, "secrets": secrets, "time": time,
+        "urllib": urllib,
+    }
     exec(compile(ast.Module(body=keep, type_ignores=[]), SRC, "exec"), ns)
-    return version, ns["_parse_version"], ns["_should_replace"]
+    return version, ns
+
+
+def load_tool(name):
+    spec = importlib.util.spec_from_file_location(
+        name, os.path.join(HERE, name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def main():
-    local, parse, should = load()
-    cases = [
-        # (manifest_version, have_usable_local, expected)
-        (local + 1, True, True),          # strictly newer replaces
-        (str(local + 1), True, True),     # digit string form
-        (local, True, True),              # equal repairs a differing local file (sha match returns earlier)
-        (local - 1, True, False),         # older never downgrades
-        ("20261218-cat-round1", True, False),  # legacy format: no
-        (None, True, False),              # missing: no
-        ("", True, False),
-        (True, True, False),              # bool is not a version
-        (-5, True, False),
-        (local - 1, False, True),         # no usable local: fetch
-        (None, False, True),              # bootstrap always fetches
-        (local + 1, False, True),
-    ]
-    for mv, usable, want in cases:
-        got = should(mv, usable)
-        assert got is want, (mv, usable, got, want)
-    assert parse(local) == local and parse(str(local)) == local
-    assert parse("  %d " % local) == local
-    assert parse("20261218x") is None and parse(1.5) is None
+    with tempfile.TemporaryDirectory() as data_dir:
+        local, ns = load(data_dir)
+        parse, should = ns["_parse_version"], ns["_should_replace"]
+        cases = [
+            # (manifest_version, have_usable_local, floor, expected)
+            (local + 1, True, 0, True),       # strictly newer replaces
+            (str(local + 1), True, 0, True),  # digit string form
+            (local, True, 0, True),           # equal repairs differing local
+            (local - 1, True, 0, False),      # older never downgrades
+            ("20261218-cat-round1", True, 0, False),
+            (None, True, 0, False),
+            ("", True, 0, False),
+            (True, True, 0, False),           # bool is not a version
+            (-5, True, 0, False),
+            (local - 1, False, 0, True),      # fresh bootstrap may fetch older
+            (None, False, 0, True),           # bootstrap always fetches
+            (local + 1, False, 0, True),
+            # Persisted floor (disarm placeholder, no usable local):
+            (local - 1, False, local, False),  # shelf rollback refused
+            (local, False, local, True),       # same build re-fetch ok
+            (local + 5, False, local, True),
+            (None, False, local, False),       # unparseable vs floor: refuse
+            # Usable local newer than shelf (launcher older):
+            (local + 1, True, local + 10, False),
+            (local + 10, True, local + 10, True),
+        ]
+        for mv, usable, floor, want in cases:
+            got = should(mv, usable, floor)
+            assert got is want, (mv, usable, floor, got, want)
+        assert parse(local) == local and parse(str(local)) == local
+        assert parse("  %d " % local) == local
+        assert parse("20261218x") is None and parse(1.5) is None
+
+        # Seen-version floor persists and only rises.
+        assert ns["_read_seen_version"]() == 0
+        ns["_record_seen_version"](local)
+        assert ns["_read_seen_version"]() == local
+        ns["_record_seen_version"](local - 5)
+        assert ns["_read_seen_version"]() == local
+        ns["_record_seen_version"](local + 2)
+        assert ns["_read_seen_version"]() == local + 2
+
+        # Streaming download: bounded memory, exact size, hash.
+        payload = os.urandom(8 << 20)
+        want_sha = hashlib.sha256(payload).hexdigest()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = payload if self.path == "/pkg" else payload + b"x"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        tmp = os.path.join(data_dir, "dl.tmp")
+        tracemalloc.start()
+        got_sha = ns["_fetch_to_file"](base + "/pkg", 30, len(payload), tmp)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert got_sha == want_sha
+        assert os.path.getsize(tmp) == len(payload)
+        assert peak < 2 << 20, "streaming peak %.2f MiB" % (peak / 1048576)
+        print("streaming download peak %.2f MiB for 8 MiB payload"
+              % (peak / 1048576))
+        # Oversize body aborts instead of landing.
+        try:
+            ns["_fetch_to_file"](base + "/big", 30, len(payload), tmp)
+            raise AssertionError("oversize download accepted")
+        except Exception:
+            pass
+        server.shutdown()
+
+    # Publish monotonic gate helpers.
+    pub = load_tool("publish_shelf")
+    with tempfile.TemporaryDirectory() as d:
+        for name, value, want in [
+                ("a.json", {"version": 2026121925}, 2026121925),
+                ("b.json", {"version": "2026121925"}, 2026121925),
+                ("c.json", {"version": True}, None),
+                ("d.json", {}, None)]:
+            path = os.path.join(d, name)
+            with open(path, "w") as fh:
+                json.dump(value, fh)
+            assert pub.manifest_version(path) == want, name
+        assert pub.manifest_version(os.path.join(d, "missing.json")) is None
+
+    # make_manifest refuses arch-swapped / non-ELF inputs.
+    mm = load_tool("make_manifest")
+    with tempfile.TemporaryDirectory() as d:
+        def fake_elf(machine, size=200 << 10):
+            head = bytearray(64)
+            head[:4] = b"\x7fELF"
+            head[4], head[5] = 2, 1
+            head[18:20] = machine.to_bytes(2, "little")
+            path = os.path.join(d, "f%d.so" % machine)
+            with open(path, "wb") as fh:
+                fh.write(bytes(head) + b"\0" * (size - 64))
+            return path
+
+        x86, arm = fake_elf(62), fake_elf(183)
+        assert mm.entry(x86, "libjpeg-x86_64.so", "x86_64")["size"] > 0
+        for path, arch in [(arm, "x86_64"), (x86, "aarch64")]:
+            try:
+                mm.entry(path, "x.so", arch)
+                raise AssertionError("arch swap accepted")
+            except SystemExit:
+                pass
     print("update guard ok (local build %d, %d cases)" % (local, len(cases)))
 
 

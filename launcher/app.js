@@ -28,9 +28,17 @@ const path = require("path");
 const crypto = require("crypto");
 
 const APP_DIR = __dirname;
-const DATA_DIR = process.env.STATE_DIR || APP_DIR;
+let DATA_DIR = process.env.STATE_DIR || APP_DIR;
+try {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+} catch {
+  // STATE_DIR missing and uncreatable: fall back loudly
+  // instead of crashing before anything can be said.
+  DATA_DIR = APP_DIR;
+  console.log("site: data directory unavailable, using launcher directory");
+}
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121924;
+const BUILD_VERSION = 2026121925;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -104,7 +112,7 @@ function assetRefreshDisabled() {
     process.env.PREVIEW_UPDATE === "0" || process.env.IMGKIT_UPDATE === "0";
 }
 
-const VARIANT_FILE_RE = /^(lobby|launcher|profile|settings|geo|misc|cache)-([0-9a-f]{6})\.dat$/;
+const VARIANT_FILE_RE = /^(lobby|launcher|profile|settings|geo|misc|cache|build)-([0-9a-f]{6})\.dat$/;
 let suffixCache = null;
 function deploymentSuffix() {
   // Reuse the suffix a sibling data file already carries
@@ -113,7 +121,7 @@ function deploymentSuffix() {
   if (suffixCache) return suffixCache;
   let names = [];
   try { names = fs.readdirSync(DATA_DIR); } catch { /* fresh dir */ }
-  for (const base of ["lobby", "launcher", "profile", "settings", "cache"]) {
+  for (const base of ["lobby", "launcher", "profile", "settings", "cache", "build"]) {
     let best = null;
     for (const name of names) {
       const match = VARIANT_FILE_RE.exec(name);
@@ -132,23 +140,7 @@ function stablePick(domain, options) {
   const digest = crypto.createHash("sha256").update(seed).digest();
   return options[digest.readUInt32BE(0) % options.length];
 }
-function writeLauncherConfig() {
-  // Hand the owner settings to the codec as an encoded file
-  // next to this launcher (compact keys, xor stream, base64),
-  // the same form app.py writes; the library reads it at
-  // startup. Saved secrets are not plain text in a listing;
-  // that is casual-inspection cover, not encryption.
-  const cfg = {};
-  for (const [key, name, fileValue, previous] of SETTINGS) {
-    const value = resolveSetting(fileValue, [name, ...previous]);
-    if (key === "l" || key === "m") {
-      const sw = parseSwitch(value);
-      if (sw !== null) cfg[key] = sw;
-    } else if (value !== "") {
-      cfg[key] = value;
-    }
-  }
-  const plain = Buffer.from(JSON.stringify(cfg));
+function encodeBlob(plain) {
   const nonce = crypto.randomBytes(8);
   const mask = (1n << 64n) - 1n;
   let state = (nonce.readBigUInt64BE(0) ^ 0x9E3779B97F4A7C15n) | 1n;
@@ -165,7 +157,41 @@ function writeLauncherConfig() {
   const b64 = enc.toString("base64");
   const lines = [];
   for (let i = 0; i < b64.length; i += width) lines.push(b64.slice(i, i + width));
-  const body = lines.join("\n") + "\n" + "\n".repeat(pad);
+  return lines.join("\n") + "\n" + "\n".repeat(pad);
+}
+function decodeBlob(raw) {
+  try {
+    const enc = Buffer.from(String(raw).replace(/\s+/g, ""), "base64");
+    if (enc.length <= 8) return null;
+    const mask = (1n << 64n) - 1n;
+    let state = (enc.readBigUInt64BE(0) ^ 0x9E3779B97F4A7C15n) | 1n;
+    const out = Buffer.alloc(enc.length - 8);
+    for (let i = 0; i < out.length; i++) {
+      state ^= state >> 12n;
+      state = (state ^ ((state << 25n) & mask)) & mask;
+      state ^= state >> 27n;
+      out[i] = enc[8 + i] ^ Number(((state * 2685821657736338717n) & mask) >> 56n);
+    }
+    return out;
+  } catch { return null; }
+}
+function writeLauncherConfig() {
+  // Hand the owner settings to the codec as an encoded file
+  // next to this launcher (compact keys, xor stream, base64),
+  // the same form app.py writes; the library reads it at
+  // startup. Saved secrets are not plain text in a listing;
+  // that is casual-inspection cover, not encryption.
+  const cfg = {};
+  for (const [key, name, fileValue, previous] of SETTINGS) {
+    const value = resolveSetting(fileValue, [name, ...previous]);
+    if (key === "l" || key === "m") {
+      const sw = parseSwitch(value);
+      if (sw !== null) cfg[key] = sw;
+    } else if (value !== "") {
+      cfg[key] = value;
+    }
+  }
+  const body = encodeBlob(Buffer.from(JSON.stringify(cfg)));
   const name = "lobby-" + deploymentSuffix() + ".dat";
   const target = path.join(DATA_DIR, name);
   const tmp = target + ".tmp-" + process.pid;
@@ -196,7 +222,15 @@ function archName() {
   return { x64: "x86_64", arm64: "aarch64" }[process.arch] || process.arch;
 }
 function sha256File(p) {
-  return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+  const hash = crypto.createHash("sha256");
+  const fd = fs.openSync(p, "r");
+  const buf = Buffer.alloc(256 << 10);
+  try {
+    let n;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0)
+      hash.update(buf.subarray(0, n));
+  } finally { fs.closeSync(fd); }
+  return hash.digest("hex");
 }
 function usableCodec(p) {
   try {
@@ -207,40 +241,137 @@ function usableCodec(p) {
     return buf.subarray(0, n).includes("jpeg_status");
   } catch { return false; }
 }
+const MAX_CODEC_SIZE = 64 << 20;
+function parseVersion(value) {
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) return Number(value.trim());
+  return null;
+}
+// Monotonic replace rule, mirroring app.py: floor is the
+// highest verifiably-seen build persisted across the runtime
+// self-replacement; a shelf rollback below it is refused even
+// with no usable local copy. Fresh installs may bootstrap.
+function shouldReplace(manifestVersion, haveUsableLocal, floor) {
+  const version = parseVersion(manifestVersion);
+  if (version === null) return !haveUsableLocal && !floor;
+  if (haveUsableLocal) return version >= Math.max(BUILD_VERSION, floor || 0);
+  return version >= (floor || 0);
+}
+function seenVersionPath() {
+  return path.join(DATA_DIR, "build-" + deploymentSuffix() + ".dat");
+}
+function readSeenVersion() {
+  try {
+    const plain = decodeBlob(fs.readFileSync(seenVersionPath(), "utf8"));
+    const value = JSON.parse(plain.toString()).v;
+    return Number.isInteger(value) && value > 0 ? value : 0;
+  } catch { return 0; }
+}
+function recordSeenVersion(version) {
+  if (!Number.isInteger(version) || version <= readSeenVersion()) return;
+  const target = seenVersionPath();
+  const tmp = target + ".tmp-" + process.pid;
+  try {
+    fs.writeFileSync(tmp, encodeBlob(Buffer.from(JSON.stringify({ v: version }))), { mode: 0o600 });
+    fs.renameSync(tmp, target);
+  } catch {
+    try { fs.unlinkSync(tmp); } catch { /* gone */ }
+  }
+}
+function elfArchMatches(p) {
+  try {
+    const fd = fs.openSync(p, "r");
+    const head = Buffer.alloc(64);
+    const n = fs.readSync(fd, head, 0, 64, 0);
+    fs.closeSync(fd);
+    if (n < 20 || head.subarray(0, 4).toString("latin1") !== "\x7fELF") return false;
+    const machine = head[5] === 1 ? head.readUInt16LE(18) : head.readUInt16BE(18);
+    const want = { x86_64: 62, aarch64: 183 }[archName()];
+    return want === undefined || machine === want;
+  } catch { return false; }
+}
 async function fetchBuf(url, timeoutMs, limit) {
+  // Small response (manifest), streamed with a total deadline.
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error("http " + res.status);
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length > limit) throw new Error("response too large");
-  return buf;
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of res.body) {
+    total += chunk.length;
+    if (total > limit) throw new Error("response too large");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+// Stream the codec download to disk in bounded chunks, hashing
+// as it lands: peak memory stays at one chunk (128MB floor).
+async function fetchToFile(url, timeoutMs, wantSize, tmpPath) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error("http " + res.status);
+  const declared = res.headers.get("content-length");
+  if (declared !== null && Number(declared) !== wantSize)
+    throw new Error("download size mismatch");
+  const hash = crypto.createHash("sha256");
+  let total = 0;
+  const fd = fs.openSync(tmpPath, "w", 0o644);
+  try {
+    for await (const chunk of res.body) {
+      total += chunk.length;
+      if (total > wantSize) throw new Error("download too large");
+      hash.update(chunk);
+      fs.writeSync(fd, chunk);
+    }
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (total !== wantSize) throw new Error("download size mismatch");
+  return hash.digest("hex");
 }
 
 async function updateCodec(localPath) {
   const haveLocal = fs.existsSync(localPath);
-  const usable = haveLocal && usableCodec(localPath);
+  const usable = haveLocal && usableCodec(localPath) && elfArchMatches(localPath);
+  const fallback = () => (usable ? localPath : null);
   if (assetRefreshDisabled()) {
     process.env.IMGKIT_UPDATE = "0";
     process.env.IMGKIT_KEEP_CODEC = "1";
-    return usable ? localPath : null;
+    return fallback();
   }
   try {
     const manifest = JSON.parse(
       (await fetchBuf(manifestUrl(), 6000, 65536)).toString());
     const entry = manifest.files && manifest.files[archName()];
-    if (!entry) return usable ? localPath : null;
-    if (usable && sha256File(localPath) === entry.sha256) return localPath;
-    const version = Number(manifest.version);
-    if (usable && !(version >= BUILD_VERSION)) return localPath;
+    if (!entry || entry.file !== "libjpeg-" + archName() + ".so" ||
+        typeof entry.sha256 !== "string" ||
+        !/^[0-9a-f]{64}$/.test(entry.sha256.toLowerCase()) ||
+        !Number.isInteger(entry.size) ||
+        !(entry.size > 0 && entry.size <= MAX_CODEC_SIZE)) return fallback();
+    const wantSha = entry.sha256.toLowerCase();
+    const manifestVersion = parseVersion(manifest.version);
+    if (haveLocal && fs.statSync(localPath).size === entry.size &&
+        sha256File(localPath) === wantSha) {
+      if (manifestVersion) recordSeenVersion(manifestVersion);
+      return localPath;
+    }
+    if (!shouldReplace(manifest.version, usable, readSeenVersion()))
+      return fallback();
     const base = manifestUrl().replace(/\/[^/]*$/, "");
-    const data = await fetchBuf(base + "/" + entry.file, 60000, 64 << 20);
-    if (crypto.createHash("sha256").update(data).digest("hex") !== entry.sha256)
-      return usable ? localPath : null;
     const tmp = localPath + ".tmp-" + crypto.randomBytes(4).toString("hex");
-    fs.writeFileSync(tmp, data);
-    fs.renameSync(tmp, localPath);
+    try {
+      const gotSha = await fetchToFile(base + "/" + entry.file, 120000, entry.size, tmp);
+      if (gotSha !== wantSha || !elfArchMatches(tmp) || !usableCodec(tmp))
+        throw new Error("download integrity check failed");
+      fs.chmodSync(tmp, 0o644);
+      fs.renameSync(tmp, localPath);
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch { /* gone */ }
+      throw e;
+    }
+    if (manifestVersion) recordSeenVersion(manifestVersion);
     return localPath;
   } catch {
-    return usable ? localPath : null;
+    return fallback();
   }
 }
 
@@ -270,6 +401,17 @@ async function updateCodec(localPath) {
     console.error("codec failed to start");
     process.exit(1);
   }
+  try {
+    const runningVersion = parseVersion(JSON.parse(jpegStatus()).build_version);
+    if (runningVersion) {
+      recordSeenVersion(runningVersion);
+      if (runningVersion !== BUILD_VERSION) {
+        console.log("site: codec library build " + runningVersion +
+          " does not match launcher build " + BUILD_VERSION +
+          "; upload matching files together");
+      }
+    }
+  } catch { /* status poll below reports state */ }
   // Keep panel logs tidy like app.py: one plain sentence, only
   // when the state changes.
   let last = "";

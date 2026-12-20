@@ -172,8 +172,8 @@ func TestSettingsResolutionAndTGCreds(t *testing.T) {
 	if tok, chat := e.tgCreds(); tok != "" || chat != "" {
 		t.Fatal("half pair must disable")
 	}
-	e.saved = settings{BotToken: "t", ChatID: "c"}
-	if tok, chat := e.tgCreds(); tok != "t" || chat != "c" {
+	e.saved = settings{BotToken: "123:t", ChatID: "456"}
+	if tok, chat := e.tgCreds(); tok != "123:t" || chat != "456" {
 		t.Fatal("explicit pair must resolve")
 	}
 	// Cleared tombstone: no default resurrection.
@@ -360,6 +360,7 @@ func TestHalfPairNoteAndProbeDefault(t *testing.T) {
 	if e.halfPairNote() != "" {
 		t.Fatal("complete pair must not warn")
 	}
+	e.saved.TunnelProbe = nil // fixture defaults it off
 	if !e.tunnelProbeOn() {
 		t.Fatal("probe must default on")
 	}

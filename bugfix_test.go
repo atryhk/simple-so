@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -348,7 +350,7 @@ func (c *tgCapture) waitCount(t *testing.T, want int) {
 
 func tgEngine() *engine {
 	e := testEngine()
-	e.saved = settings{BotToken: "test-bot", ChatID: "test-chat"}
+	e.saved.BotToken, e.saved.ChatID = "123:test-bot", "456"
 	e.tunnelRestart = make(chan uint64, 1)
 	return e
 }
@@ -1635,4 +1637,450 @@ func TestConnIndexMaskNoFlap(t *testing.T) {
 	if up {
 		t.Fatal("last connIndex dropping did not mark down")
 	}
+}
+
+// ---------- 2026121925 batch ----------
+
+func TestGuardedRecoversPanic(t *testing.T) {
+	ran := false
+	guarded("test", func() { panic("boom") })
+	guarded("test", func() { ran = true })
+	if !ran {
+		t.Fatal("guarded must keep running after a recovered panic")
+	}
+	// supervise restarts a panicking loop until quit.
+	e := &engine{quit: make(chan struct{})}
+	var calls atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		e.supervise("test-loop", func() {
+			if calls.Add(1) == 1 {
+				panic("first round")
+			}
+			<-e.quit
+		})
+		close(done)
+	}()
+	deadline := time.Now().Add(8 * time.Second)
+	for calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	close(e.quit)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("supervise did not stop on quit")
+	}
+	if calls.Load() < 2 {
+		t.Fatal("supervise did not restart after panic")
+	}
+}
+
+func TestReadBoundedLineFlood(t *testing.T) {
+	br := bufio.NewReaderSize(strings.NewReader(
+		strings.Repeat("x", 1<<20)+"\nnext\n"), 4096)
+	line, err := readBoundedLine(br, 1024)
+	if err != nil || len(line) != 1024 {
+		t.Fatalf("bounded line len=%d err=%v", len(line), err)
+	}
+	line, err = readBoundedLine(br, 1024)
+	if err != nil || line != "next\n" {
+		t.Fatalf("line after flood = %q err=%v", line, err)
+	}
+}
+
+func TestTunnelPublishRequiresVerify(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	old := tunnelProbeFn
+	defer func() { tunnelProbeFn = old }()
+	probeOK := atomic.Bool{}
+	tunnelProbeFn = func(string) bool { return probeOK.Load() }
+	e := testEngine()
+	e.saved.TunnelProbe = nil // production default: probe on
+	e.tunnelUp, e.tunnelVerified, e.tunnelHost, e.tunnelDomain = false, false, "", ""
+	e.handleTunnelLogLine("INF |  https://" + testHost + "  |")
+	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=0")
+	// Registered but data plane unconfirmed: no tunnel nodes.
+	if snap := e.snapshot(); snap.tunnelUp || !snap.tunnelRegistered {
+		t.Fatalf("unverified snapshot up=%v registered=%v", snap.tunnelUp, snap.tunnelRegistered)
+	}
+	if n := len(e.nodes()); n != 2 {
+		t.Fatalf("unverified nodes = %d, want 2 direct only", n)
+	}
+	// Data plane answers: verify publishes the trio.
+	probeOK.Store(true)
+	e.mu.Lock()
+	host, epoch := e.tunnelHost, e.tunnelEpoch
+	e.mu.Unlock()
+	e.verifyTunnel(host, epoch)
+	if n := len(e.nodes()); n != 5 {
+		t.Fatalf("verified nodes = %d, want 5", n)
+	}
+}
+
+func TestTunnelConnCountingAnonymous(t *testing.T) {
+	e := &engine{st: &state{}, quit: make(chan struct{})}
+	e.saved.TunnelProbe = func() *bool { f := false; return &f }()
+	e.handleTunnelLogLine("INF Registered tunnel connection")
+	e.handleTunnelLogLine("INF Registered tunnel connection")
+	e.handleTunnelLogLine("ERR Connection terminated")
+	e.mu.Lock()
+	up := e.tunnelUp
+	e.mu.Unlock()
+	if !up {
+		t.Fatal("one anonymous death flapped tunnel down")
+	}
+	e.handleTunnelLogLine("ERR Connection terminated")
+	e.mu.Lock()
+	up = e.tunnelUp
+	e.mu.Unlock()
+	if up {
+		t.Fatal("anonymous all-down did not withdraw")
+	}
+	// Indexed registrations drained by unindexed deaths.
+	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=0")
+	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=1")
+	e.handleTunnelLogLine("ERR Connection terminated")
+	e.mu.Lock()
+	up = e.tunnelUp
+	e.mu.Unlock()
+	if !up {
+		t.Fatal("one unindexed death among two indexed flapped down")
+	}
+	e.handleTunnelLogLine("ERR Connection terminated")
+	e.mu.Lock()
+	up = e.tunnelUp
+	e.mu.Unlock()
+	if up {
+		t.Fatal("unindexed all-down masked by mask (old bug)")
+	}
+	// Dial failures never drain a live count.
+	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=0")
+	e.handleTunnelLogLine("ERR Unable to establish connection")
+	e.mu.Lock()
+	up = e.tunnelUp
+	e.mu.Unlock()
+	if !up {
+		t.Fatal("dial failure drained live connection")
+	}
+}
+
+func TestCfgInvalidFallsThrough(t *testing.T) {
+	t.Setenv("DNS_SERVER", "9.9.9.9")
+	t.Setenv("HY2_UP_MBPS", "")
+	e := testEngine()
+	e.saved.DNS = "bogus-dns"
+	e.launcher.DNS = "8.8.8.8"
+	if v, src := cfgSource(e.saved, e.launcher, "dns"); v != "8.8.8.8" || src != "launcher" {
+		t.Fatalf("invalid saved DNS masked launcher: %q %q", v, src)
+	}
+	e.launcher.DNS = "also-bogus"
+	if v := e.cfg("dns"); v != "9.9.9.9" {
+		t.Fatalf("invalid saved+launcher DNS masked env: %q", v)
+	}
+	// Tombstone: cleared saved DNS returns to default, env
+	// does not resurrect.
+	e.saved.DNS, e.saved.DNSCleared = "", true
+	if v, src := cfgSource(e.saved, e.launcher, "dns"); v != defaultDNS || src != "default" {
+		t.Fatalf("tombstoned DNS = %q %q, want default", v, src)
+	}
+	// Invalid HY2 bandwidth falls through instead of becoming
+	// 0/BBR silently.
+	e.saved.HY2Up, e.launcher.HY2Up = "abc", "30"
+	e.saved.HY2Down = "-5"
+	eff := e.effective()
+	if eff.HY2ClientUp != 30 || eff.HY2ClientDown != defaultHY2Down {
+		t.Fatalf("HY2 fallthrough up=%d down=%d", eff.HY2ClientUp, eff.HY2ClientDown)
+	}
+	e.saved.HY2Up, e.saved.HY2UpCleared, e.launcher.HY2Up = "", true, "30"
+	if v := e.cfg("hy2_up"); v != "50" {
+		t.Fatalf("tombstoned HY2 up = %q, want default 50", v)
+	}
+}
+
+func TestStateMACGenBackupRecovery(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	t.Setenv("UUID", "")
+	st1, err := loadState("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st1.Gen <= 0 {
+		t.Fatal("fresh state must carry a generation")
+	}
+	path := variantPath(t, dir, "cache", "dat")
+	if _, err := os.Stat(path + ".prev"); err != nil {
+		t.Fatalf("known-good backup missing: %v", err)
+	}
+	// Corrupt the main file: MAC/decode failure recovers the
+	// same identity from .prev, damaged bytes preserved.
+	raw, _ := os.ReadFile(path)
+	for i := range raw {
+		raw[i] ^= 0xff
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := loadState("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.UUID != st1.UUID || st2.PrivateKey != st1.PrivateKey {
+		t.Fatal("corrupt main did not recover identity from backup")
+	}
+	if got := badVariantFiles(t, dir); len(got) == 0 {
+		t.Fatal("corrupt main not preserved as evidence")
+	}
+	if st2.Gen <= st1.Gen {
+		t.Fatalf("generation did not advance: %d -> %d", st1.Gen, st2.Gen)
+	}
+	// Tampered-but-decodable identity (MAC mismatch) is also
+	// rejected in favour of the backup.
+	st2.UUID = "22222222-3333-4444-8555-666666666666"
+	raw, _ = json.Marshal(st2) // Marshal recomputes MAC; hand-edit after
+	var m map[string]string
+	_ = json.Unmarshal(raw, &m)
+	m["a"] = "33333333-4444-4555-8666-777777777777"
+	raw, _ = json.Marshal(m)
+	if err := os.WriteFile(path, encodeBlob(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st3, err := loadState("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st3.UUID != st1.UUID {
+		t.Fatalf("MAC-tampered identity accepted: %s", st3.UUID)
+	}
+}
+
+func TestSettingsMACRejectsTamper(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	if err := savePrefs(settings{ConsolePass: "secret-123"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadSettingsFile(prefsFileName); got.ConsolePass != "secret-123" {
+		t.Fatalf("saved prefs did not round-trip: %+v", got)
+	}
+	path := variantPath(t, dir, settingsBase, "dat")
+	raw, _ := os.ReadFile(path)
+	plain, err := decodeBlob(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	_ = json.Unmarshal(plain, &m)
+	m["k"] = "attacker-pass"
+	plain, _ = json.Marshal(m)
+	if err := os.WriteFile(path, encodeBlob(plain), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadSettingsFile(prefsFileName); got.ConsolePass != "" {
+		t.Fatalf("tampered settings accepted: %+v", got)
+	}
+	if got := badVariantFiles(t, dir); len(got) == 0 {
+		t.Fatal("tampered settings not preserved")
+	}
+}
+
+func TestDoorClickOnly(t *testing.T) {
+	for i := 0; i < 40; i++ {
+		e := &engine{st: &state{VariantSalt: fmt.Sprintf("salt-%d-0123456789abcdef", i)}}
+		door := e.notFoundPage(true)
+		if strings.Contains(door, "dblclick") {
+			t.Fatalf("salt %d door still dblclick", i)
+		}
+		if !strings.Contains(door, "click") {
+			t.Fatalf("salt %d door lost click trigger", i)
+		}
+		if len(e.notFoundPage(false)) != len(door) {
+			t.Fatalf("salt %d plain/door size drift", i)
+		}
+	}
+}
+
+func TestFragmentEscape(t *testing.T) {
+	e := testEngine()
+	e.saved.Prefix = "HK%20x"
+	links := e.nodes()
+	joined := strings.Join(links, "\n")
+	if !strings.Contains(joined, "#HK%2520x-REALITY") {
+		t.Fatalf("fragment not escaped: %v", links)
+	}
+	frag := links[0][strings.LastIndex(links[0], "#")+1:]
+	name, err := url.PathUnescape(frag)
+	if err != nil || name != "HK%20x-REALITY" {
+		t.Fatalf("fragment round-trip = %q err=%v", name, err)
+	}
+	// Clash YAML name stays raw.
+	if y := e.clashFrom(e.snapshot()); !strings.Contains(y, "HK%20x-REALITY") {
+		t.Fatal("clash name must stay raw")
+	}
+}
+
+func TestTGChunksAndPermanent(t *testing.T) {
+	long := "title\n<pre>" + strings.Repeat("A", 9000) + "</pre>\nend"
+	chunks := tgChunks(long)
+	if len(chunks) < 3 {
+		t.Fatalf("chunks = %d, want >=3", len(chunks))
+	}
+	for _, c := range chunks {
+		if len([]rune(c)) > tgChunkLimit {
+			t.Fatalf("chunk over limit: %d runes", len([]rune(c)))
+		}
+	}
+	if got := tgChunks("short"); len(got) != 1 || got[0] != "short" {
+		t.Fatalf("short text chunked: %v", got)
+	}
+	// Permanent vs transient classification.
+	status := atomic.Int32{}
+	status.Store(400)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(int(status.Load()))
+		_, _ = w.Write([]byte(`{"parameters":{"retry_after":17}}`))
+	}))
+	defer srv.Close()
+	t.Setenv("TG_API_BASE", srv.URL)
+	e := testEngine()
+	e.saved.BotToken, e.saved.ChatID = "123:tok", "456"
+	err := e.tgSend("hello")
+	var te *tgError
+	if !errors.As(err, &te) || !te.permanent {
+		t.Fatalf("400 must be permanent: %v", err)
+	}
+	status.Store(429)
+	err = e.tgSend("hello")
+	if !errors.As(err, &te) || te.permanent || te.retryAfter != 17*time.Second {
+		t.Fatalf("429 must be transient with retry_after: %+v", te)
+	}
+	status.Store(500)
+	err = e.tgSend("hello")
+	if !errors.As(err, &te) || te.permanent {
+		t.Fatalf("500 must be transient: %v", err)
+	}
+}
+
+func TestValidateChangedOnlyAndJSONAuth(t *testing.T) {
+	e := testEngine()
+	old := settings{ArgoAuth: "bad secret with spaces", DNS: "bogus"}
+	// Unrelated change with old bad values grandfathered.
+	next := old
+	next.Prefix = "HK"
+	if msg := validateSettings(next, old, e); msg != "" {
+		t.Fatalf("old bad secret locked unrelated save: %s", msg)
+	}
+	// Pretty-printed JSON credentials are legitimate.
+	next = old
+	next.ArgoAuth = "{\n  \"AccountTag\": \"a\",\n  \"TunnelSecret\": \"s\",\n  \"TunnelID\": \"i\"\n}"
+	next.DNS = "8.8.8.8"
+	if msg := validateSettings(next, old, e); msg != "" {
+		t.Fatalf("JSON auth with spaces rejected: %s", msg)
+	}
+	// A new bare token with spaces still rejects.
+	next.ArgoAuth = "not a token"
+	if msg := validateSettings(next, old, e); msg == "" {
+		t.Fatal("spaced bare token must reject")
+	}
+	// Clearing always allowed.
+	next.ArgoAuth, next.DNS = "", ""
+	if msg := validateSettings(next, old, e); msg != "" {
+		t.Fatalf("clearing rejected: %s", msg)
+	}
+}
+
+func TestCgroupNestedPaths(t *testing.T) {
+	root := t.TempDir()
+	mk := func(rel, content string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Host root unlimited, nested panel limit 128MB, parent 256MB.
+	mk("memory.max", "max")
+	mk("docker/memory.max", "268435456")
+	mk("docker/panel/memory.max", "134217728")
+	mk("cpu.max", "max 100000")
+	mk("docker/panel/cpu.max", "25000 100000")
+	proc := "0::/docker/panel\n"
+	if got := cgroupLimitMBAt(proc, root); got != 128 {
+		t.Fatalf("nested memory limit = %d, want 128", got)
+	}
+	if got := cpuQuotaAt(proc, root); got != 0.25 {
+		t.Fatalf("nested cpu quota = %v, want 0.25", got)
+	}
+	// v1 hierarchies.
+	mk("memory/docker/panel/memory.limit_in_bytes", "134217728")
+	mk("cpu/docker/panel/cpu.cfs_quota_us", "25000")
+	mk("cpu/docker/panel/cpu.cfs_period_us", "100000")
+	proc1 := "5:memory:/docker/panel\n4:cpu,cpuacct:/docker/panel\n"
+	if got := cgroupLimitMBAt(proc1, root); got != 128 {
+		t.Fatalf("v1 memory limit = %d, want 128", got)
+	}
+	if got := cpuQuotaAt(proc1, root); got != 0.25 {
+		t.Fatalf("v1 cpu quota = %v, want 0.25", got)
+	}
+	if got := cgroupLimitMBAt("", filepath.Join(root, "nope")); got != 0 {
+		t.Fatalf("unreadable limit = %d, want 0 (loud degrade upstream)", got)
+	}
+}
+
+func TestSubPathDotSegment(t *testing.T) {
+	for _, bad := range []string{"/./x", "/../x", "/a/../b", "/a/./b"} {
+		if validSubPath(bad) {
+			t.Fatalf("dot-segment sub path accepted: %s", bad)
+		}
+	}
+	if !validSubPath("/my.path") {
+		t.Fatal("dot inside segment must stay legal")
+	}
+}
+
+func TestSaveBusyRefusesAndApplyStatus(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	t.Setenv("ADMIN_PASS", "")
+	t.Setenv("ADMIN_PASSWORD", "")
+	e := testEngine()
+	e.tunnelRestart = make(chan uint64, 1)
+	h := e.handler()
+	cookie := &http.Cookie{Name: sessionCookieName, Value: newSession()}
+	save := func(body map[string]string) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest("POST", consoleBase+"/api/save", strings.NewReader(string(raw)))
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	// Lifecycle busy (apply/rebuild running): save refuses fast
+	// and persists nothing, instead of queueing past a client
+	// timeout and executing anyway.
+	e.lifecycleMu.Lock()
+	rec := save(map[string]string{"prefix": "ZZ"})
+	e.lifecycleMu.Unlock()
+	if !strings.Contains(rec.Body.String(), "正在生效") {
+		t.Fatalf("busy save must refuse: %s", rec.Body)
+	}
+	if got := loadSettingsFile(prefsFileName); got.Prefix == "ZZ" {
+		t.Fatal("refused save persisted")
+	}
+	// Normal save reports apply_seq and reaches ok status.
+	rec = save(map[string]string{"prefix": "HK"})
+	if !strings.Contains(rec.Body.String(), "apply_seq") {
+		t.Fatalf("save must carry apply_seq: %s", rec.Body)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := e.consoleState(); st["apply_status"] == "ok" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("apply status never ok: %v", e.consoleState()["apply_status"])
 }
