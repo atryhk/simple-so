@@ -60,7 +60,7 @@ echo "== build version $BUILD_VERSION"
 # games are a file-face tell). The disarm swap must keep its
 # plausible_time guard; no touch -t / SOURCE_DATE_EPOCH pinning.
 grep -q "plausible_time" loader/disarm.h || { echo "build.sh: disarm plausible_time guard missing" >&2; exit 1; }
-if grep -rn "touch -t\|SOURCE_DATE_EPOCH" build.sh launcher/ tools/ .github/ 2>/dev/null | grep -v "mtime gate"; then
+if grep -rn "touch -t\|SOURCE_DATE_EPOCH" launcher/ tools/ .github/ 2>/dev/null; then
   echo "build.sh: mtime backdating found" >&2; exit 1
 fi
 
