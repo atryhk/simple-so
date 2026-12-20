@@ -1564,6 +1564,10 @@ func TestDiagLineCapture(t *testing.T) {
 		"panic: runtime error: index out of range",
 		"goroutine 42 [running]:",
 		"\tmain.go:123 +0x40",
+		"[signal SIGABRT: abort pc=0x0]",
+		"*** glibc detected *** corrupted double-linked list",
+		"malloc(): memory corruption (fast)",
+		"free(): invalid pointer",
 	} {
 		if !isDiagLine(line) {
 			t.Errorf("isDiagLine(%q) = false, want true", line)

@@ -48,6 +48,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
+	"syscall"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,7 +101,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121919"
+var buildVersion = "2026121920"
 
 // ---------- state ----------
 
@@ -1065,7 +1067,52 @@ func isDiagLine(line string) bool {
 		strings.HasPrefix(line, "panic:") ||
 		strings.HasPrefix(line, "goroutine ") ||
 		strings.Contains(line, "runtime stack:") ||
+		strings.HasPrefix(line, "[signal ") ||
+		strings.HasPrefix(line, "*** ") ||
+		strings.HasPrefix(line, "malloc") ||
+		strings.HasPrefix(line, "free():") ||
+		strings.HasPrefix(line, "double free") ||
+		strings.Contains(line, "corrupted") ||
+		strings.Contains(line, "unexpected signal") ||
 		strings.HasPrefix(line, "\t") && strings.Contains(line, ".go:")
+}
+
+var diagStderrOnce sync.Once
+
+// installDiagStderr redirects fd 2 itself into a scanned pipe.
+// The 1919 capture only swapped the os.Stderr variable for the
+// tunnel connector, but a Go runtime fatal and a glibc abort
+// write straight to fd 2, bypassing that pipe entirely -- the
+// panel showed exit 134 and the diag file stayed empty. Now
+// fd 2 feeds a scanner that records fatal-shaped lines to the
+// console diag (redacted, never panel stdout) and drops the
+// rest, which also keeps library noise off the panel log.
+// Installed once, from engineStart only (never in tests).
+func installDiagStderr() {
+	diagStderrOnce.Do(func() {
+		debug.SetTraceback("all")
+		r, w, err := os.Pipe()
+		if err != nil {
+			return
+		}
+		if err := syscall.Dup3(int(w.Fd()), 2, 0); err != nil {
+			_ = r.Close()
+			_ = w.Close()
+			return
+		}
+		go func() {
+			br := bufio.NewReaderSize(r, 64*1024)
+			for {
+				line, err := br.ReadString('\n')
+				if trimmed := strings.TrimRight(line, "\r\n"); isDiagLine(trimmed) {
+					recordDiagLine(trimmed)
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+	})
 }
 
 func recordDiagLine(line string) {
@@ -1086,7 +1133,8 @@ func recordDiagLine(line string) {
 	diagMu.Lock()
 	defer diagMu.Unlock()
 	path := diagPath()
-	if fi, err := os.Stat(path); err == nil && fi.Size() > 64<<10 {
+	if fi, err := os.Stat(path); err == nil && fi.Size() > 512<<10 &&
+		(strings.HasPrefix(line, "fatal error:") || strings.HasPrefix(line, "panic:")) {
 		_ = os.Truncate(path, 0)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -4933,6 +4981,7 @@ published:
 // ---------- exports ----------
 
 func engineStart() C.int {
+	installDiagStderr()
 	if err := startEngine(); err != nil {
 		logf("site: start failed: %v", err)
 		return 1

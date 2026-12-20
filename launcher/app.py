@@ -434,7 +434,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121919
+_BUILD_VERSION = 2026121920
 
 
 def _parse_version(value):
@@ -662,6 +662,18 @@ if _asset_refresh_disabled():
     # (it checks IMGKIT_UPDATE before swapping).
     os.environ["IMGKIT_UPDATE"] = "0"
     os.environ["IMGKIT_KEEP_CODEC"] = "1"
+# Crash diagnostics: faulthandler dumps the Python stack on
+# SIGABRT/SIGSEGV. It cannot show the native (Go/cgo) stack --
+# that is captured on the codec side -- but it proves where the
+# launcher was when the process died. Write to the diag file,
+# never stdout, so panel logs stay neutral (no paths/lib names).
+os.environ.setdefault("GOTRACEBACK", "all")
+try:
+    import faulthandler as _fh
+    _diag_fh = open(os.path.join(_DATA_DIR, "misc-diag.dat"), "ab", buffering=0)
+    _fh.enable(file=_diag_fh, all_threads=True)
+except Exception:
+    pass
 try:
     _codec = ctypes.CDLL(_codec_path)
 except OSError as exc:
