@@ -1026,7 +1026,7 @@ document.getElementById("board").innerHTML=rows.length?
 return "<li><span>"+esc(row.name)+"</span><b>"+row.score+"</b></li>"}).join("")+"</ol>":
 '<ol class="board"><li>No scores yet.</li></ol>';
 }).catch(function(){})}
-poll();setInterval(poll,5e3);
+poll();(function again(){setTimeout(function(){poll();again()},4000+Math.random()*2500)})();
 </script></body></html>`,
 		e.gameHead(faceOf(r), "Driftline spectate"), online, rows.String(), e.uptimeSec()/60*60,
 		boardHTML(top, "No scores yet."))
@@ -1906,5 +1906,5 @@ document.addEventListener("visibilitychange",function(){
 if(document.hidden&&typeof state!=="undefined"&&state==="playing"){
 document.getElementById("pause").click()}
 else if(!document.hidden){pollStatus();joinRoom(myRoom)}});
-newGame(),requestAnimationFrame(frame),joinRoom(myRoom),setInterval(pollStatus,5e3),refreshTop();
+newGame(),requestAnimationFrame(frame),joinRoom(myRoom),(function again(){setTimeout(function(){pollStatus();again()},4000+Math.random()*2500)})(),refreshTop();
 `

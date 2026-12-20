@@ -103,7 +103,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121925"
+var buildVersion = "2026121926"
 
 // ---------- state ----------
 
@@ -1443,7 +1443,6 @@ type engine struct {
 	nodeHost         string // guarded by mu once the engine is running
 	vmessPort        int    // actual loopback origin port (may differ from argoCfgPort when startup adjusted it)
 	argoCfgPort      int    // configured argo port at startup / last successful apply
-	realityPort      int    // loopback-only REALITY inbound behind the front demux
 	frontLn          net.Listener
 	frontSrv         *http.Server
 	frontCL          *chanListener
@@ -2287,16 +2286,6 @@ func startEngine() error {
 		}
 		defer logf("site: local port adjusted")
 	}
-	used := map[int]bool{port: true, argo: true}
-	alloc := func() int {
-		for {
-			p := freePort()
-			if !used[p] {
-				used[p] = true
-				return p
-			}
-		}
-	}
 	nodeHost, hostSource, needEgress := detectNodeHost(envGet)
 	if v := probe.cfg("node_host"); v != "" {
 		// Saved/launcher hand-filled host wins only if publishable;
@@ -2309,8 +2298,7 @@ func startEngine() error {
 	e := &engine{
 		st: st, port: port, nodeHost: nodeHost, hostSource: hostSource,
 		vmessPort: argo, argoCfgPort: argoCfg,
-		realityPort: alloc(),
-		saved:       saved, launcher: launcher,
+		saved: saved, launcher: launcher,
 		health: "starting", startedAt: time.Now(),
 		quit: make(chan struct{}), tunnelRestart: make(chan uint64, 1),
 	}
@@ -2441,8 +2429,12 @@ func (e *engine) buildBoxConfig() []byte {
 		"dns": dnsCfg,
 		"inbounds": []map[string]any{
 			{
+				// No listen address: the front door injects TLS
+				// connections straight into this inbound (see
+				// wrapWSInbound), so it opens no socket at all --
+				// no loopback listener for a local probe to find,
+				// and the inbound sees the real client source.
 				"tag": "reality", "type": "vless",
-				"listen": "127.0.0.1", "listen_port": e.realityPort,
 				"users": []map[string]any{{"uuid": st.UUID, "flow": "xtls-rprx-vision"}},
 				"tls": map[string]any{
 					"enabled": true, "server_name": sni,
@@ -3518,7 +3510,7 @@ func (e *engine) startHTTP() error {
 // The panel port is shared: plain HTTP (browser homepage and the
 // subscription path) is served by the same mux as the tunnel
 // origin, everything else (TLS ClientHello) is relayed untouched
-// to the loopback REALITY inbound. Published node port unchanged.
+// into the REALITY inbound in-process. Published node port unchanged.
 
 type prefixConn struct {
 	net.Conn
@@ -3874,29 +3866,33 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 		}
 		return
 	}
-	defer e.releaseConnKey(key, false)
-	up, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", e.realityPort), 2*time.Second)
-	if err != nil {
+	// TLS goes straight into the direct inbound in-process: no
+	// loopback socket, no relay copy. The already-read head is
+	// replayed through prefixConn, the governor slot is returned
+	// exactly once when the inbound closes the connection, and a
+	// missing inbound (core rebuild window) closes the conn --
+	// the same answer the old loopback dial failure gave.
+	in := wsInboundByTag("reality")
+	if in == nil {
 		_ = conn.Close()
+		e.releaseConnKey(key, false)
 		return
 	}
-	if _, err := up.Write(head); err != nil {
-		_ = up.Close()
-		_ = conn.Close()
-		return
+	pc := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(head), conn)}
+	source := M.ParseSocksaddr(conn.RemoteAddr().String()).Unwrap()
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = conn.Close()
+			e.releaseConnKey(key, false)
+		})
 	}
-	relay := func(dst, src net.Conn) {
-		_, _ = io.Copy(dst, src)
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite() // half-close: let the tail drain
-		} else {
-			_ = dst.Close()
-		}
-	}
-	spawn("relay", func() { relay(up, conn) })
-	relay(conn, up)
-	_ = conn.Close()
-	_ = up.Close()
+	in.inner.NewConnection(context.Background(), pc,
+		adapter.InboundContext{Source: source},
+		func(error) { release() })
+	// NewConnection returns once the session is handed to the
+	// router; the slot stays held until onClose fires. If the
+	// handshake failed synchronously, onClose already ran.
 }
 
 // ---------- missing-Host 400 in site style ----------
@@ -4288,12 +4284,14 @@ func (e *engine) checkOnce() (tcpOK, udpOK, httpOK, vmessOK bool) {
 		tcpOK = strings.HasPrefix(string(buf[:n]), "HTTP/")
 		_ = c.Close()
 	}
-	// The websocket inbounds live inside the mux (no listener of
-	// their own): health must not claim the tunnel nodes work
-	// while their inbounds are unregistered.
+	// The websocket inbounds live inside the mux and the direct
+	// inbound behind the front door (no listener of their own):
+	// health must not claim the nodes work while any inbound is
+	// unregistered.
 	vmessOK = wsInboundByTag("vmess-ws") != nil &&
 		wsInboundByTag("vless-ws") != nil &&
-		wsInboundByTag("trojan-ws") != nil
+		wsInboundByTag("trojan-ws") != nil &&
+		wsInboundByTag("reality") != nil
 	// UDP port occupied by HY2 => binding it must fail.
 	if pc, err := net.ListenPacket("udp", fmt.Sprintf(":%d", e.port)); err != nil {
 		udpOK = true
@@ -4315,7 +4313,7 @@ func (e *engine) watchdog() {
 		select {
 		case <-e.quit:
 			return
-		case <-time.After(interval):
+		case <-time.After(jittered(interval, 0.2)):
 		}
 		e.refreshCountryIfStale()
 		tcpOK, udpOK, httpOK, vmessOK := e.checkOnce()
@@ -4451,7 +4449,7 @@ func (e *engine) tunnelProbeLoop() {
 			}
 			continue
 		}
-		ok := tunnelProbeFn(host)
+		ok := tunnelProbeFn(host, e.outboundUA())
 		// Identity check on the way back: if the tunnel was
 		// restarted or re-pointed while the probe was in
 		// flight, the result belongs to the old round and
@@ -4491,6 +4489,22 @@ func (e *engine) tunnelProbeLoop() {
 	}
 }
 
+// jittered spreads a periodic wait by +-spread (0..1 fraction)
+// with fresh randomness each cycle, so long-running loops do not
+// tick on a fixed metronome an observer can fingerprint. The
+// mean stays at base: health/recovery latency is unchanged.
+func jittered(base time.Duration, spread float64) time.Duration {
+	if base <= 0 || spread <= 0 {
+		return base
+	}
+	b := make([]byte, 2)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		return base
+	}
+	frac := float64(int(b[0])<<8|int(b[1])) / 65535.0 // 0..1
+	return time.Duration(float64(base) * (1 - spread + 2*spread*frac))
+}
+
 // probeJitter returns a 0-7 minute random offset.
 func probeJitter() time.Duration {
 	b := make([]byte, 2)
@@ -4507,14 +4521,22 @@ func probeJitter() time.Duration {
 // all count as a dead data plane even if the connector still
 // claims registration (status-code-only checks called any
 // 200-499 alive).
-func probeTunnelHost(host string) bool {
+func probeTunnelHost(host, ua string) bool {
 	client := &http.Client{
 		Timeout: 15 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err := client.Get("https://" + host + "/")
+	req, err := http.NewRequest(http.MethodGet, "https://"+host+"/", nil)
+	if err != nil {
+		return false
+	}
+	// Same per-deployment agent as every other outbound request;
+	// the stock Go client agent would be a fixed signature on
+	// exactly the traffic that proves the tunnel data plane.
+	req.Header.Set("User-Agent", ua)
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
@@ -4566,7 +4588,7 @@ func (e *engine) verifyTunnel(host string, epoch uint64) {
 		if !current {
 			return
 		}
-		if tunnelProbeFn(host) {
+		if tunnelProbeFn(host, e.outboundUA()) {
 			e.mu.Lock()
 			if epoch == e.tunnelEpoch && host == e.tunnelHost && e.tunnelUp {
 				e.tunnelVerified = true
@@ -4633,7 +4655,7 @@ func (e *engine) tunnelSupervisor() {
 				return
 			case <-e.tunnelRestart:
 				continue
-			case <-time.After(30 * time.Second):
+			case <-time.After(jittered(30*time.Second, 0.25)):
 				continue
 			}
 		}
@@ -4668,7 +4690,7 @@ func (e *engine) tunnelSupervisor() {
 			return
 		case <-e.tunnelRestart:
 			backoff = 5 * time.Second
-		case <-time.After(backoff):
+		case <-time.After(jittered(backoff, 0.25)):
 		}
 		if backoff < 60*time.Second {
 			backoff *= 2
@@ -4710,7 +4732,21 @@ func wsInboundByTag(tag string) *wsInbound {
 
 func wrapWSInbound(tag string, inner adapter.Inbound, tr *option.V2RayTransportOptions) (adapter.Inbound, error) {
 	if tr == nil || tr.Type != "ws" {
-		return inner, nil
+		// The direct (REALITY) inbound carries no transport: wrap
+		// it the same way so its Start never binds a listener and
+		// the front door injects TLS connections in-process. Its
+		// TLS config Start/Close are no-ops upstream (reality
+		// server config), so skipping inner.Start loses nothing;
+		// NewConnection performs the handshake itself. Any other
+		// transport-less inbound keeps upstream behaviour.
+		if tag != "reality" {
+			return inner, nil
+		}
+		inj, ok := inner.(adapter.TCPInjectableInbound)
+		if !ok {
+			return nil, fmt.Errorf("inbound %s is not injectable", tag)
+		}
+		return &wsInbound{inner: inj, tag: tag, typ: inner.Type()}, nil
 	}
 	inj, ok := inner.(adapter.TCPInjectableInbound)
 	if !ok {

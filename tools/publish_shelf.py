@@ -111,6 +111,16 @@ def main():
             print("local manifest version unreadable; refusing to publish",
                   file=sys.stderr)
             return 1
+        if shelf_version is None and any(
+                os.path.isfile(os.path.join(dest, name))
+                for name in FILES if name != "manifest.json"):
+            # Library files without a manifest: the shelf is in
+            # an inconsistent state and its version is unknowable;
+            # publishing blind could downgrade it. A truly empty
+            # subtree is the only bootstrap case.
+            print("shelf has library files but no readable manifest; "
+                  "refusing to publish blind", file=sys.stderr)
+            return 3
         if shelf_version is not None and shelf_version > local_version:
             print("shelf already at %d, refusing to downgrade to %d"
                   % (shelf_version, local_version), file=sys.stderr)

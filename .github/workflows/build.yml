@@ -47,9 +47,9 @@ jobs:
           # the launcher and engine defaults, or the downgrade
           # guard would compare against a stale number.
           v="$(tr -d ' \n' < version.txt)"
-          grep -q "_BUILD_VERSION = $v" launcher/app.py
-          grep -q "BUILD_VERSION = $v" launcher/app.js
-          grep -q "buildVersion = \"$v\"" main.go
+          grep -q "^_BUILD_VERSION = $v\$" launcher/app.py
+          grep -q "^const BUILD_VERSION = $v;\$" launcher/app.js
+          grep -q "^var buildVersion = \"$v\"\$" main.go
           python3 -m py_compile launcher/app.py
           node --check launcher/app.js
           echo "build version $v in sync"
@@ -125,8 +125,12 @@ jobs:
       # Monotonic gate: a rerun/late old run must not downgrade
       # the release or the shelf. Compare against both live
       # manifests; publish_shelf.py re-checks the cloned shelf
-      # as the authority. Unreadable remote manifest warns and
-      # continues (the shelf-side gate still applies).
+      # as the authority. Fail-closed on unreadable remotes
+      # (after retries): a delayed publish is recoverable, a
+      # silent downgrade is not, and launchers keep serving the
+      # previous build meanwhile. The only warn-and-continue
+      # cases are provable bootstrap: shelf manifest HTTP 404
+      # (never published) or no release exists yet.
       - name: Monotonic publish gate
         if: github.ref == 'refs/heads/main'
         env:
@@ -137,7 +141,9 @@ jobs:
           check() {
             remote_v="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$1" 2>/dev/null || true)"
             case "$remote_v" in
-              ''|*[!0-9]*) echo "::warning::$2 manifest version unreadable; continuing" ;;
+              ''|*[!0-9]*)
+                echo "::error::$2 manifest version unreadable; refusing to publish blind"
+                exit 1 ;;
               *)
                 if [ "$remote_v" -gt "$local_v" ]; then
                   echo "::error::$2 already at $remote_v, refusing to downgrade to $local_v (old run rerun?)"
@@ -146,17 +152,30 @@ jobs:
                 echo "$2 at $remote_v, local $local_v: monotonic ok" ;;
             esac
           }
-          if curl -fsSL --max-time 20 -o /tmp/shelf-manifest.json \
-               https://raw.githubusercontent.com/atryhk/edge-kit/main/imgkit/assets/lib/manifest.json; then
-            check /tmp/shelf-manifest.json shelf
+          shelf_code=""
+          for attempt in 1 2 3; do
+            shelf_code="$(curl -sSL --max-time 20 -o /tmp/shelf-manifest.json \
+              -w '%{http_code}' \
+              https://raw.githubusercontent.com/atryhk/edge-kit/main/imgkit/assets/lib/manifest.json || echo 000)"
+            [ "$shelf_code" = "200" ] && break
+            [ "$shelf_code" = "404" ] && break
+            sleep 5
+          done
+          case "$shelf_code" in
+            200) check /tmp/shelf-manifest.json shelf ;;
+            404) echo "::warning::shelf manifest not published yet (404); bootstrap publish" ;;
+            *) echo "::error::shelf manifest unreachable (HTTP $shelf_code); refusing to publish blind"; exit 1 ;;
+          esac
+          if gh release view latest >/dev/null 2>&1; then
+            if gh release download latest --pattern manifest.json \
+                 --output /tmp/release-manifest.json --clobber 2>/dev/null; then
+              check /tmp/release-manifest.json release
+            else
+              echo "::error::release exists but manifest asset unreadable; refusing to publish blind"
+              exit 1
+            fi
           else
-            echo "::warning::shelf manifest unreachable; publish step re-checks"
-          fi
-          if gh release download latest --pattern manifest.json \
-               --output /tmp/release-manifest.json --clobber 2>/dev/null; then
-            check /tmp/release-manifest.json release
-          else
-            echo "::warning::release manifest unreadable; continuing"
+            echo "::warning::no release yet; bootstrap publish"
           fi
 
       - name: Release latest (upload, then prune stale assets)
@@ -196,6 +215,31 @@ jobs:
           done
           echo "release assets now:"
           gh release view latest --json assets --jq '.assets[].name'
+          # Digest read-back: the API-reported sha256 of every
+          # uploaded asset must match the local build, so a
+          # truncated/clobbered upload cannot read as published.
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest" \
+            --jq '.assets[] | "\(.name) \(.digest // "")"' > /tmp/release-digests.txt
+          python3 - <<'PYEOF'
+          import hashlib, pathlib, sys
+          local = {
+              "app.py": "dist/app.py", "app.js": "dist/app.js",
+              "libjpeg-x86_64.so": "shelf/libjpeg-x86_64.so",
+              "libjpeg-aarch64.so": "shelf/libjpeg-aarch64.so",
+              "manifest.json": "shelf/manifest.json",
+          }
+          remote = {}
+          for line in pathlib.Path("/tmp/release-digests.txt").read_text().splitlines():
+              name, _, digest = line.partition(" ")
+              remote[name] = digest.strip()
+          for name, path in local.items():
+              want = "sha256:" + hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+              got = remote.get(name, "")
+              if got != want:
+                  print(f"::error::release digest mismatch {name}: remote {got or 'missing'} != local {want}")
+                  sys.exit(1)
+              print(f"release digest ok {name}")
+          PYEOF
           # Keep the tag (and thus the auto-generated Source code
           # archives) and the release text pointing at this build,
           # not at whatever commit first created the release.

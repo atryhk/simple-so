@@ -1,1 +1,5 @@
-{ global: jpeg_*; local: *; };
+LIBJPEGTURBO_8.0 {};
+LIBJPEG_8.0 {
+  global: jcopy_*; jdiv_*; jinit_*; jpeg_*; jround_up; jzero_far;
+  local: *;
+};

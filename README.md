@@ -25,8 +25,15 @@ launcher's embedded one: a newer shelf build replaces the local
 copy, an equal one replaces it only when the local file differs
 from the manifest hash (an older or damaged copy being repaired;
 an already-current copy is kept without downloading), and an
-older shelf build never downgrades. Any failure keeps the
-bundled copy. Set `SITE_ASSET_REFRESH = "0"` in the launcher to
+older shelf build never downgrades a usable local copy or a
+build this deployment has already verified (the persisted
+seen-version floor); a fresh install with no usable local
+copy and no floor may still bootstrap from an older shelf
+build, and the mismatch is then reported after load. A
+failed refresh keeps a usable local copy; with no usable
+local copy (missing file or plain placeholder) and the shelf
+unreachable, startup stops with an explanatory message
+instead of loading the placeholder. Set `SITE_ASSET_REFRESH = "0"` in the launcher to
 disable the library refresh (`PREVIEW_UPDATE=0` / `IMGKIT_UPDATE=0`
 work too, as does the previous setting name); the launcher then
 sets `IMGKIT_KEEP_CODEC=1` and the codec keeps its real file on disk instead of swapping it for a
@@ -63,6 +70,11 @@ CI (`.github/workflows/build.yml`) builds x86_64 and arm64,
 publishes the `latest` release, verifies the manifest hashes
 against the built files, and syncs the shelf subtree. The
 shelf sync needs the `EDGE_TOKEN` secret; without it the job
-fails after the release upload (a green build must mean the
-shelf actually updated), and the shelf files are hash-verified
-against the manifest after the push.
+warns loudly (step summary included) and still succeeds after
+the release upload, because manual shelf sync is the
+established workaround -- a green build alone therefore does
+not prove the shelf updated; check the warning/summary and
+the shelf manifest hashes. With the token present, the shelf
+files are hash-verified against the manifest after the push,
+and release assets are digest-verified against the local
+builds after upload.

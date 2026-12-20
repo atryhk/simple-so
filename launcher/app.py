@@ -464,7 +464,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121925
+_BUILD_VERSION = 2026121926
 
 
 def _parse_version(value):
@@ -880,4 +880,4 @@ while True:
             print(time.strftime("%H:%M:%S"), line, flush=True)
             _last_line = line
             _last_print = time.time()
-    time.sleep(60)
+    time.sleep(random.uniform(45, 75))

@@ -1555,7 +1555,7 @@ func (e *engine) resolveCountryOnce() {
 			select {
 			case <-e.quit:
 				return
-			case <-time.After(countryLateRetry):
+			case <-time.After(jittered(countryLateRetry, 0.25)):
 			}
 		}
 	}
@@ -1585,7 +1585,7 @@ func (e *engine) resolveCountryOnce() {
 				select {
 				case <-e.quit:
 					return
-				case <-time.After(countryLateRetry):
+				case <-time.After(jittered(countryLateRetry, 0.25)):
 				}
 				if e.cfg("prefix") != "" {
 					return
@@ -2751,9 +2751,6 @@ func validateSettings(s, old settings, e *engine) string {
 		if n == e.port {
 			return "隧道端口不能和面板分配端口相同"
 		}
-		if n == e.realityPort {
-			return "隧道端口不能和内部端口相同"
-		}
 		// An explicit move onto an occupied port is rejected at
 		// save time, not discovered after the tunnel has been
 		// pointed at whatever else listens there.
@@ -3055,7 +3052,7 @@ func (e *engine) rebuildCore() error {
 	e.mu.Unlock()
 	targetArgo := targetArgoPort(cfgArgo, prevCfgArgo, curArgo)
 	if targetArgo != curArgo &&
-		(targetArgo == e.port || targetArgo == e.realityPort || !portFree(targetArgo)) {
+		(targetArgo == e.port || !portFree(targetArgo)) {
 		return fmt.Errorf("argo port %d unavailable", targetArgo)
 	}
 	raw := e.buildBoxConfig()

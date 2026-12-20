@@ -1241,7 +1241,6 @@ func TestRound5A400DateAndVariant(t *testing.T) {
 	t.Setenv("STATE_DIR", t.TempDir())
 	e := round5aEngine("front-salt-0123456789abcdef00")
 	e.port = freePort()
-	e.realityPort = freePort()
 	if err := e.startFront(); err != nil {
 		t.Fatal(err)
 	}
@@ -2805,7 +2804,6 @@ func TestWSProbeWireDifferential(t *testing.T) {
 	t.Setenv("STATE_DIR", t.TempDir())
 	e := testEngine()
 	e.port = freePort()
-	e.realityPort = freePort()
 	if err := e.startFront(); err != nil {
 		t.Fatal(err)
 	}

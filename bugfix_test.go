@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/ecdh"
+	"crypto/tls"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -21,6 +23,22 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/certificate"
+	"github.com/sagernet/sing-box/adapter/endpoint"
+	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/adapter/service"
+	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/dns/transport"
+	dnsLocal "github.com/sagernet/sing-box/dns/transport/local"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/direct"
+	"github.com/sagernet/sing-box/protocol/socks"
+	"github.com/sagernet/sing-box/protocol/vless"
+	sjson "github.com/sagernet/sing/common/json"
 )
 
 // ===== merged from bugfix_test.go =====
@@ -1078,29 +1096,14 @@ func TestClassifyFront(t *testing.T) {
 
 func TestFrontConnSplitTraceAndGarbage(t *testing.T) {
 	t.Setenv("STATE_DIR", t.TempDir())
-	// Dummy TLS inbound: records whatever the front forwards.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	// Fake direct inbound: records whatever the front door
+	// injects in-process (no loopback listener exists anymore).
 	forwarded := make(chan []byte, 4)
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				b, _ := io.ReadAll(c)
-				forwarded <- b
-				_ = c.Close()
-			}(c)
-		}
-	}()
+	fake := &fakeInjectable{forwarded: forwarded}
+	wsInbounds.Store("reality", &wsInbound{inner: fake, tag: "reality", typ: "vless"})
+	defer wsInbounds.Delete("reality")
 	e := testEngine()
 	e.port = freePort()
-	e.realityPort = ln.Addr().(*net.TCPAddr).Port
 	if err := e.startFront(); err != nil {
 		t.Fatal(err)
 	}
@@ -1694,7 +1697,7 @@ func TestTunnelPublishRequiresVerify(t *testing.T) {
 	old := tunnelProbeFn
 	defer func() { tunnelProbeFn = old }()
 	probeOK := atomic.Bool{}
-	tunnelProbeFn = func(string) bool { return probeOK.Load() }
+	tunnelProbeFn = func(string, string) bool { return probeOK.Load() }
 	e := testEngine()
 	e.saved.TunnelProbe = nil // production default: probe on
 	e.tunnelUp, e.tunnelVerified, e.tunnelHost, e.tunnelDomain = false, false, "", ""
@@ -2083,4 +2086,337 @@ func TestSaveBusyRefusesAndApplyStatus(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("apply status never ok: %v", e.consoleState()["apply_status"])
+}
+
+// ---------- 2026121926 batch ----------
+
+// fakeInjectable records injected connections like the real
+// direct inbound would receive them from the front door.
+type fakeInjectable struct {
+	forwarded chan []byte
+	sources   chan string
+}
+
+func (f *fakeInjectable) Type() string { return "vless" }
+func (f *fakeInjectable) Tag() string  { return "reality" }
+func (f *fakeInjectable) Start(adapter.StartStage, *adapter.Scope) error {
+	return nil
+}
+func (f *fakeInjectable) NewConnection(_ context.Context, conn net.Conn, metadata adapter.InboundContext, onClose func(error)) {
+	if f.sources != nil {
+		f.sources <- metadata.Source.String()
+	}
+	b, _ := io.ReadAll(conn)
+	f.forwarded <- b
+	_ = conn.Close()
+	if onClose != nil {
+		onClose(nil)
+	}
+}
+
+// The direct and websocket inbounds open no socket: their config
+// carries no listen address at all. Only HY2 binds (UDP, the
+// published port). This is the config-level differential for the
+// removed loopback REALITY listener and the mux-injected WS trio.
+func TestBoxConfigInboundsOpenNoTCPListener(t *testing.T) {
+	e := testEngine()
+	var cfg struct {
+		Inbounds []map[string]any `json:"inbounds"`
+	}
+	if err := json.Unmarshal(e.buildBoxConfig(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, in := range cfg.Inbounds {
+		tag, _ := in["tag"].(string)
+		seen[tag] = true
+		if tag == "hy2" {
+			if in["listen_port"] != float64(e.port) {
+				t.Fatalf("hy2 listen_port = %v, want %d", in["listen_port"], e.port)
+			}
+			continue
+		}
+		if _, ok := in["listen"]; ok {
+			t.Fatalf("inbound %s carries listen %v; must be socket-less", tag, in["listen"])
+		}
+		if _, ok := in["listen_port"]; ok {
+			t.Fatalf("inbound %s carries listen_port %v; must be socket-less", tag, in["listen_port"])
+		}
+	}
+	for _, tag := range []string{"reality", "hy2", "vmess-ws", "vless-ws", "trojan-ws"} {
+		if !seen[tag] {
+			t.Fatalf("inbound %s missing from config", tag)
+		}
+	}
+}
+
+// Front-door TLS injection preserves the real client source and
+// returns the governor slot exactly once on close.
+func TestFrontInjectSourceAndSlotRelease(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	forwarded := make(chan []byte, 4)
+	sources := make(chan string, 4)
+	fake := &fakeInjectable{forwarded: forwarded, sources: sources}
+	wsInbounds.Store("reality", &wsInbound{inner: fake, tag: "reality", typ: "vless"})
+	defer wsInbounds.Delete("reality")
+	e := testEngine()
+	e.port = freePort()
+	e.connGov = newConnGovernor()
+	if err := e.startFront(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		e.mu.Lock()
+		fln := e.frontLn
+		e.mu.Unlock()
+		if fln != nil {
+			_ = fln.Close()
+		}
+	}()
+	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port)), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello := []byte{0x16, 0x03, 0x01, 0x00, 0x2a, 0x01, 0x00}
+	if _, err := c.Write(hello); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	select {
+	case b := <-forwarded:
+		if string(b) != string(hello) {
+			t.Fatalf("injected bytes mangled: %q", b)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("TLS bytes never injected")
+	}
+	select {
+	case src := <-sources:
+		if !strings.HasPrefix(src, "127.0.0.1:") {
+			t.Fatalf("injected source = %q, want real client addr", src)
+		}
+	default:
+		t.Fatal("no source recorded")
+	}
+	// Slot returned: loopback bucket back to zero.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		e.connGov.mu.Lock()
+		loop := e.connGov.loop
+		e.connGov.mu.Unlock()
+		if loop == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("governor slot not released after injected conn close")
+}
+
+// No traffic/byte figures anywhere on the public or console
+// surface: counts shown are real lobby sessions only, and the
+// console state carries no byte counters to misread.
+func TestNoTrafficFigures(t *testing.T) {
+	e := testEngine()
+	for name, payload := range map[string]map[string]any{
+		"status":  e.statusPayload(),
+		"console": e.consoleState(),
+	} {
+		for k := range payload {
+			lk := strings.ToLower(k)
+			if strings.Contains(lk, "traffic") || strings.Contains(lk, "byte") ||
+				strings.Contains(lk, "usage") || strings.Contains(lk, "_up") && strings.Contains(lk, "total") {
+				t.Fatalf("%s payload carries traffic figure key %q", name, k)
+			}
+		}
+	}
+}
+
+// jittered keeps the mean at base and actually spreads.
+func TestJitteredSpreads(t *testing.T) {
+	base := 20 * time.Second
+	seen := map[time.Duration]bool{}
+	var sum time.Duration
+	for i := 0; i < 200; i++ {
+		d := jittered(base, 0.25)
+		if d < 15*time.Second || d > 25*time.Second {
+			t.Fatalf("jittered out of range: %v", d)
+		}
+		seen[d] = true
+		sum += d
+	}
+	if len(seen) < 50 {
+		t.Fatalf("jittered barely varies: %d distinct of 200", len(seen))
+	}
+	mean := sum / 200
+	if mean < 19*time.Second || mean > 21*time.Second {
+		t.Fatalf("jittered mean drifted: %v", mean)
+	}
+	if jittered(0, 0.25) != 0 || jittered(base, 0) != base {
+		t.Fatal("jittered degenerate cases wrong")
+	}
+}
+
+// End-to-end: a real VLESS-REALITY client connects through the
+// front door into the injected inbound (no loopback socket) and
+// fetches a local HTTP target through it.
+func TestRealityInjectEndToEnd(t *testing.T) {
+	// The reality handshake dials the borrowed dest directly;
+	// sandboxes with proxy-only egress cannot complete it in
+	// either the old loopback or the injected form.
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	if c, err := tls.DialWithDialer(dialer, "tcp", "www.iij.ad.jp:443",
+		&tls.Config{ServerName: "www.iij.ad.jp", MinVersion: tls.VersionTLS13}); err != nil {
+		t.Skipf("reality dest TLS unreachable from this host: %v", err)
+	} else {
+		_ = c.Close()
+	}
+	t.Setenv("STATE_DIR", t.TempDir())
+	st, err := loadState("www.iij.ad.jp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := testEngine()
+	e.st = st
+	e.port = freePort()
+	e.vmessPort = freePort()
+	e.earlyData = true
+	e.cfgRaw = e.buildBoxConfig()
+	if err := e.startBox(); err != nil {
+		if strings.Contains(err.Error(), "with_utls") {
+			t.Skip("reality needs with_utls build tag (CI test leg); run with -tags 'with_utls with_quic' for e2e")
+		}
+		t.Fatal(err)
+	}
+	defer func() {
+		e.mu.Lock()
+		b := e.box
+		e.mu.Unlock()
+		if b != nil {
+			_ = b.Close()
+		}
+	}()
+	if wsInboundByTag("reality") == nil {
+		t.Fatal("reality inbound not registered for injection")
+	}
+	if err := e.startFront(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		e.mu.Lock()
+		fln := e.frontLn
+		e.mu.Unlock()
+		if fln != nil {
+			_ = fln.Close()
+		}
+	}()
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "reality-e2e-ok")
+	}))
+	defer target.Close()
+	targetAddr := strings.TrimPrefix(target.URL, "http://")
+	socksPort := freePort()
+	clientCfg := map[string]any{
+		"log": map[string]any{"disabled": true},
+		"dns": map[string]any{
+			"servers": []map[string]any{{"type": "local", "tag": "local"}},
+			"final":   "local",
+		},
+		"inbounds": []map[string]any{{
+			"tag": "socks-in", "type": "socks",
+			"listen": "127.0.0.1", "listen_port": socksPort,
+		}},
+		"outbounds": []map[string]any{{
+			"tag": "proxy", "type": "vless",
+			"server": "127.0.0.1", "server_port": e.port,
+			"uuid": st.UUID, "flow": "xtls-rprx-vision",
+			"tls": map[string]any{
+				"enabled": true, "server_name": "www.iij.ad.jp",
+				"utls": map[string]any{"enabled": true, "fingerprint": "chrome"},
+				"reality": map[string]any{
+					"enabled": true, "public_key": st.PublicKey,
+					"short_id": st.ShortID,
+				},
+			},
+		}},
+		"route": map[string]any{"final": "proxy", "default_domain_resolver": "local"},
+	}
+	raw, _ := json.Marshal(clientCfg)
+	client, err := prepareClientBox(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	// Manual SOCKS5 connect to the target, then plain HTTP.
+	var conn net.Conn
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		conn, err = net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)), 2*time.Second)
+		if err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(conn, buf); err != nil || buf[1] != 0x00 {
+		t.Fatalf("socks greeting: %v %v", buf, err)
+	}
+	host, portStr, _ := net.SplitHostPort(targetAddr)
+	portNum, _ := strconv.Atoi(portStr)
+	ip := net.ParseIP(host).To4()
+	req := []byte{0x05, 0x01, 0x00, 0x01}
+	req = append(req, ip...)
+	req = append(req, byte(portNum>>8), byte(portNum))
+	if _, err := conn.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	head := make([]byte, 10)
+	if _, err := io.ReadFull(conn, head); err != nil {
+		t.Fatal(err)
+	}
+	if head[1] != 0x00 {
+		t.Fatalf("socks connect reply code %d", head[1])
+	}
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: "+targetAddr+"\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "reality-e2e-ok") {
+		t.Fatalf("e2e body missing marker: %.300q", body)
+	}
+}
+
+// prepareClientBox builds a sing-box client (socks in, vless out)
+// for the REALITY end-to-end test.
+func prepareClientBox(cfgRaw []byte) (*box.Box, error) {
+	inReg := inbound.NewRegistry()
+	socks.RegisterInbound(inReg)
+	outReg := outbound.NewRegistry()
+	direct.RegisterOutbound(outReg)
+	vless.RegisterOutbound(outReg)
+	dnsReg := dns.NewTransportRegistry()
+	transport.RegisterUDP(dnsReg)
+	transport.RegisterHTTPS(dnsReg)
+	dnsLocal.RegisterTransport(dnsReg)
+	ctx := box.Context(context.Background(), inReg, outReg,
+		endpoint.NewRegistry(), dnsReg, service.NewRegistry(),
+		certificate.NewRegistry())
+	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, cfgRaw)
+	if err != nil {
+		return nil, err
+	}
+	return box.New(box.Options{Context: ctx, Options: opts})
 }
