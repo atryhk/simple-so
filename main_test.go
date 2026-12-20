@@ -396,8 +396,10 @@ func TestIsolateTunnelEnv(t *testing.T) {
 		t.Fatal("non-TUNNEL_ variables must survive isolation")
 	}
 	restore()
-	if os.Getenv("TUNNEL_HOSTNAME") != "leftover.example.com" || os.Getenv("TUNNEL_TOKEN") != "tok123" {
-		t.Fatal("TUNNEL_* must be restored after isolation")
+	// Whitelist era: TUNNEL_* never goes back into the libc
+	// environment; our own reads serve from the snapshot.
+	if os.Getenv("TUNNEL_HOSTNAME") != "" || os.Getenv("TUNNEL_TOKEN") != "" {
+		t.Fatal("TUNNEL_* must stay out of environ after isolation")
 	}
 }
 
