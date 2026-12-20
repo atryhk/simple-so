@@ -456,7 +456,7 @@ func TestTunnelLogLineUpDown(t *testing.T) {
 		t.Fatalf("nodes after registration = %d, want 5", n)
 	}
 	// Drop: down again, third node no longer advertised.
-	e.handleTunnelLogLine("ERR Connection terminated error=\"connection closed\"")
+	e.handleTunnelLogLine("ERR Connection terminated connIndex=0 error=\"connection closed\"")
 	if e.tunnelUp {
 		t.Fatal("tunnelUp must clear on connection terminated")
 	}
@@ -3004,7 +3004,7 @@ func TestTunnelLocationsDedupAndClear(t *testing.T) {
 		t.Fatalf("malformed location changed set: %v", got)
 	}
 	// Disconnect clears: no stale registration point shown.
-	e.handleTunnelLogLine("ERR Connection terminated error=\"connection closed\"")
+	e.handleTunnelLogLine("ERR Connection terminated connIndex=0 error=\"connection closed\"")
 	if got := e.tunnelLocationsList(); len(got) != 0 {
 		t.Fatalf("locations after disconnect = %v, want empty", got)
 	}
