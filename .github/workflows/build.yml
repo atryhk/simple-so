@@ -71,8 +71,12 @@ jobs:
       - name: Runtime disarm + next-start re-fetch test
         run: |
           set -euo pipefail
-          EXPECT_SWAP=1 python3 tools/test_swap.py dist/libjpeg.so
-          python3 tools/test_swap.py --keep-check dist/libjpeg.so
+          if ! { EXPECT_SWAP=1 python3 tools/test_swap.py dist/libjpeg.so && \
+                 python3 tools/test_swap.py --keep-check dist/libjpeg.so; } > /tmp/swap.log 2>&1; then
+            tail -n 30 /tmp/swap.log | while IFS= read -r l; do echo "::error::$l"; done
+            exit 1
+          fi
+          cat /tmp/swap.log
 
       - name: Build arm64
         run: |
