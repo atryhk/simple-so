@@ -78,9 +78,15 @@ LOADER_CFLAGS=""
 case "$EXPECT_ARCH" in
   x86_64)
     export GOAMD64=v1
-    CGO_CFLAGS="${CGO_CFLAGS:-} -march=x86-64 -maes -mno-avx -mno-avx2"
+    # zig cc (clang) spells the baseline -mcpu=x86_64 and rejects
+    # gcc's -march=x86-64; same floor either way.
+    case "$CC" in
+      *zig*) ISA_CFLAGS="-mcpu=x86_64 -maes -mno-avx -mno-avx2" ;;
+      *) ISA_CFLAGS="-march=x86-64 -maes -mno-avx -mno-avx2" ;;
+    esac
+    CGO_CFLAGS="${CGO_CFLAGS:-} $ISA_CFLAGS"
     export CGO_CFLAGS
-    LOADER_CFLAGS="-march=x86-64 -maes -mno-avx -mno-avx2"
+    LOADER_CFLAGS="$ISA_CFLAGS"
     ;;
   aarch64)
     export GOARM64=v8.0
