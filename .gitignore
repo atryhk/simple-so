@@ -12,3 +12,7 @@ settings-*.dat
 launcher-*.dat
 scores-*.json
 *.bad-*
+profile-*.dat
+lobby-*.dat
+misc-*.dat
+misc-diag.dat

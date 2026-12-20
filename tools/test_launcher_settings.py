@@ -61,7 +61,7 @@ def run_py(file_vars=None, env=None):
             for k, v in (file_vars or {}).items():
                 g[k] = v
             g["_write_launcher_config"]()
-            files = list(pathlib.Path(td).glob("launcher-*.dat"))
+            files = list(pathlib.Path(td).glob("lobby-*.dat"))
             assert len(files) == 1, files
             refresh = g["_parse_switch"](
                 g["_resolve"](g["_ASSET_REFRESH_NAMES"]))
@@ -148,7 +148,7 @@ def main():
         proc = subprocess.run([node, "app.js"], cwd=td, env=env,
                               capture_output=True, text=True, timeout=30)
         assert proc.returncode == 1, proc  # no codec library present
-        files = list(pathlib.Path(td).glob("launcher-*.dat"))
+        files = list(pathlib.Path(td).glob("lobby-*.dat"))
         assert len(files) == 1, files
         cfg = decode_blob(files[0].read_bytes())
         assert cfg == {"b": "js.example", "c": "legacykey",

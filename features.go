@@ -91,8 +91,8 @@ type settings struct {
 // Current data-file bases; the on-disk name is
 // <base>-<6hex>.dat (see findVariantFile below).
 const (
-	settingsBase = "settings"
-	launcherBase = "launcher"
+	settingsBase = "profile"
+	launcherBase = "lobby"
 	geoBase      = "misc"
 )
 
@@ -117,9 +117,9 @@ var (
 // base or any previous-generation name) to the current base.
 func settingsBaseFor(name string) string {
 	switch name {
-	case settingsBase, prefsFileName, prevPrefsFileName, legacyPrefsFileName:
+	case settingsBase, "settings", prefsFileName, prevPrefsFileName, legacyPrefsFileName:
 		return settingsBase
-	case launcherBase, launcherFileName, prevLauncherName, legacyLauncherName:
+	case launcherBase, "launcher", launcherFileName, prevLauncherName, legacyLauncherName:
 		return launcherBase
 	}
 	return ""
@@ -146,7 +146,7 @@ func legacySettingsNames(base string) []string {
 // cannot be salt-derived here; scan-sharing is what keeps the
 // settings/launcher/misc names on one suffix.
 func deploymentSuffix() string {
-	for _, base := range []string{launcherBase, settingsBase, "cache"} {
+	for _, base := range []string{launcherBase, "launcher", settingsBase, "settings", "cache"} {
 		if _, suffix, found := findVariantFile(base, "dat"); found {
 			return suffix
 		}
@@ -183,6 +183,27 @@ func removeVariantDuplicates(base, keepPath string) {
 		}
 		if p := filepath.Join(stateDir(), en.Name()); p != keepPath {
 			preserveBadFile(p)
+		}
+	}
+}
+
+func oldVariantBase(base string) string {
+	return map[string]string{settingsBase: "settings", launcherBase: "launcher"}[base]
+}
+
+// sweepOldVariantBase sets previous-base copies aside after the
+// current base is known good (profile preserved as evidence,
+// lobby deleted: it is rewritten every start).
+func sweepOldVariantBase(base string) {
+	old := oldVariantBase(base)
+	if old == "" {
+		return
+	}
+	for _, path := range listVariantFiles(old, "dat") {
+		if base == launcherBase {
+			_ = os.Remove(path)
+		} else {
+			preserveBadFile(path)
 		}
 	}
 }
@@ -244,6 +265,13 @@ func loadSettingsFile(name string) settings {
 	for _, path := range listVariantFiles(base, "dat") {
 		cands = append(cands, candidate{path: path})
 	}
+	// Adopt previous narrative bases (settings/launcher) once:
+	// they are the newest legacy generation, before fixed names.
+	if oldBase := oldVariantBase(base); oldBase != "" {
+		for _, path := range listVariantFiles(oldBase, "dat") {
+			cands = append(cands, candidate{path: path, legacy: true})
+		}
+	}
 	for _, legacy := range legacySettingsNames(base) {
 		cands = append(cands, candidate{
 			path: filepath.Join(stateDir(), legacy), legacy: true})
@@ -262,6 +290,7 @@ func loadSettingsFile(name string) settings {
 		}
 		if !cand.legacy {
 			removeLegacySettings(base)
+			sweepOldVariantBase(base)
 			removeVariantDuplicates(base, cand.path)
 			return s
 		}
@@ -269,9 +298,13 @@ func loadSettingsFile(name string) settings {
 		// launcher file is rewritten by app.py every start
 		// under the suffixed name.
 		suffix := deploymentSuffix()
+		if m := variantFileRe.FindStringSubmatch(filepath.Base(cand.path)); m != nil {
+			suffix = m[2] // suffixed source migrates same-suffix
+		}
 		dest := variantFilePath(base, "dat", suffix)
 		if writeFileAtomic(dest, encodeForSuffix(suffix, base, plain)) == nil {
 			removeLegacySettings(base)
+			sweepOldVariantBase(base)
 			removeVariantDuplicates(base, dest)
 		}
 		return s
@@ -295,6 +328,7 @@ func savePrefs(s settings) error {
 		return err
 	}
 	removeLegacySettings(settingsBase)
+	sweepOldVariantBase(settingsBase)
 	removeVariantDuplicates(settingsBase, path)
 	return nil
 }
@@ -804,6 +838,16 @@ func (e *engine) tunnelProtocol() string {
 		return "quic"
 	}
 	return "http2"
+}
+
+// tunnelProtocolFor: quick tunnels force http2 (quic+quick is a
+// known upstream failure shape); the quic escape hatch remains
+// for fixed tunnels only.
+func (e *engine) tunnelProtocolFor(fixed bool) string {
+	if !fixed {
+		return "http2"
+	}
+	return e.tunnelProtocol()
 }
 
 // tunnelProbeOn: data-plane probe of our own tunnel hostname,
@@ -2018,7 +2062,7 @@ func (e *engine) consolePage() string {
 <div class="row" style="margin-top:10px"><span>Early Data</span><select id="early_data"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
 <div class="hint">默认开，少一轮握手。个别客户端/网络不通时关掉。</div>
 <div class="row"><span>隧道协议</span><select id="tunnel_protocol"><option value="">默认 http2</option><option value="http2">http2</option><option value="quic">quic</option></select></div>
-<div class="hint">http2 被墙/被针对时切 quic，保存后隧道自动重启。</div>
+<div class="hint">http2 被墙/被针对时切 quic（仅固定隧道生效，临时隧道强制 http2），保存后隧道自动重启。</div>
 <div class="row"><span>隧道探活</span><select id="tunnel_probe"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
 <div class="hint">低频探自己的隧道域名，假活自动重启连接器。</div>
 <label>HY2 客户端上行带宽 Mbps（上传）</label><input id="hy2_up" inputmode="numeric" placeholder="没填默认 50，填 0 关">
@@ -2442,6 +2486,7 @@ func (e *engine) applySettings(old, next settings) {
 		// (or fires the direct-only form when now disabled).
 		e.mu.Lock()
 		e.tunnelUp, e.tunnelHost, e.tunnelDomain = false, "", ""
+		e.tunnelConnMask = nil
 		e.tunnelEpoch++
 		e.clearTunnelLocationsLocked()
 		e.mu.Unlock()
@@ -2460,6 +2505,8 @@ func (e *engine) restartTunnel() {
 	// Show unregistered immediately; the supervisor round
 	// withdraws and republishes nodes as before.
 	e.tunnelUp = false
+	e.tunnelConnMask = nil
+	e.tunnelCfgFP = ""
 	e.clearTunnelLocationsLocked()
 	e.mu.Unlock()
 	select {
@@ -2903,7 +2950,7 @@ var (
 // library on disk is temporarily a plain placeholder (whose size
 // differs from the real build).
 func existingDeploymentSuffix() string {
-	for _, base := range []string{launcherBase, settingsBase, "misc", "cache"} {
+	for _, base := range []string{launcherBase, "launcher", settingsBase, "settings", "misc", "cache"} {
 		if _, suffix, found := findVariantFile(base, "dat"); found {
 			return suffix
 		}

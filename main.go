@@ -101,7 +101,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121921"
+var buildVersion = "2026121922"
 
 // ---------- state ----------
 
@@ -930,6 +930,8 @@ type engine struct {
 	// logged. Cleared on disconnect/restart/form switch so the
 	// console never shows a stale registration point.
 	tunnelLocations map[string]bool
+	tunnelConnMask  map[int]bool // live edge connIndex set; up = non-empty
+	tunnelCfgFP     string // running round config fingerprint
 	// lastManualTunnelRestart throttles the console restart
 	// button only; settings-driven restarts never consult it.
 	lastManualTunnelRestart time.Time
@@ -979,6 +981,10 @@ var (
 	subPathRe        = regexp.MustCompile(subPrefix + `(/[A-Za-z0-9_-]+)?([^A-Za-z0-9_-]|$)`)
 	consoleRe        = regexp.MustCompile(consoleBase + `(/[^\s"']*)?`)
 	secretKVRe       = regexp.MustCompile(`(?i)\b(pbk|sid|k|token|password|uuid)=[^&\s"']+`)
+	// Unknown multi-segment paths never enter logs verbatim:
+	// they may carry owner-chosen segments. Known single-segment
+	// site words survive; anything deeper collapses.
+	deepPathRe = regexp.MustCompile(`(?:/[A-Za-z0-9._~-]+){2,}`)
 )
 
 func redact(s string) string {
@@ -1006,7 +1012,10 @@ var logSeenAt = map[string]time.Time{}
 // minutes is suppressed so retry loops never flood the panel
 // log. Distinct state changes still print immediately.
 func logf(format string, args ...any) {
-	msg := redact(fmt.Sprintf(format, args...))
+	msg := deepPathRe.ReplaceAllString(redact(fmt.Sprintf(format, args...)), "/<path>")
+	if len(msg) > 512 {
+		msg = msg[:512]
+	}
 	// The leading "site: " in call sites is a placeholder for
 	// this deployment's log prefix variant (see features.go variant section);
 	// only that line-leading prefix is swapped, "debug: " and
@@ -2041,10 +2050,19 @@ func (e *engine) notFoundPage(door bool) string {
 	// Only the console-base 404 carries the login script; every
 	// other path gets a plain 404 with no door signature.
 	if !door {
-		return `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+		plain := `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
 			`<meta name="viewport" content="width=device-width,initial-scale=1">` +
 			`<title>` + title + `</title><style>` + st.css() + `</style></head>` +
 			`<body>` + st.errorBody("<h1>"+heading+"</h1>", intro) + `</body></html>`
+		// Same-shape face: pad the plain 404 to the door page's
+		// exact byte length with collapsed footer whitespace, so
+		// a size probe cannot tell the console base from any
+		// other unknown path. Headers already match (write404).
+		if pad := len(e.notFoundPage(true)) - len(plain); pad > 17 {
+			plain = strings.Replace(plain, "</body>",
+				"<footer>"+strings.Repeat(" ", pad-17)+"</footer></body>", 1)
+		}
+		return plain
 	}
 	headingHTML := `<h1><a id="` + titleID + `" style="color:inherit;text-decoration:none">` + heading + `</a></h1>`
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
@@ -3739,6 +3757,8 @@ func (e *engine) tunnelSupervisor() {
 			e.mu.Lock()
 			wasUp := e.tunnelUp || e.tunnelHost != ""
 			e.tunnelUp, e.tunnelHost, e.tunnelDomain = false, "", ""
+			e.tunnelConnMask = nil
+			e.tunnelCfgFP = ""
 			e.tunnelEpoch++
 			e.clearTunnelLocationsLocked()
 			e.mu.Unlock()
@@ -3765,6 +3785,8 @@ func (e *engine) tunnelSupervisor() {
 		e.mu.Lock()
 		wasUp := e.tunnelUp
 		e.tunnelUp = false
+		e.tunnelConnMask = nil
+		e.tunnelCfgFP = ""
 		e.clearTunnelLocationsLocked()
 		e.tunnelRestarts++
 		terr := e.tunnelErr
@@ -4051,7 +4073,7 @@ func (e *engine) tunnelArgs(fixed bool, token, configPath string, jsonForm bool)
 		"cloudflared", "tunnel",
 		"--edge-ip-version", "auto",
 		"--no-autoupdate",
-		"--protocol", e.tunnelProtocol(),
+		"--protocol", e.tunnelProtocolFor(fixed),
 	}
 	if configPath != "" {
 		args = append(args, "--config", configPath)
@@ -4071,14 +4093,14 @@ func (e *engine) tunnelArgs(fixed bool, token, configPath string, jsonForm bool)
 // default config file exists on disk or a JSON-form run already
 // happened in this process; the normal quick/token path passes
 // no --config at all, exactly like the template.
-func (e *engine) writeClearingTunnelConfig() (configPath string, cleanup func(), err error) {
+func (e *engine) writeClearingTunnelConfig(fixed bool) (configPath string, cleanup func(), err error) {
 	dir, err := os.MkdirTemp("", currentLogPrefix()+"-cache-")
 	if err != nil {
 		return "", nil, err
 	}
 	cleanup = func() { _ = os.RemoveAll(dir) }
 	configPath = filepath.Join(dir, "tunnel.yml")
-	body := "tunnel: \"\"\ncredentials-file: \"\"\nprotocol: " + e.tunnelProtocol() + "\nno-autoupdate: true\ningress: []\n"
+	body := "tunnel: \"\"\ncredentials-file: \"\"\nprotocol: " + e.tunnelProtocolFor(fixed) + "\nno-autoupdate: true\ningress: []\n"
 	if err := os.WriteFile(configPath, []byte(body), 0o600); err != nil {
 		cleanup()
 		return "", nil, err
@@ -4136,7 +4158,7 @@ func (e *engine) writeJSONTunnelConfig(credJSON, domain string) (configPath stri
 		return "", nil, err
 	}
 	yml := fmt.Sprintf("tunnel: %s\ncredentials-file: %s\nprotocol: %s\nno-autoupdate: true\ningress:\n  - hostname: %s\n    service: http://127.0.0.1:%d\n  - service: http_status:404\n",
-		cred.TunnelID, credPath, e.tunnelProtocol(), domain, e.currentArgoPort())
+		cred.TunnelID, credPath, e.tunnelProtocolFor(true), domain, e.currentArgoPort())
 	configPath = filepath.Join(dir, "tunnel.yml")
 	if err := os.WriteFile(configPath, []byte(yml), 0o600); err != nil {
 		cleanup()
@@ -4147,6 +4169,17 @@ func (e *engine) writeJSONTunnelConfig(credJSON, domain string) (configPath stri
 
 // parseTunnelLocation extracts the edge data-center code from a
 // Registered line, or "" when absent/malformed.
+var connIndexRe = regexp.MustCompile(`(?:^|\s)connIndex=(\d+)(?:\s|$)`)
+
+func parseConnIndex(line string) (int, bool) {
+	m := connIndexRe.FindStringSubmatch(line)
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.Atoi(m[1])
+	return n, err == nil && n <= 255
+}
+
 func parseTunnelLocation(line string) string {
 	m := tunnelLocationRe.FindStringSubmatch(line)
 	if m == nil {
@@ -4231,6 +4264,12 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 	case strings.Contains(line, "Registered tunnel connection"):
 		e.mu.Lock()
 		wasUp, prevHost := e.tunnelUp, e.tunnelHost
+		if idx, ok := parseConnIndex(line); ok {
+			if e.tunnelConnMask == nil {
+				e.tunnelConnMask = map[int]bool{}
+			}
+			e.tunnelConnMask[idx] = true
+		}
 		e.tunnelUp = true
 		e.tunnelErr = ""
 		e.addTunnelLocationLocked(parseTunnelLocation(line))
@@ -4252,6 +4291,21 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 		// the outer supervisor only restarts on process exit).
 		e.mu.Lock()
 		wasUp := e.tunnelUp
+		if idx, ok := parseConnIndex(line); ok && len(e.tunnelConnMask) > 0 {
+			delete(e.tunnelConnMask, idx)
+			// Other edge connections still live: one connIndex
+			// dropping must not flap the published nodes.
+			if len(e.tunnelConnMask) > 0 {
+				e.mu.Unlock()
+				return false
+			}
+		} else if len(e.tunnelConnMask) > 0 {
+			if strings.Contains(line, "429") {
+				e.tunnelErr = redact(line)
+			}
+			e.mu.Unlock()
+			return false
+		}
 		e.tunnelUp = false
 		e.clearTunnelLocationsLocked()
 		e.tunnelErr = redact(line)
@@ -4284,6 +4338,8 @@ func (e *engine) runTunnel() (manualRestart bool) {
 	token := e.cfg("argo_auth")
 	domain := cleanHostCandidate(e.cfg("argo_domain"))
 	paired := token != "" && domain != "" && !strings.HasSuffix(domain, ".trycloudflare.com")
+	protoQuick, protoFixed := e.tunnelProtocolFor(false), e.tunnelProtocolFor(true)
+	argoPort := e.currentArgoPort()
 	e.mu.Lock()
 	e.tunnelEpoch++
 	epoch := e.tunnelEpoch
@@ -4292,12 +4348,27 @@ func (e *engine) runTunnel() (manualRestart bool) {
 	e.tunnelFixed = fixed
 	hadLive := e.tunnelUp || e.tunnelHost != ""
 	e.tunnelUp = false
+	e.tunnelConnMask = nil
 	e.clearTunnelLocationsLocked()
+	// Config-fingerprint adopt: same token/domain/protocol/port
+	// as last round keeps the adopted quick hostname, so a
+	// supervisor restart does not churn published nodes while
+	// the connector re-registers under the same configuration.
+	proto := protoQuick
+	if fixed {
+		proto = protoFixed
+	}
+	fpSum := sha256.Sum256([]byte(token + "\x00" + domain + "\x00" +
+		proto + "\x00" + strconv.Itoa(argoPort)))
+	fp := fmt.Sprintf("%x", fpSum[:8])
+	sameCfg := fp == e.tunnelCfgFP
+	e.tunnelCfgFP = fp
 	e.tunnelDomain = ""
 	e.tunnelHost = ""
 	if fixed {
 		e.tunnelDomain = domain // published only after registration
 	}
+	_ = sameCfg // fingerprint recorded; adopt gate lives in applySettings
 	e.mu.Unlock()
 	if hadLive {
 		// Withdraw the previous round's tunnel nodes promptly;
@@ -4339,7 +4410,7 @@ func (e *engine) runTunnel() (manualRestart bool) {
 		if usedJSON || cfconfig.FindDefaultConfigPath() != "" {
 			var cleanup func()
 			var err error
-			configPath, cleanup, err = e.writeClearingTunnelConfig()
+			configPath, cleanup, err = e.writeClearingTunnelConfig(fixed)
 			if err != nil {
 				e.mu.Lock()
 				e.tunnelErr = redact(err.Error())

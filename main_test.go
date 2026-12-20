@@ -402,7 +402,7 @@ func TestIsolateTunnelEnv(t *testing.T) {
 }
 
 func TestClearingTunnelConfig(t *testing.T) {
-	path, cleanup, err := testEngine().writeClearingTunnelConfig()
+	path, cleanup, err := testEngine().writeClearingTunnelConfig(false)
 	if err != nil {
 		t.Fatalf("writeClearingTunnelConfig: %v", err)
 	}
@@ -1903,7 +1903,7 @@ func TestRound5BScoresSuffixedMigration(t *testing.T) {
 var variantNameRe = regexp.MustCompile(`^[a-z]+-[0-9a-f]{6}\.dat$`)
 
 // Round 5C: previous-generation settings/launcher files migrate
-// onto settings-<suffix>.dat / launcher-<suffix>.dat with values
+// onto profile-<suffix>.dat / lobby-<suffix>.dat with values
 // intact, one shared deployment suffix, and no legacy copy left.
 func TestSettingsSuffixMigrationRound5c(t *testing.T) {
 	dir := t.TempDir()
@@ -1921,7 +1921,7 @@ func TestSettingsSuffixMigrationRound5c(t *testing.T) {
 	}
 	path, suffix, found := findVariantFile(settingsBase, "dat")
 	if !found || !variantNameRe.MatchString(filepath.Base(path)) {
-		t.Fatalf("migrated settings file = %q found=%v, want settings-<6hex>.dat", path, found)
+		t.Fatalf("migrated settings file = %q found=%v, want profile-<6hex>.dat", path, found)
 	}
 	// Reload and save keep the same suffix (scan-stable).
 	if got := loadSettingsFile(settingsBase); got.Prefix != "HK" {
@@ -1950,7 +1950,7 @@ func TestSettingsSuffixMigrationRound5c(t *testing.T) {
 	}
 	lpath, lsuffix, found := findVariantFile(launcherBase, "dat")
 	if !found || lsuffix != suffix || !variantNameRe.MatchString(filepath.Base(lpath)) {
-		t.Fatalf("launcher file = %q suffix %q, want launcher-%s.dat", lpath, lsuffix, suffix)
+		t.Fatalf("launcher file = %q suffix %q, want lobby-%s.dat", lpath, lsuffix, suffix)
 	}
 
 	// The branded generation migrates the same way.
@@ -1966,7 +1966,7 @@ func TestSettingsSuffixMigrationRound5c(t *testing.T) {
 		t.Fatal("branded settings file left behind after migration")
 	}
 	if _, _, found := findVariantFile(settingsBase, "dat"); !found {
-		t.Fatal("no settings-<suffix>.dat after branded migration")
+		t.Fatal("no profile-<suffix>.dat after branded migration")
 	}
 }
 

@@ -1605,3 +1605,34 @@ func TestDiagLineCapture(t *testing.T) {
 		t.Errorf("console ring missing diag line")
 	}
 }
+
+func TestDoorPlain404SameSize(t *testing.T) {
+	e := &engine{st: &state{VariantSalt: "test-salt"}}
+	plain, door := e.notFoundPage(false), e.notFoundPage(true)
+	if len(plain) != len(door) {
+		t.Fatalf("plain %dB door %dB, want equal", len(plain), len(door))
+	}
+	if strings.Contains(plain, "<script") || strings.Contains(plain, "password") {
+		t.Fatal("plain 404 gained door tokens")
+	}
+}
+
+func TestConnIndexMaskNoFlap(t *testing.T) {
+	e := &engine{st: &state{}}
+	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=0 location=hkg01")
+	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=1 location=hkg02")
+	e.handleTunnelLogLine("ERR Connection terminated connIndex=0")
+	e.mu.Lock()
+	up := e.tunnelUp
+	e.mu.Unlock()
+	if !up {
+		t.Fatal("one connIndex dropping flapped tunnel down")
+	}
+	e.handleTunnelLogLine("ERR Connection terminated connIndex=1")
+	e.mu.Lock()
+	up = e.tunnelUp
+	e.mu.Unlock()
+	if up {
+		t.Fatal("last connIndex dropping did not mark down")
+	}
+}

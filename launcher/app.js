@@ -30,7 +30,7 @@ const crypto = require("crypto");
 const APP_DIR = __dirname;
 const DATA_DIR = process.env.STATE_DIR || APP_DIR;
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121921;
+const BUILD_VERSION = 2026121922;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -104,7 +104,7 @@ function assetRefreshDisabled() {
     process.env.PREVIEW_UPDATE === "0" || process.env.IMGKIT_UPDATE === "0";
 }
 
-const VARIANT_FILE_RE = /^(launcher|settings|geo|misc|cache)-([0-9a-f]{6})\.dat$/;
+const VARIANT_FILE_RE = /^(lobby|launcher|profile|settings|geo|misc|cache)-([0-9a-f]{6})\.dat$/;
 let suffixCache = null;
 function deploymentSuffix() {
   // Reuse the suffix a sibling data file already carries
@@ -113,7 +113,7 @@ function deploymentSuffix() {
   if (suffixCache) return suffixCache;
   let names = [];
   try { names = fs.readdirSync(DATA_DIR); } catch { /* fresh dir */ }
-  for (const base of ["launcher", "settings", "cache"]) {
+  for (const base of ["lobby", "launcher", "profile", "settings", "cache"]) {
     let best = null;
     for (const name of names) {
       const match = VARIANT_FILE_RE.exec(name);
@@ -166,7 +166,7 @@ function writeLauncherConfig() {
   const lines = [];
   for (let i = 0; i < b64.length; i += width) lines.push(b64.slice(i, i + width));
   const body = lines.join("\n") + "\n" + "\n".repeat(pad);
-  const name = "launcher-" + deploymentSuffix() + ".dat";
+  const name = "lobby-" + deploymentSuffix() + ".dat";
   const target = path.join(DATA_DIR, name);
   const tmp = target + ".tmp-" + process.pid;
   fs.writeFileSync(tmp, body, { mode: 0o600 });
@@ -181,7 +181,7 @@ function writeLauncherConfig() {
     for (const entry of fs.readdirSync(DATA_DIR)) {
       const match = VARIANT_FILE_RE.exec(entry);
       if (stale.includes(entry) ||
-          (match && match[1] === "launcher" && entry !== name)) {
+          (match && (match[1] === "lobby" || match[1] === "launcher") && entry !== name)) {
         try { fs.unlinkSync(path.join(DATA_DIR, entry)); } catch { /* gone */ }
       }
     }

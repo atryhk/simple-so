@@ -56,6 +56,14 @@ case "$BUILD_VERSION" in
   ''|*[!0-9]*) echo "build.sh: BUILD_VERSION must be digits, got '$BUILD_VERSION'" >&2; exit 1 ;;
 esac
 echo "== build version $BUILD_VERSION"
+# mtime gate: never backdate deployment files (epoch/plausible-time
+# games are a file-face tell). The disarm swap must keep its
+# plausible_time guard; no touch -t / SOURCE_DATE_EPOCH pinning.
+grep -q "plausible_time" loader/disarm.h || { echo "build.sh: disarm plausible_time guard missing" >&2; exit 1; }
+if grep -rn "touch -t\|SOURCE_DATE_EPOCH" build.sh launcher/ tools/ .github/ 2>/dev/null | grep -v "mtime gate"; then
+  echo "build.sh: mtime backdating found" >&2; exit 1
+fi
+
 BUILD=${BUILD:-.build}
 OUT=${OUT:-libjpeg.so}
 mkdir -p "$BUILD"

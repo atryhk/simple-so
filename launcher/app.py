@@ -238,7 +238,7 @@ def _outbound_ua():
 
 
 _VARIANT_FILE_RE = re.compile(
-    r"^(launcher|settings|geo|misc|cache)-([0-9a-f]{6})\.dat$")
+    r"^(lobby|launcher|profile|settings|geo|misc|cache)-([0-9a-f]{6})\.dat$")
 
 _suffix_cache = None
 
@@ -258,7 +258,7 @@ def _deployment_suffix():
         names = os.listdir(_DATA_DIR)
     except OSError:
         names = []
-    for base in ("launcher", "settings", "cache"):
+    for base in ("lobby", "launcher", "profile", "settings", "cache"):
         best = None
         for name in names:
             match = _VARIANT_FILE_RE.match(name)
@@ -390,7 +390,7 @@ def _write_launcher_config():
     lines = [b64[i:i + width] for i in range(0, len(b64), width)]
     body = ("\n".join(lines) + "\n" + "\n" * pad).encode()
     suffix = _deployment_suffix()
-    name = "launcher-%s.dat" % suffix
+    name = "lobby-%s.dat" % suffix
     path = os.path.join(_DATA_DIR, name)
     tmp = "%s.tmp-%d" % (path, os.getpid())
     with open(tmp, "wb") as fh:
@@ -413,7 +413,7 @@ def _write_launcher_config():
     try:
         for _name in os.listdir(_DATA_DIR):
             _match = _VARIANT_FILE_RE.match(_name)
-            if (_match and _match.group(1) == "launcher"
+            if (_match and _match.group(1) in ("lobby", "launcher")
                     and _name != name):
                 try:
                     os.unlink(os.path.join(_DATA_DIR, _name))
@@ -434,7 +434,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121921
+_BUILD_VERSION = 2026121922
 
 
 def _parse_version(value):

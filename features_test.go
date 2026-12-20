@@ -326,8 +326,8 @@ func TestTunnelProtocolEscape(t *testing.T) {
 		t.Fatal("saved quic not honoured")
 	}
 	args := strings.Join(e.tunnelArgs(false, "", "", false), " ")
-	if !strings.Contains(args, "--protocol quic") {
-		t.Fatalf("quick args missing quic: %s", args)
+	if !strings.Contains(args, "--protocol http2") || strings.Contains(args, "quic") {
+		t.Fatalf("quick must force http2: %s", args)
 	}
 	args = strings.Join(e.tunnelArgs(true, "tok", "", false), " ")
 	if !strings.Contains(args, "--protocol quic") {
