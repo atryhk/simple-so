@@ -2534,7 +2534,7 @@ func TestDamagedPrefsPreserved(t *testing.T) {
 	if err := savePrefs(settings{ConsolePass: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	path := variantPath(t, dir, "settings", "dat")
+	path := variantPath(t, dir, settingsBase, "dat")
 	raw, _ := os.ReadFile(path)
 	if err := os.WriteFile(path, raw[:len(raw)/3], 0o600); err != nil {
 		t.Fatal(err)
