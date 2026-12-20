@@ -84,6 +84,8 @@ type settings struct {
 	// TunnelProbe: low-frequency data-plane probe of our own
 	// tunnel hostname; nil = default on.
 	TunnelProbe *bool `json:"y,omitempty"`
+	// HY2Obfs: Salamander obfuscation password; empty = off.
+	HY2Obfs string `json:"z,omitempty"`
 }
 
 // Current data-file bases; the on-disk name is
@@ -315,6 +317,7 @@ var envAliases = map[string][]string{
 	"dns":         {"DNS_SERVER"},
 	"hy2_up":      {"HY2_UP_MBPS"},
 	"hy2_down":    {"HY2_DOWN_MBPS"},
+	"hy2_obfs":    {"HY2_OBFS_PASSWORD"},
 	"max_conn":    {"MAX_CONN"},
 	// ARGO_ prefix on purpose: TUNNEL_* names are scrubbed from
 	// the environment while the connector runs.
@@ -349,6 +352,8 @@ func (s settings) get(key string) string {
 		return s.HY2Up
 	case "hy2_down":
 		return s.HY2Down
+	case "hy2_obfs":
+		return s.HY2Obfs
 	case "sni":
 		return s.SNI
 	case "fp":
@@ -437,6 +442,7 @@ type effectiveConfig struct {
 	DNSSystem     bool
 	HY2ClientUp   int // client upload Mbps, 0 = off
 	HY2ClientDown int // client download Mbps, 0 = off
+	HY2Obfs       string
 	FP            string
 	Fronts        []frontEntry
 	Prefix        string // cleaned
@@ -491,7 +497,7 @@ func (e *engine) effective() effectiveConfig {
 	dns := get("dns")
 	return effectiveConfig{
 		SNI: sni, DNS: dns, DNSSystem: strings.EqualFold(dns, "system"),
-		HY2ClientUp: up, HY2ClientDown: down, FP: fp, Fronts: fronts,
+		HY2ClientUp: up, HY2ClientDown: down, HY2Obfs: get("hy2_obfs"), FP: fp, Fronts: fronts,
 		Prefix:     cleanPrefix(get("prefix")),
 		ArgoDomain: cleanHostCandidate(get("argo_domain")),
 		ArgoAuth:   get("argo_auth"),
@@ -2017,6 +2023,9 @@ func (e *engine) consolePage() string {
 <div class="hint">低频探自己的隧道域名，假活自动重启连接器。</div>
 <label>HY2 客户端上行带宽 Mbps（上传）</label><input id="hy2_up" inputmode="numeric" placeholder="没填默认 50，填 0 关">
 <label>HY2 客户端下行带宽 Mbps（下载）</label><input id="hy2_down" inputmode="numeric" placeholder="没填默认 100，填 0 关">
+<div class="hint">填了带宽走定速猛发，面板 CPU 小或断流时上下行双填 0 切 BBR 更稳。</div>
+<label>HY2 混淆密码</label><input id="hy2_obfs" type="password" placeholder="没填不开混淆，填了保存后重新导入节点">
+<div class="hint">混淆打散包头特征，防运营商按协议限速；多一层加解密，CPU 小慎开。</div>
 <label>REALITY 借用域名 <code>SNI</code></label><input id="sni" placeholder="没填默认 www.iij.ad.jp">
 <label>客户端指纹 <code>fp</code></label><input id="fp" placeholder="没填默认 chrome">
 <label>DNS 服务器</label><input id="dns" placeholder="没填默认 1.1.1.1，填 system 用系统解析">
@@ -2028,7 +2037,7 @@ func (e *engine) consolePage() string {
 <button class="primary" id="saveBtn" onclick="save()">保存并生效</button></div></div>
 <script>
 let state={};
-const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferred','sub_path','bot_token','chat_id','prefix','console_pass','hy2_up','hy2_down','sni','fp','dns','max_conn'];
+const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferred','sub_path','bot_token','chat_id','prefix','console_pass','hy2_up','hy2_down','hy2_obfs','sni','fp','dns','max_conn'];
 const S=['tunnel_enable','tg_enable','early_data','tunnel_protocol','tunnel_probe'];
 function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none'}
 function copyFallback(s){const ta=document.createElement('textarea');ta.value=s;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.left='0';ta.style.opacity='0';ta.style.fontSize='16px';document.body.appendChild(ta);try{ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);return document.execCommand('copy')}catch(e){return false}finally{ta.remove()}}
@@ -2092,7 +2101,7 @@ func (e *engine) consoleState() map[string]any {
 		"argo_auth": "", "node_host": saved.NodeHost, "node_port": saved.NodePort,
 		"preferred": saved.Preferred, "sub_path": saved.SubPath,
 		"bot_token": "", "chat_id": saved.ChatID, "prefix": saved.Prefix,
-		"console_pass": "", "hy2_up": saved.HY2Up, "hy2_down": saved.HY2Down,
+		"console_pass": "", "hy2_up": saved.HY2Up, "hy2_down": saved.HY2Down, "hy2_obfs": saved.HY2Obfs,
 		"sni": saved.SNI, "fp": saved.FP, "dns": saved.DNS, "max_conn": saved.MaxConn,
 		"tunnel_enable": boolStr(saved.TunnelEnable), "tg_enable": boolStr(saved.TGEnable),
 		"early_data":      boolStr(saved.EarlyData),
@@ -2356,7 +2365,7 @@ func (e *engine) applySettings(old, next settings) {
 		old.ArgoAuthCleared != next.ArgoAuthCleared ||
 		old.ArgoPort != next.ArgoPort || old.TunnelProtocol != next.TunnelProtocol
 	coreChanged := old.ArgoPort != next.ArgoPort || boolStr(old.EarlyData) != boolStr(next.EarlyData) ||
-		old.HY2Up != next.HY2Up || old.HY2Down != next.HY2Down ||
+		old.HY2Up != next.HY2Up || old.HY2Down != next.HY2Down || old.HY2Obfs != next.HY2Obfs ||
 		old.SNI != next.SNI || old.DNS != next.DNS
 	// Direct host: a publishable hand-filled value wins; clearing
 	// it restores detection (launcher value, panel allocation,

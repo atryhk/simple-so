@@ -648,6 +648,31 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 	}
 }
 
+
+// Obfs password must reach inbound, link and Clash from one
+// source; empty means no obfs anywhere (stock behaviour).
+func TestHY2Obfs(t *testing.T) {
+	e := testEngine()
+	e.saved.HY2Obfs = "obfs-pw"
+	cfg := string(e.buildBoxConfig())
+	if !strings.Contains(cfg, `"obfs":{"password":"obfs-pw","type":"salamander"}`) &&
+		!strings.Contains(cfg, `"type":"salamander"`) {
+		t.Fatalf("inbound missing obfs: %s", cfg)
+	}
+	joined := strings.Join(e.nodesFrom(e.snapshot()), "\n")
+	if !strings.Contains(joined, "obfs=salamander&obfs-password=obfs-pw") {
+		t.Fatalf("link missing obfs: %s", joined)
+	}
+	y := e.clashFrom(e.snapshot())
+	if !strings.Contains(y, "obfs: salamander") || !strings.Contains(y, `obfs-password: "obfs-pw"`) {
+		t.Fatalf("clash missing obfs:\n%s", y)
+	}
+	e.saved.HY2Obfs = ""
+	if strings.Contains(string(e.buildBoxConfig()), "salamander") {
+		t.Fatal("empty obfs must ship no obfs inbound")
+	}
+}
+
 // Console save path must accept 0 = off for HY2 sides (the
 // placeholder promises it) while ports still reject 0.
 func TestHY2ZeroValidates(t *testing.T) {

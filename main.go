@@ -101,7 +101,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121920"
+var buildVersion = "2026121921"
 
 // ---------- state ----------
 
@@ -1762,6 +1762,9 @@ func (e *engine) buildBoxConfig() []byte {
 	} else {
 		hy2["ignore_client_bandwidth"] = true
 	}
+	if eff.HY2Obfs != "" {
+		hy2["obfs"] = map[string]any{"type": "salamander", "password": eff.HY2Obfs}
+	}
 	wsTr := func(path string) map[string]any { return vmessTransport(earlyData, path) }
 	cfg := map[string]any{
 		"log": map[string]any{"disabled": true},
@@ -2479,6 +2482,7 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		setStr(&next.Prefix, "prefix")
 		setStr(&next.HY2Up, "hy2_up")
 		setStr(&next.HY2Down, "hy2_down")
+		setStr(&next.HY2Obfs, "hy2_obfs")
 		setStr(&next.SNI, "sni")
 		setStr(&next.FP, "fp")
 		setStr(&next.DNS, "dns")
@@ -4602,6 +4606,7 @@ type nodeParams struct {
 	fronts    []frontEntry
 	ed        string
 	hy2Pin    string
+	hy2Obfs   string
 }
 
 // certFingerprint is the official HY2 pinSHA256 value: SHA-256
@@ -4646,7 +4651,7 @@ func (e *engine) nodeParams(s publishSnapshot) nodeParams {
 	}
 	return nodeParams{snap: s, sni: sni, fp: eff.FP, hy2Up: up, hy2Down: down,
 		front: front, frontPort: frontPort, fronts: fronts, ed: ed,
-		hy2Pin: certFingerprint(e.st.CertPEM)}
+		hy2Pin: certFingerprint(e.st.CertPEM), hy2Obfs: eff.HY2Obfs}
 }
 
 // nodesFrom applies the per-node publish gate: direct nodes only
@@ -4684,6 +4689,9 @@ func (e *engine) nodesFromParams(p nodeParams) []string {
 	}
 	if p.hy2Down > 0 {
 		hy2bw += fmt.Sprintf("&downmbps=%d&down=%d", p.hy2Down, p.hy2Down)
+	}
+	if p.hy2Obfs != "" {
+		hy2bw += "&obfs=salamander&obfs-password=" + url.QueryEscape(p.hy2Obfs)
 	}
 	links := []string{}
 	if s.nodeReady {
@@ -4826,6 +4834,9 @@ func (e *engine) clashFromParams(p nodeParams) string {
 		}
 		if p.hy2Pin != "" {
 			hy2 = append(hy2, "fingerprint: "+yamlStr(p.hy2Pin))
+		}
+		if p.hy2Obfs != "" {
+			hy2 = append(hy2, "obfs: salamander", "obfs-password: "+yamlStr(p.hy2Obfs))
 		}
 		proxy(hy2...)
 	}
