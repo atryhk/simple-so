@@ -3384,9 +3384,82 @@ func (e *engine) runCronJob(j cronJob) {
 	cronMu.Unlock()
 }
 
+
+// cleanupOldFiles is the built-in housekeeping king asked
+// for: .bad-* evidence, diag and old logs must not pile up
+// on a small panel disk forever. Conservative by design:
+// .bad-* older than 7 days go (newest 5 always kept as
+// evidence), misc-diag.dat over 512KB keeps its tail,
+// *.log older than 14 days go and over 5MB keep the tail,
+// stale .tmp-* editor leftovers over an hour go. State,
+// settings (.prev included), launcher and codec files are
+// never touched. Runs at startup and every 6 hours from
+// cronLoop; failures are silent best-effort.
+func cleanupOldFiles(dir string, now time.Time) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	type cand struct {
+		path string
+		mt   time.Time
+		size int64
+	}
+	var bads []cand
+	removed := 0
+	trimTail := func(path string, keep int64) {
+		raw, err := readFileTail(path, keep)
+		if err != nil {
+			return
+		}
+		_ = os.WriteFile(path, raw, 0o600)
+	}
+	for _, en := range entries {
+		if en.IsDir() {
+			continue
+		}
+		info, err := en.Info()
+		if err != nil {
+			continue
+		}
+		name, path := en.Name(), filepath.Join(dir, en.Name())
+		age := now.Sub(info.ModTime())
+		switch {
+		case strings.Contains(name, ".bad-"):
+			bads = append(bads, cand{path, info.ModTime(), info.Size()})
+		case name == "misc-diag.dat":
+			if info.Size() > 512<<10 {
+				trimTail(path, 64<<10)
+			}
+		case strings.HasPrefix(name, ".tmp-"):
+			if age > time.Hour && os.Remove(path) == nil {
+				removed++
+			}
+		case strings.HasSuffix(name, ".log"):
+			if age > 14*24*time.Hour {
+				if os.Remove(path) == nil {
+					removed++
+				}
+			} else if info.Size() > 5<<20 {
+				trimTail(path, 1<<20)
+			}
+		}
+	}
+	sort.Slice(bads, func(i, j int) bool { return bads[i].mt.After(bads[j].mt) })
+	for i, b := range bads {
+		if i >= 5 && now.Sub(b.mt) > 7*24*time.Hour {
+			if os.Remove(b.path) == nil {
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
 // cronLoop ticks each minute; jobs run in the working dir.
 func (e *engine) cronLoop() {
 	lastMin := -1
+	lastClean := time.Time{}
 	for {
 		select {
 		case <-e.quit:
@@ -3395,6 +3468,10 @@ func (e *engine) cronLoop() {
 		}
 		now := time.Now()
 		e.monitorState() // keep spark history warm server-side
+		if lastClean.IsZero() || now.Sub(lastClean) >= 6*time.Hour {
+			lastClean = now
+			cleanupOldFiles(consoleFileRoot(), now)
+		}
 		if now.Minute() == lastMin {
 			continue
 		}

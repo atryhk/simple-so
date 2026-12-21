@@ -3429,3 +3429,58 @@ func TestCronExpr(t *testing.T) {
 		t.Fatal("cronDue wrong")
 	}
 }
+
+func TestCleanupOldFiles(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	old := now.Add(-30 * 24 * time.Hour)
+	mk := func(name string, mt time.Time, size int) {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, make([]byte, size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 7; i++ {
+		mk("cache-x.dat.bad-1-"+string(rune('a'+i)), old.Add(time.Duration(i)*time.Hour), 10)
+	}
+	mk("misc-diag.dat", now, 600<<10)
+	mk("old.log", old, 10)
+	mk("big.log", now, 6<<20)
+	mk(".tmp-stale", now.Add(-2*time.Hour), 10)
+	mk("cache-x.dat", old, 10)
+	mk("profile-x.dat.prev", old, 10)
+	cleanupOldFiles(dir, now)
+	entries, _ := os.ReadDir(dir)
+	names := map[string]int64{}
+	for _, en := range entries {
+		info, _ := en.Info()
+		names[en.Name()] = info.Size()
+	}
+	bad := 0
+	for n := range names {
+		if strings.Contains(n, ".bad-") {
+			bad++
+		}
+	}
+	if bad != 5 {
+		t.Fatalf("bad kept = %d, want newest 5: %v", bad, names)
+	}
+	if _, ok := names["old.log"]; ok {
+		t.Fatal("old.log must go")
+	}
+	if names["misc-diag.dat"] > 64<<10 || names["big.log"] > 1<<20 {
+		t.Fatalf("tails not trimmed: %v", names)
+	}
+	if _, ok := names[".tmp-stale"]; ok {
+		t.Fatal("stale tmp must go")
+	}
+	if _, ok := names["cache-x.dat"]; !ok {
+		t.Fatal("state file must never be cleaned")
+	}
+	if _, ok := names["profile-x.dat.prev"]; !ok {
+		t.Fatal("settings backup must never be cleaned")
+	}
+}
