@@ -3074,7 +3074,7 @@ func TestMemBudgetTiers(t *testing.T) {
 		{192, 168, 100},
 		{256, 224, 100},
 		{512, 480, 100},
-		{1024, 992, 100},
+		{1024, 992, 150},
 	} {
 		soft, gc := memBudgetForMode(tc.limit, "auto")
 		if soft != tc.soft || gc != tc.gc {
