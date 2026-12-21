@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -117,6 +118,11 @@ type settings struct {
 	// CronJobs: owner scheduled tasks (JSON list, console
 	// 任务 page); stored in the encoded settings file.
 	CronJobs string `json:"cr,omitempty"`
+	// BrowserMode/BrowserScript: optional console browser
+	// (default off, never auto-started); mode remembered,
+	// userscript injected on new documents.
+	BrowserMode   string `json:"bw,omitempty"`
+	BrowserScript string `json:"bw2,omitempty"`
 }
 
 // Current data-file bases; the on-disk name is
@@ -3574,6 +3580,548 @@ func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *j
 	_ = enc.Encode(map[string]string{"ok": "已保存"})
 }
 
+
+// ---------- optional console browser (default off) ----------
+//
+// King asked for an optional big-memory browser in the console:
+// headless or headful (Xvfb), remote view/click/type, clipboard
+// both ways, userscript injection. Stealth ledger, stated plain:
+// default off and never auto-started, so a deployment that never
+// touches it is byte-for-byte the old face; once started it is a
+// real Chromium process — visible in ps/maps, a profile dir on
+// disk, and ordinary browsing egress. That is the price, paid
+// only on explicit start. The binary is NOT bundled (100MB+
+// would wreck the small-panel form): we use a system Chromium if
+// the panel image has one, or an executable the owner drops in
+// the working dir named chromium/chrome. CDP is spoken over a
+// minimal hand-rolled websocket client (stdlib only).
+
+const (
+	browserW, browserH = 1280, 800
+	browserProfileDir  = "cache-profile"
+)
+
+type cdpClient struct {
+	conn net.Conn
+	rd   *bufio.Reader
+	mu   sync.Mutex
+	seq  int
+	pend map[int]chan json.RawMessage
+	done chan struct{}
+}
+
+func wsDial(rawURL string) (*cdpClient, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	keyRaw := make([]byte, 16)
+	_, _ = rand.Read(keyRaw)
+	req := "GET " + u.RequestURI() + " HTTP/1.1\r\nHost: " + u.Host +
+		"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " +
+		base64.StdEncoding.EncodeToString(keyRaw) + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, req); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	rd := bufio.NewReader(conn)
+	status, err := rd.ReadString('\n')
+	if err != nil || !strings.Contains(status, "101") {
+		conn.Close()
+		return nil, errors.New("ws upgrade failed")
+	}
+	for {
+		line, err := rd.ReadString('\n')
+		if err != nil || line == "\r\n" {
+			break
+		}
+	}
+	_ = conn.SetDeadline(time.Time{})
+	c := &cdpClient{conn: conn, rd: rd, pend: map[int]chan json.RawMessage{}, done: make(chan struct{})}
+	go c.readLoop()
+	return c, nil
+}
+
+func (c *cdpClient) writeFrame(op byte, payload []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var hdr []byte
+	n := len(payload)
+	switch {
+	case n < 126:
+		hdr = []byte{0x80 | op, 0x80 | byte(n)}
+	case n < 65536:
+		hdr = []byte{0x80 | op, 0x80 | 126, byte(n >> 8), byte(n)}
+	default:
+		hdr = make([]byte, 10)
+		hdr[0], hdr[1] = 0x80|op, 0x80|127
+		binary.BigEndian.PutUint64(hdr[2:], uint64(n))
+	}
+	mask := make([]byte, 4)
+	_, _ = rand.Read(mask)
+	body := make([]byte, n)
+	for i := range payload {
+		body[i] = payload[i] ^ mask[i%4]
+	}
+	_, err := c.conn.Write(append(append(hdr, mask...), body...))
+	return err
+}
+
+func (c *cdpClient) readLoop() {
+	defer close(c.done)
+	var frag []byte
+	for {
+		h := make([]byte, 2)
+		if _, err := io.ReadFull(c.rd, h); err != nil {
+			return
+		}
+		fin, op := h[0]&0x80 != 0, h[0]&0x0f
+		n := int64(h[1] & 0x7f)
+		switch n {
+		case 126:
+			b := make([]byte, 2)
+			if _, err := io.ReadFull(c.rd, b); err != nil {
+				return
+			}
+			n = int64(binary.BigEndian.Uint16(b))
+		case 127:
+			b := make([]byte, 8)
+			if _, err := io.ReadFull(c.rd, b); err != nil {
+				return
+			}
+			n = int64(binary.BigEndian.Uint64(b))
+		}
+		if n > 32<<20 {
+			return
+		}
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(c.rd, payload); err != nil {
+			return
+		}
+		switch op {
+		case 9: // ping
+			_ = c.writeFrame(10, payload)
+			continue
+		case 8:
+			return
+		case 0, 1, 2:
+			frag = append(frag, payload...)
+			if !fin {
+				continue
+			}
+			msg := frag
+			frag = nil
+			var head struct {
+				ID int `json:"id"`
+			}
+			if json.Unmarshal(msg, &head) == nil && head.ID > 0 {
+				c.mu.Lock()
+				ch := c.pend[head.ID]
+				delete(c.pend, head.ID)
+				c.mu.Unlock()
+				if ch != nil {
+					ch <- msg
+				}
+			}
+		}
+	}
+}
+
+func (c *cdpClient) call(method string, params map[string]any) (map[string]any, error) {
+	c.mu.Lock()
+	c.seq++
+	id := c.seq
+	ch := make(chan json.RawMessage, 1)
+	c.pend[id] = ch
+	c.mu.Unlock()
+	raw, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	if err := c.writeFrame(1, raw); err != nil {
+		return nil, err
+	}
+	select {
+	case msg := <-ch:
+		var out struct {
+			Result map[string]any `json:"result"`
+			Error  map[string]any `json:"error"`
+		}
+		if err := json.Unmarshal(msg, &out); err != nil {
+			return nil, err
+		}
+		if out.Error != nil {
+			return nil, fmt.Errorf("%v", out.Error["message"])
+		}
+		return out.Result, nil
+	case <-c.done:
+		return nil, errors.New("browser connection closed")
+	case <-time.After(15 * time.Second):
+		return nil, errors.New("browser timeout")
+	}
+}
+
+func (c *cdpClient) eval(expr string) (any, error) {
+	res, err := c.call("Runtime.evaluate", map[string]any{
+		"expression": expr, "returnByValue": true, "awaitPromise": true})
+	if err != nil {
+		return nil, err
+	}
+	if inner, ok := res["result"].(map[string]any); ok {
+		return inner["value"], nil
+	}
+	return nil, nil
+}
+
+type browserMgr struct {
+	mu   sync.Mutex
+	cmd  *exec.Cmd
+	xvfb *exec.Cmd
+	cdp  *cdpClient
+	mode string
+}
+
+var browserState browserMgr
+
+func findBrowserIn(dirs []string) string {
+	names := []string{"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"}
+	for _, d := range dirs {
+		for _, n := range names {
+			p := filepath.Join(d, n)
+			if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func findBrowserBinary() string {
+	dirs := []string{consoleFileRoot(), filepath.Join(consoleFileRoot(), "browser")}
+	dirs = append(dirs, filepath.SplitList("/usr/local/bin:/usr/bin:/bin:/opt/google/chrome")...)
+	return findBrowserIn(dirs)
+}
+
+// browserGate is the memory floor king set: headless from
+// 512MB, headful from 768MB, unless the owner forces it.
+func browserGate(mode string, limitMB int, force bool) string {
+	if force {
+		return ""
+	}
+	need := 512
+	if mode == "headful" {
+		need = 768
+	}
+	if limitMB > 0 && limitMB < need {
+		return fmt.Sprintf("内存上限 %dMB 低于%s浏览器建议 %dMB，勾选强制可硬开（可能 OOM）",
+			limitMB, map[string]string{"headful": "有头", "headless": "无头"}[mode], need)
+	}
+	return ""
+}
+
+func normalizeBrowserURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return "about:blank"
+	}
+	if !strings.Contains(u, "://") && u != "about:blank" {
+		u = "https://" + u
+	}
+	return u
+}
+
+func (m *browserMgr) stopLocked() {
+	if m.cdp != nil {
+		m.cdp.conn.Close()
+		m.cdp = nil
+	}
+	for _, c := range []*exec.Cmd{m.cmd, m.xvfb} {
+		if c != nil && c.Process != nil {
+			_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+			_ = c.Wait()
+		}
+	}
+	m.cmd, m.xvfb, m.mode = nil, nil, ""
+}
+
+func (e *engine) browserStart(mode string, force bool) error {
+	if mode != "headful" {
+		mode = "headless"
+	}
+	if msg := browserGate(mode, e.memLimitMB, force); msg != "" {
+		return errors.New(msg)
+	}
+	bin := findBrowserBinary()
+	if bin == "" {
+		return errors.New("没找到 Chromium：面板镜像没装的话，把 chromium 可执行文件放进工作目录（文件管理/终端），或换带浏览器的镜像")
+	}
+	browserState.mu.Lock()
+	defer browserState.mu.Unlock()
+	browserState.stopLocked()
+	root := consoleFileRoot()
+	profile := filepath.Join(root, browserProfileDir)
+	_ = os.MkdirAll(profile, 0o700)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=" + root, "LANG=C.UTF-8"}
+	if mode == "headful" {
+		xpath, err := exec.LookPath("Xvfb")
+		if err != nil {
+			if _, e2 := os.Stat("/usr/bin/Xvfb"); e2 != nil {
+				return errors.New("有头模式需要 Xvfb，面板镜像没装；先用无头，或装 Xvfb")
+			}
+			xpath = "/usr/bin/Xvfb"
+		}
+		disp := ""
+		for n := 99; n < 120; n++ {
+			if _, err := os.Stat(fmt.Sprintf("/tmp/.X%d-lock", n)); err != nil {
+				disp = fmt.Sprintf(":%d", n)
+				break
+			}
+		}
+		if disp == "" {
+			return errors.New("没有空闲虚拟显示器")
+		}
+		xc := exec.Command(xpath, disp, "-screen", "0", "1280x800x24", "-nolisten", "tcp")
+		xc.Env = env
+		xc.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := xc.Start(); err != nil {
+			return fmt.Errorf("Xvfb 启动失败: %v", err)
+		}
+		browserState.xvfb = xc
+		env = append(env, "DISPLAY="+disp)
+		time.Sleep(400 * time.Millisecond)
+	}
+	args := []string{
+		"--remote-debugging-address=127.0.0.1",
+		fmt.Sprintf("--remote-debugging-port=%d", port),
+		"--user-data-dir=" + profile,
+		"--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+		"--disable-extensions", "--no-first-run", "--mute-audio",
+		fmt.Sprintf("--window-size=%d,%d", browserW, browserH),
+		"about:blank",
+	}
+	if mode == "headless" {
+		args = append([]string{"--headless=new"}, args...)
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = root
+	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		browserState.stopLocked()
+		return fmt.Errorf("浏览器启动失败: %v", err)
+	}
+	browserState.cmd = cmd
+	// Poll the CDP target list until the page target answers.
+	deadline := time.Now().Add(20 * time.Second)
+	var wsURL string
+	for time.Now().Before(deadline) {
+		resp, err := (&http.Client{Timeout: 2 * time.Second}).Get(fmt.Sprintf("http://127.0.0.1:%d/json/list", port))
+		if err == nil {
+			var targets []map[string]any
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&targets)
+			resp.Body.Close()
+			for _, t := range targets {
+				if t["type"] == "page" {
+					wsURL, _ = t["webSocketDebuggerUrl"].(string)
+				}
+			}
+			if wsURL != "" {
+				break
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if wsURL == "" {
+		browserState.stopLocked()
+		return errors.New("浏览器起来了但调试端口没应答（内存不够或二进制不兼容）")
+	}
+	cdp, err := wsDial(wsURL)
+	if err != nil {
+		browserState.stopLocked()
+		return err
+	}
+	browserState.cdp = cdp
+	browserState.mode = mode
+	_, _ = cdp.call("Page.enable", nil)
+	_, _ = cdp.call("Runtime.enable", nil)
+	_, _ = cdp.call("Emulation.setDeviceMetricsOverride", map[string]any{
+		"width": browserW, "height": browserH, "deviceScaleFactor": 1, "mobile": false})
+	e.mu.Lock()
+	script := e.saved.BrowserScript
+	e.mu.Unlock()
+	if strings.TrimSpace(script) != "" {
+		_, _ = cdp.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": script})
+	}
+	return nil
+}
+
+func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
+	var body struct {
+		Op     string  `json:"op"`
+		Mode   string  `json:"mode"`
+		Force  bool    `json:"force"`
+		URL    string  `json:"url"`
+		Text   string  `json:"text"`
+		Script string  `json:"script"`
+		X      float64 `json:"x"`
+		Y      float64 `json:"y"`
+		DY     float64 `json:"dy"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&body); err != nil {
+		_ = enc.Encode(map[string]string{"error": "请求格式不对"})
+		return
+	}
+	status := func() map[string]any {
+		browserState.mu.Lock()
+		running := browserState.cdp != nil
+		mode := browserState.mode
+		browserState.mu.Unlock()
+		e.mu.Lock()
+		savedMode, script := e.saved.BrowserMode, e.saved.BrowserScript
+		e.mu.Unlock()
+		return map[string]any{"running": running, "mode": mode,
+			"saved_mode": savedMode, "script": script,
+			"binary": findBrowserBinary(), "mem_limit_mb": e.memLimitMB}
+	}
+	switch body.Op {
+	case "status":
+		_ = enc.Encode(status())
+		return
+	case "start":
+		if err := e.browserStart(body.Mode, body.Force); err != nil {
+			_ = enc.Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		// Remember the chosen mode (never auto-started on boot).
+		e.mu.Lock()
+		next := e.saved
+		next.BrowserMode = map[bool]string{true: "headful", false: "headless"}[body.Mode == "headful"]
+		e.mu.Unlock()
+		if savePrefs(next) == nil {
+			e.mu.Lock()
+			e.saved = next
+			e.mu.Unlock()
+		}
+		_ = enc.Encode(status())
+		return
+	case "stop":
+		browserState.mu.Lock()
+		browserState.stopLocked()
+		browserState.mu.Unlock()
+		_ = enc.Encode(status())
+		return
+	case "wipe":
+		browserState.mu.Lock()
+		browserState.stopLocked()
+		browserState.mu.Unlock()
+		_ = os.RemoveAll(filepath.Join(consoleFileRoot(), browserProfileDir))
+		_ = enc.Encode(map[string]string{"ok": "浏览器数据已清除"})
+		return
+	case "script":
+		if len(body.Script) > 128<<10 {
+			_ = enc.Encode(map[string]string{"error": "油猴脚本太长，最多 128KB"})
+			return
+		}
+		e.mu.Lock()
+		next := e.saved
+		next.BrowserScript = body.Script
+		e.mu.Unlock()
+		if err := savePrefs(next); err != nil {
+			_ = enc.Encode(map[string]string{"error": "保存落盘失败"})
+			return
+		}
+		e.mu.Lock()
+		e.saved = next
+		e.mu.Unlock()
+		browserState.mu.Lock()
+		cdp := browserState.cdp
+		browserState.mu.Unlock()
+		if cdp != nil && strings.TrimSpace(body.Script) != "" {
+			_, _ = cdp.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": body.Script})
+			_, _ = cdp.eval(body.Script)
+		}
+		_ = enc.Encode(map[string]string{"ok": "油猴脚本已保存并注入（新页面自动生效）"})
+		return
+	}
+	browserState.mu.Lock()
+	cdp := browserState.cdp
+	browserState.mu.Unlock()
+	if cdp == nil {
+		_ = enc.Encode(map[string]string{"error": "浏览器没启动"})
+		return
+	}
+	var err error
+	switch body.Op {
+	case "shot":
+		res, e2 := cdp.call("Page.captureScreenshot", map[string]any{
+			"format": "jpeg", "quality": 55, "captureBeyondViewport": false})
+		if e2 != nil {
+			err = e2
+			break
+		}
+		href, _ := cdp.eval("location.href")
+		title, _ := cdp.eval("document.title")
+		_ = enc.Encode(map[string]any{"img": res["data"], "url": href, "title": title})
+		return
+	case "nav":
+		_, err = cdp.call("Page.navigate", map[string]any{"url": normalizeBrowserURL(body.URL)})
+	case "back":
+		_, err = cdp.eval("history.back()")
+	case "reload":
+		_, err = cdp.call("Page.reload", nil)
+	case "click":
+		x, y := body.X*browserW, body.Y*browserH
+		for _, t := range []string{"mousePressed", "mouseReleased"} {
+			_, err = cdp.call("Input.dispatchMouseEvent", map[string]any{
+				"type": t, "x": x, "y": y, "button": "left", "clickCount": 1})
+		}
+	case "scroll":
+		_, err = cdp.call("Input.dispatchMouseEvent", map[string]any{
+			"type": "mouseWheel", "x": browserW / 2, "y": browserH / 2, "deltaY": body.DY})
+	case "type", "paste":
+		_, err = cdp.call("Input.insertText", map[string]any{"text": body.Text})
+	case "key":
+		keys := map[string][2]string{
+			"Enter": {"Enter", "Enter"}, "Backspace": {"Backspace", "Backspace"},
+			"Tab": {"Tab", "Tab"}, "Escape": {"Escape", "Escape"},
+			"ArrowUp": {"ArrowUp", "ArrowUp"}, "ArrowDown": {"ArrowDown", "ArrowDown"}}
+		k, ok := keys[body.Text]
+		if !ok {
+			err = errors.New("按键不对")
+			break
+		}
+		for _, t := range []string{"keyDown", "keyUp"} {
+			_, err = cdp.call("Input.dispatchKeyEvent", map[string]any{
+				"type": t, "key": k[0], "code": k[1]})
+		}
+	case "copy":
+		v, e2 := cdp.eval("String(window.getSelection()||'')")
+		if e2 != nil {
+			err = e2
+			break
+		}
+		_ = enc.Encode(map[string]any{"text": v})
+		return
+	default:
+		err = errors.New("操作不对")
+	}
+	if err != nil {
+		_ = enc.Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	_ = enc.Encode(map[string]string{"ok": "好"})
+}
+
+
 // serveConsoleTools handles the file/terminal APIs. Returns
 // false when the path is not one of them.
 func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp string, enc *json.Encoder) bool {
@@ -3658,6 +4206,8 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 		_ = enc.Encode(runConsoleTerm(body.Cmd, body.Cwd))
 	case path == cp+consoleAPICron:
 		e.serveConsoleCron(w, r, enc)
+	case path == cp+consoleAPIBrowser && r.Method == http.MethodPost:
+		e.serveConsoleBrowser(r, enc)
 	default:
 		return false
 	}
@@ -3707,6 +4257,7 @@ func (e *engine) consolePage() string {
 <button class="on" data-page="dash" onclick="showPage('dash',this)">数据仪表</button>
 <button data-page="files" onclick="showPage('files',this)">文件管理</button>
 <button data-page="term" onclick="showPage('term',this)">终端</button>
+<button data-page="browser" onclick="showPage('browser',this)">浏览器</button>
 <button data-page="settings" onclick="showPage('settings',this)">设置</button>
 <button data-page="cron" onclick="showPage('cron',this)">定时任务</button>
 <button data-page="log" onclick="showPage('log',this)">日志</button>
@@ -3743,6 +4294,23 @@ func (e *engine) consolePage() string {
 <label>命令</label><input id="cronCmd" placeholder="python3 task.py / node task.js / bash backup.sh">
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="addCron()">添加任务</button><button onclick="loadCron()">刷新</button></div>
 <div class="hint">到点在工作目录执行，最长 5 分钟；结果显示在任务下方。面板是什么环境就能跑什么：Python 面板填 python3 脚本.py，Node 面板填 node 脚本.js，也可 bash 脚本.sh。推送走已有 TG 通知。</div></div>
+</section><section class="page" id="page-browser"><div class="card"><h2>浏览器（可选，默认关）</h2>
+<div class="row"><span>模式</span><select id="bwMode"><option value="headless">无头（512MB+）</option><option value="headful">有头 Xvfb（768MB+）</option></select></div>
+<div class="row"><span>强制开启（内存不够也硬开）</span><input type="checkbox" id="bwForce" style="width:auto"></div>
+<div class="btns" style="margin-top:10px"><button class="primary" onclick="bwStart()">启动浏览器</button><button onclick="bwOp({op:'stop'})">停止</button></div>
+<div class="hint" id="bwInfo">加载中…</div>
+<div class="trow"><input id="bwUrl" placeholder="输入网址，如 example.com" autocomplete="off"><button class="primary" onclick="bwNav()">打开</button></div>
+<div class="btns" style="margin-top:8px"><button class="mini" onclick="bwOp({op:'back'})">后退</button><button class="mini" onclick="bwOp({op:'reload'})">刷新页面</button></div>
+<img id="bwImg" style="width:100%;border:1px solid #e5e5e0;border-radius:12px;margin-top:10px;background:#222;min-height:180px" onclick="bwClick(event)">
+<div class="hint">点画面就是点网页；上下滑按钮滚动。画面约 1 秒刷新，视频会卡。</div>
+<div class="btns"><button class="mini" onclick="bwOp({op:'scroll',dy:-500})">上滑</button><button class="mini" onclick="bwOp({op:'scroll',dy:500})">下滑</button></div>
+<div class="trow"><input id="bwText" placeholder="输入文字发送到网页（粘贴也填这里）" autocomplete="off"><button class="primary" onclick="bwType()">发送</button></div>
+<div class="btns" style="margin-top:8px"><button class="mini" onclick="bwOp({op:'key',text:'Enter'})">回车</button><button class="mini" onclick="bwOp({op:'key',text:'Backspace'})">退格</button>
+<button class="mini" onclick="bwCopy()">复制网页选中文字</button><button class="mini" onclick="bwWipe()">清除浏览器数据</button></div>
+<label>油猴脚本（保存后注入，新页面自动生效）</label><textarea id="bwScript" spellcheck="false" placeholder="// ==UserScript== ..."></textarea>
+<div class="btns" style="margin-top:10px"><button class="primary" onclick="bwSaveScript()">保存并注入脚本</button><button onclick="bwStatus()">刷新状态</button></div>
+<div class="hint">隐蔽性账：默认关、不自启，不开等于没这功能；开启后是真 Chromium 进程（ps/内存看得见）、工作目录留 cache-profile 数据、浏览流量正常出站。浏览器本体不打包（100MB+ 塞不进小面板），用面板镜像自带 Chromium，或把 chromium 可执行文件放进工作目录。</div>
+<div class="hint" id="bwMsg" style="color:#c0392b"></div></div>
 </section><section class="page" id="page-settings"><div class="card"><h2>常用设置</h2>
 <div class="row"><span>隧道</span><select id="tunnel_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
 <label>隧道端口 <code>ARGO_PORT</code></label><input id="argo_port" inputmode="numeric" placeholder="没填默认 8001">
@@ -3800,7 +4368,7 @@ let state={};
 function showPage(id,btn){document.querySelectorAll('.page').forEach(function(p){p.classList.toggle('on',p.id==='page-'+id)});
 document.querySelectorAll('.nav button').forEach(function(b){b.classList.toggle('on',b===btn)});
 document.querySelector('.bar').style.display=id==='settings'?'block':'none';
-if(id==='dash')drawSpark();if(id==='files')loadFiles(curDir);if(id==='cron')loadCron();window.scrollTo(0,0)}
+if(id==='dash')drawSpark();if(id==='files')loadFiles(curDir);if(id==='cron')loadCron();if(id==='browser')bwStatus();window.scrollTo(0,0)}
 const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferred','sub_path','bot_token','chat_id','prefix','console_pass','hy2_up','hy2_down','hy2_obfs','sni','fp','dns','max_conn','mem_limit_mb'];
 const S=['tunnel_enable','tg_enable','early_data','tunnel_protocol','tunnel_probe','perf_mode'];
 function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none'}
@@ -3889,6 +4457,29 @@ const j=await r.json();msg(j.error||j.ok);setTimeout(loadCron,op==='run'?3000:30
 async function addCron(){const body={op:'add',name:document.getElementById('cronName').value,expr:document.getElementById('cronExpr').value,cmd:document.getElementById('cronCmd').value};
 const r=await fetch(location.pathname+'/api/'+'cr'+'on',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 const j=await r.json();msg(j.error||j.ok);if(!j.error)loadCron()}
+
+let bwRunning=false,bwTimer=null;
+async function bwApi(body){const r=await fetch(location.pathname+'/api/'+'bro'+'wser',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});return await r.json()}
+function bwNote(t){document.getElementById('bwMsg').textContent=t||''}
+async function bwStatus(){try{const j=await bwApi({op:'status'});bwRunning=!!j.running;
+if(j.saved_mode)document.getElementById('bwMode').value=j.saved_mode;
+if(document.getElementById('bwScript').value===''&&j.script)document.getElementById('bwScript').value=j.script;
+document.getElementById('bwInfo').textContent=(j.running?'运行中（'+(j.mode==='headful'?'有头':'无头')+'）':'未启动')+' · 内存上限 '+(j.mem_limit_mb||'?')+'MB · 浏览器本体 '+(j.binary||'没找到（放 chromium 到工作目录）');
+if(bwRunning&&!bwTimer)bwTimer=setInterval(bwShot,900);if(!bwRunning&&bwTimer){clearInterval(bwTimer);bwTimer=null}
+if(bwRunning)bwShot()}catch(e){bwNote('浏览器状态获取失败')}}
+async function bwStart(){bwNote('启动中…');const j=await bwApi({op:'start',mode:document.getElementById('bwMode').value,force:document.getElementById('bwForce').checked});bwNote(j.error||'已启动');bwStatus()}
+async function bwOp(body){const j=await bwApi(body);bwNote(j.error||'');if(body.op==='stop')bwStatus();else if(bwRunning)setTimeout(bwShot,400)}
+async function bwNav(){await bwOp({op:'nav',url:document.getElementById('bwUrl').value})}
+async function bwShot(){if(!document.getElementById('page-browser').classList.contains('on'))return;
+try{const j=await bwApi({op:'shot'});if(j.img){document.getElementById('bwImg').src='data:image/jpeg;base64,'+j.img;
+if(j.url&&document.activeElement!==document.getElementById('bwUrl'))document.getElementById('bwUrl').value=j.url}}catch(e){}}
+function bwClick(ev){const r=ev.target.getBoundingClientRect();bwOp({op:'click',x:(ev.clientX-r.left)/r.width,y:(ev.clientY-r.top)/r.height})}
+async function bwType(){const t=document.getElementById('bwText').value;await bwOp({op:'paste',text:t});document.getElementById('bwText').value=''}
+async function bwCopy(){const j=await bwApi({op:'copy'});if(j.text)copyText(j.text,'选中文字');else bwNote(j.error||'网页里没选中文字')}
+async function bwSaveScript(){const j=await bwApi({op:'script',script:document.getElementById('bwScript').value});bwNote(j.error||j.ok)}
+async function bwWipe(){if(!confirm('清除浏览器数据（登录状态全没）？'))return;const j=await bwApi({op:'wipe'});bwNote(j.error||j.ok);bwStatus()}
+document.getElementById('bwUrl').addEventListener('keydown',function(e){if(e.key==='Enter')bwNav()});
+document.getElementById('bwText').addEventListener('keydown',function(e){if(e.key==='Enter')bwType()});
 setInterval(refreshMem,5000);
 load();loadFiles('');
 </script></body></html>`

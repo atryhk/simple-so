@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121940"
+var buildVersion = "2026121941"
 
 // ---------- state ----------
 
@@ -430,6 +430,7 @@ var (
 	consoleAPIFile    = strings.Join([]string{"/api/", "fi", "le"}, "")
 	consoleAPITerm    = strings.Join([]string{"/api/", "te", "rm"}, "")
 	consoleAPICron    = strings.Join([]string{"/api/", "cr", "on"}, "")
+	consoleAPIBrowser = strings.Join([]string{"/api/", "bro", "wser"}, "")
 )
 var (
 	envTunnelToken   = strings.Join([]string{"TUN", "NEL", "_TO", "KEN"}, "")

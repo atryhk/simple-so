@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -798,5 +800,37 @@ func TestClashEndpointFormat(t *testing.T) {
 	}
 	if got := subURL(down, true); got != "" {
 		t.Fatalf("tunnel down must give empty sub url, got %q", got)
+	}
+}
+
+func TestBrowserGateAndURL(t *testing.T) {
+	if browserGate("headless", 256, false) == "" {
+		t.Fatal("256MB headless must be gated")
+	}
+	if browserGate("headless", 512, false) != "" || browserGate("headful", 768, false) != "" {
+		t.Fatal("enough memory must pass")
+	}
+	if browserGate("headful", 512, false) == "" {
+		t.Fatal("512MB headful must be gated")
+	}
+	if browserGate("headful", 128, true) != "" {
+		t.Fatal("force must bypass")
+	}
+	if got := normalizeBrowserURL("example.com"); got != "https://example.com" {
+		t.Fatalf("url normalize: %q", got)
+	}
+	if got := normalizeBrowserURL("http://a.b/c"); got != "http://a.b/c" {
+		t.Fatalf("url keep scheme: %q", got)
+	}
+	dir := t.TempDir()
+	if findBrowserIn([]string{dir}) != "" {
+		t.Fatal("empty dir must find nothing")
+	}
+	p := filepath.Join(dir, "chromium")
+	if err := os.WriteFile(p, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if findBrowserIn([]string{dir}) != p {
+		t.Fatal("workdir chromium must be found")
 	}
 }
