@@ -2943,12 +2943,14 @@ func finishLoginSpecs(specs []loginKeySpec, success bool) {
 // request, with a timeout and bounded output.
 
 var (
-	monMu                     sync.Mutex
-	monPrevCPU                [2]uint64 // total, idle jiffies
-	monPrevNet                [2]uint64 // rx, tx bytes
-	monPrevAt                 time.Time
+	monMu                        sync.Mutex
+	monPrevCPU                   [2]uint64 // total, idle jiffies
+	monPrevNet                   [2]uint64 // rx, tx bytes
+	monPrevAt                    time.Time
 	monCPU, monRxRate, monTxRate float64
-	termSem                   = make(chan struct{}, 2)
+	monHist                      [][2]int // server-side spark history: cpu%, mem%
+	monHistAt                    time.Time
+	termSem                      = make(chan struct{}, 2)
 )
 
 func procCPU() (total, idle uint64) {
@@ -3014,6 +3016,20 @@ func (e *engine) monitorState() map[string]any {
 	}
 	monPrevCPU, monPrevNet, monPrevAt = [2]uint64{ct, ci}, [2]uint64{rx, tx}, now
 	cpu, rxr, txr := monCPU, monRxRate, monTxRate
+	// Server-side history: a page refresh re-reads the ring
+	// instead of restarting the sparkline from empty.
+	if monHistAt.IsZero() || now.Sub(monHistAt) >= 4*time.Second {
+		memPct := 0
+		if e.memLimitMB > 0 {
+			memPct = min(100, rssMB()*100/e.memLimitMB)
+		}
+		monHist = append(monHist, [2]int{int(cpu + 0.5), memPct})
+		if len(monHist) > 180 {
+			monHist = append([][2]int{}, monHist[len(monHist)-180:]...)
+		}
+		monHistAt = now
+	}
+	hist := append([][2]int{}, monHist...)
 	monMu.Unlock()
 	load := ""
 	if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
@@ -3039,6 +3055,7 @@ func (e *engine) monitorState() map[string]any {
 		"rx_total": rx, "tx_total": tx,
 		"disk_used": diskUsed, "disk_total": diskTotal,
 		"conns": conns, "goroutines": runtime.NumGoroutine(),
+		"history": hist,
 	}
 }
 
@@ -3216,7 +3233,7 @@ func runShell(cmd, cwd string, timeout time.Duration, sem chan struct{}) map[str
 	c := exec.CommandContext(ctx, "sh", "-c", script)
 	c.Dir = dir
 	c.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"HOME=" + consoleFileRoot(), "TERM=xterm", "LANG=C.UTF-8"}
+		"HOME=" + consoleFileRoot(), "TERM=xterm", "LANG=C.UTF-8", "COLUMNS=100"}
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	c.Cancel = func() error {
 		if c.Process != nil {
@@ -3370,6 +3387,7 @@ func (e *engine) cronLoop() {
 		case <-time.After(10 * time.Second):
 		}
 		now := time.Now()
+		e.monitorState() // keep spark history warm server-side
 		if now.Minute() == lastMin {
 			continue
 		}
@@ -3584,15 +3602,15 @@ select{padding:8px}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.metric{background:#fafaf8;border:1px solid #eee;border-radius:12px;padding:13px 6px;text-align:center}
 .metric b{display:block;font-size:18px;font-weight:650}.metric span{font-size:11px;color:#999}
 #spark{width:100%;height:72px;display:block;margin-top:12px;background:#fafaf8;border:1px solid #eee;border-radius:12px}
-.frow{display:flex;justify-content:space-between;align-items:center;padding:8px 2px;font-size:14px;cursor:pointer}.frow+.frow{border-top:1px solid #f0f0ec}
+.frow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 2px;font-size:14px;cursor:pointer;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}.fname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fmeta{display:flex;align-items:center;gap:10px;flex:0 0 auto}.fdel{color:#c0392b;text-decoration:none;display:inline-block;width:28px;text-align:center;padding:4px 0}.frow+.frow{border-top:1px solid #f0f0ec}
 .frow small{color:#aaa;font-size:11px}.crumb{font-size:12px;color:#888;word-break:break-all;margin-bottom:6px}
 textarea{font-family:ui-monospace,monospace;font-size:12.5px;line-height:1.6;min-height:260px;resize:vertical}
-.term{background:#222;color:#e8e8e3;border-radius:12px;padding:14px;font-family:ui-monospace,monospace;font-size:12.5px;line-height:1.7;white-space:pre-wrap;word-break:break-all;height:46vh;overflow:auto}
+.term{background:#222;color:#e8e8e3;border-radius:12px;padding:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;height:46vh;overflow-y:auto;overflow-x:hidden}
 .trow{display:flex;gap:8px;margin-top:10px}.trow input{flex:1;font-family:ui-monospace,monospace}.trow button{padding:10px 18px}
 .mini{padding:8px 12px;font-size:13px}
 @media(max-width:700px){.layout{flex-direction:column}.side{width:100%;flex:none;height:auto;position:sticky;z-index:5;padding:14px 12px 10px}
 .side h1{display:inline-block;margin-right:10px}.side .sub{display:inline}.nav{flex-direction:row;overflow-x:auto;margin-top:10px}.nav button{white-space:nowrap}
-.wrap{padding:16px 12px 96px}.bar{left:0}.metric b{font-size:15px}}`
+.wrap{padding:16px 12px 96px}.bar{left:0}.metric b{font-size:15px}.term{font-size:10.5px;padding:10px;height:52vh}}`
 
 
 
@@ -3605,8 +3623,8 @@ func (e *engine) consolePage() string {
 <button class="on" data-page="dash" onclick="showPage('dash',this)">数据仪表</button>
 <button data-page="files" onclick="showPage('files',this)">文件管理</button>
 <button data-page="term" onclick="showPage('term',this)">终端</button>
-<button data-page="cron" onclick="showPage('cron',this)">定时任务</button>
 <button data-page="settings" onclick="showPage('settings',this)">设置</button>
+<button data-page="cron" onclick="showPage('cron',this)">定时任务</button>
 <button data-page="log" onclick="showPage('log',this)">日志</button>
 </nav></aside><main class="wrap">
 <section class="page on" id="page-dash">
@@ -3615,6 +3633,7 @@ func (e *engine) consolePage() string {
 <button onclick="copyText(state.sub_clash_direct,'Clash 订阅（直连）')">复制 Clash 订阅（直连）</button>
 <button onclick="copyText(state.sub_clash_tunnel,'Clash 订阅（隧道）')">复制 Clash 订阅（隧道）</button></div>
 <div class="hint" style="margin-bottom:12px">NekoBox 导入 HY2 带宽要用 Clash 订阅：把上面任一 Clash 订阅链接填进 NekoBox 的订阅地址更新，最大上行/下行才会填上；普通订阅和节点链接导入 HY2 带宽会被它丢掉。</div>
+<div class="card"><div class="row"><span>强制重启服务器（拉最新版）</span><button style="padding:7px 14px" onclick="forceRestart(this)">强制重启</button></div><div class="hint">点一次变确认，5 秒内再点一次执行；进程退出由面板拉起。</div></div>
 <div class="card"><h2>监控</h2><div class="grid">
 <div class="metric"><b id="mCpu">-</b><span>CPU</span></div>
 <div class="metric"><b id="mMem">-</b><span>内存 MB</span></div>
@@ -3622,7 +3641,7 @@ func (e *engine) consolePage() string {
 <div class="metric"><b id="mRx">-</b><span>下行</span></div>
 <div class="metric"><b id="mTx">-</b><span>上行</span></div>
 <div class="metric"><b id="mDisk">-</b><span>磁盘</span></div></div>
-<canvas id="spark"></canvas><div class="hint" id="mExtra">本地监控，不上报 · 每 5 秒刷新 · 曲线 CPU / 内存</div></div>
+<canvas id="spark"></canvas><div class="hint" id="mExtra">本地监控，不上报 · 每 5 秒刷新 · 曲线 CPU / 内存（服务端保存，刷新续上）</div></div>
 <div class="card"><div class="hint" id="warn" style="color:#c0392b"></div><h2>节点</h2><div id="nodes"></div>
 <div class="row"><span>隧道域名</span><span class="badge" id="thost">-</span></div></div>
 </section><section class="page" id="page-files"><div class="card"><h2>文件管理</h2><div class="crumb" id="crumb">/</div><div id="flist"></div>
@@ -3632,13 +3651,13 @@ func (e *engine) consolePage() string {
 <div class="hint">工作目录内文件，文本可在线编辑（512KB 内）；点目录进入，点文件打开。</div></div>
 </section><section class="page" id="page-term"><div class="card"><h2>终端</h2><div class="term" id="termOut">就绪。命令在服务器上执行，单条最长 20 秒。</div>
 <div class="trow"><input id="termIn" placeholder="输入命令，回车执行" autocomplete="off"><button class="primary" onclick="runTerm()">执行</button></div>
-<div class="hint" id="termCwd"></div></div>
+<div class="hint" id="termCwd"></div><div class="hint">面板是什么环境就能跑什么：Python 面板可跑 python3 脚本.py，Node 面板可跑 node 脚本.js。</div></div>
 </section><section class="page" id="page-cron"><div class="card"><h2>定时任务</h2><div id="cronList"></div>
 <label>任务名</label><input id="cronName" placeholder="如 每日备份">
 <label>时间规则 <code>分 时 日 月 周</code></label><input id="cronExpr" placeholder="0 4 * * *">
-<label>命令</label><input id="cronCmd" placeholder="bash backup.sh">
+<label>命令</label><input id="cronCmd" placeholder="python3 task.py / node task.js / bash backup.sh">
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="addCron()">添加任务</button><button onclick="loadCron()">刷新</button></div>
-<div class="hint">到点在工作目录执行，最长 5 分钟；结果显示在任务下方。推送走已有 TG 通知。</div></div>
+<div class="hint">到点在工作目录执行，最长 5 分钟；结果显示在任务下方。面板是什么环境就能跑什么：Python 面板填 python3 脚本.py，Node 面板填 node 脚本.js，也可 bash 脚本.sh。推送走已有 TG 通知。</div></div>
 </section><section class="page" id="page-settings"><div class="card"><h2>常用设置</h2>
 <div class="row"><span>隧道</span><select id="tunnel_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
 <label>隧道端口 <code>ARGO_PORT</code></label><input id="argo_port" inputmode="numeric" placeholder="没填默认 8001">
@@ -3732,6 +3751,7 @@ catch(e){msg('请求失败')}}
 function memText(s){return '内存 RSS '+(s.mem_rss_mb||0)+' / 软上限 '+(s.mem_soft_mb||'-')+' / 上限 '+(s.mem_limit_mb||'-')+' MB（'+(s.mem_mode_label||'自动')+' · '+(s.mem_source_label||'')+' · GC '+(s.mem_gc||'-')+'）'}
 async function refreshMem(){try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)});if(!r.ok)return;const s=await r.json();const el=document.getElementById('memInfo');if(el)el.textContent='当前 '+memText(s)+'（每 5 秒刷新）';renderMonitor(s)}catch(e){}}
 let hist=[];function fmtRate(b){if(!b)return '0';if(b<1024)return b+' B/s';if(b<1048576)return (b/1024).toFixed(1)+' KB/s';return (b/1048576).toFixed(2)+' MB/s'}
+function fmtFileSize(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';if(b<1073741824)return (b/1048576).toFixed(2)+' MB';return (b/1073741824).toFixed(2)+' GB'}
 function fmtSize(b){if(!b)return '-';if(b<1073741824)return (b/1048576).toFixed(0)+' MB';return (b/1073741824).toFixed(1)+' GB'}
 function renderMonitor(s){const m=s.monitor;if(!m)return;document.getElementById('mCpu').textContent=m.cpu_pct+'%';
 document.getElementById('mMem').textContent=(s.mem_rss_mb||0)+'/'+(s.mem_limit_mb||'-');
@@ -3739,11 +3759,11 @@ document.getElementById('mConn').textContent=m.conns;document.getElementById('mR
 document.getElementById('mTx').textContent=fmtRate(m.tx_bps);
 document.getElementById('mDisk').textContent=m.disk_total?Math.round(m.disk_used*100/m.disk_total)+'%':'-';
 document.getElementById('mExtra').textContent='负载 '+(m.load||'-')+' · 磁盘 '+fmtSize(m.disk_used)+' / '+fmtSize(m.disk_total)+' · 累计 ↓'+fmtSize(m.rx_total)+' ↑'+fmtSize(m.tx_total)+' · 本地监控不上报';
-hist.push([m.cpu_pct,s.mem_limit_mb?Math.min(100,(s.mem_rss_mb||0)*100/s.mem_limit_mb):0]);if(hist.length>60)hist.shift();drawSpark()}
+if(m.history&&m.history.length)hist=m.history;drawSpark()}
 function drawSpark(){const c=document.getElementById('spark');if(!c||hist.length<2)return;const dpr=window.devicePixelRatio||1;
 c.width=c.clientWidth*dpr;c.height=72*dpr;const x=c.getContext('2d');x.scale(dpr,dpr);const W=c.clientWidth,H=72;
 [[0,'#222'],[1,'#1a9e54']].forEach(function(cfg){x.beginPath();x.strokeStyle=cfg[1];x.lineWidth=1.6;
-hist.forEach(function(p,i){const px=i*W/59,py=H-3-p[cfg[0]]*(H-6)/100;i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()})}
+hist.forEach(function(p,i){const px=W-(hist.length-1-i)*W/179,py=H-3-p[cfg[0]]*(H-6)/100;i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()})}
 let curDir='',curFile='';
 async function loadFiles(p){try{const r=await fetch(location.pathname+'/api/'+'fi'+'les?path='+encodeURIComponent(p||''));const j=await r.json();
 if(j.error){msg(j.error);return}if(!j.dir){curFile=j.path;document.getElementById('editor').style.display='block';
@@ -3751,7 +3771,7 @@ document.getElementById('edName').textContent=j.path;document.getElementById('ed
 curDir=j.path;document.getElementById('crumb').textContent='/'+curDir;
 let h='';if(curDir)h+='<div class="frow" onclick="loadFiles(\''+esc(j.parent).replace(/'/g,"\\'")+'\')"><span>↩ 上级</span></div>';
 h+=j.items.map(function(it){const full=(curDir?curDir+'/':'')+it.name;const q=esc(full).replace(/'/g,"\\'");
-return '<div class="frow" onclick="loadFiles(\''+q+'\')"><span>'+(it.dir?'▸ ':'')+esc(it.name)+'</span><small>'+(it.dir?'目录':fmtSize(it.size))+' <a href="#" onclick="event.stopPropagation();delFile(\''+q+'\');return false" style="color:#c0392b">删</a></small></div>'}).join('');
+return '<div class="frow" onclick="loadFiles(\''+q+'\')"><span class="fname">'+(it.dir?'▸ ':'')+esc(it.name)+'</span><small class="fmeta"><span>'+(it.dir?'目录':fmtFileSize(it.size))+'</span><a class="fdel" href="#" onclick="event.stopPropagation();delFile(\''+q+'\');return false">删</a></small></div>'}).join('');
 document.getElementById('flist').innerHTML=h||'<div class="hint">空目录</div>'}catch(e){msg('文件列表获取失败')}}
 function closeEditor(){document.getElementById('editor').style.display='none';curFile=''}
 async function fileOp(op,path,content){const r=await fetch(location.pathname+'/api/'+'fi'+'le',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:op,path:path,content:content||''})});return await r.json()}

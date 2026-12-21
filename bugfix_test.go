@@ -3403,8 +3403,17 @@ func TestConsoleTools(t *testing.T) {
 	if _, ok := te.consoleState()["monitor"].(map[string]any); !ok {
 		t.Fatal("console state missing monitor")
 	}
+	// Server-side spark history survives a page refresh.
+	mon := te.monitorState()
+	if hist, ok := mon["history"].([][2]int); !ok || len(hist) == 0 {
+		t.Fatalf("monitor history = %v", mon["history"])
+	}
+	// Cron/terminal shell runs the panel runtime commands.
+	if res := runShell("python3 -c 'print(7)'", "", 20*time.Second, termSem); res["rc"] != 0 {
+		t.Fatalf("python3 via shell = %v", res)
+	}
 	page := te.consolePage()
-	for _, want := range []string{"数据仪表", "文件管理", "终端", "设置", "日志", `id="flist"`, `id="termIn"`, `id="spark"`, `id="page-dash"`} {
+	for _, want := range []string{"数据仪表", "文件管理", "终端", "设置", "日志", `id="flist"`, `id="termIn"`, `id="spark"`, `id="page-dash"`, "python3 task.py", "node task.js", "刷新续上", "overflow-x:hidden"} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("console page missing %q", want)
 		}
