@@ -3076,29 +3076,28 @@ func TestMemBudgetTiers(t *testing.T) {
 		{512, 480, 100},
 		{1024, 992, 100},
 	} {
-		soft, gc := memBudgetFor(tc.limit)
+		soft, gc := memBudgetForMode(tc.limit, "auto")
 		if soft != tc.soft || gc != tc.gc {
-			t.Fatalf("memBudgetFor(%d) = %dMB/gc%d, want %dMB/gc%d",
+			t.Fatalf("memBudgetForMode(%d,auto) = %dMB/gc%d, want %dMB/gc%d",
 				tc.limit, soft, gc, tc.soft, tc.gc)
 		}
 	}
 	// Soft limit must never shrink as the panel grows.
 	prev := 0
 	for limit := 16; limit <= 1024; limit++ {
-		soft, _ := memBudgetFor(limit)
+		soft, _ := memBudgetForMode(limit, "auto")
 		if soft < prev {
-			t.Fatalf("memBudgetFor(%d) soft %d < previous %d", limit, soft, prev)
+			t.Fatalf("memBudgetForMode(%d,auto) soft %d < previous %d", limit, soft, prev)
 		}
 		prev = soft
 	}
 	// End to end: an explicit 256MB allocation must land
 	// on the 224MB soft limit in the runtime, not 192MB.
-	t.Setenv("MEM_LIMIT_MB", "256")
 	defer debug.SetMemoryLimit(1 << 62)
 	defer debug.SetGCPercent(100)
-	limit, note := applyMemoryBudget()
-	if limit != 256 || note != "" {
-		t.Fatalf("applyMemoryBudget = %d/%q, want 256/no note", limit, note)
+	b, note := applyMemoryBudget("auto", 256)
+	if b.limitMB != 256 || b.softMB != 224 || b.source != "manual" || note != "" {
+		t.Fatalf("applyMemoryBudget = %+v/%q, want 256/224/manual/no note", b, note)
 	}
 	if got := debug.SetMemoryLimit(-1) >> 20; got != 224 {
 		t.Fatalf("runtime soft limit = %dMB, want 224MB", got)
@@ -3166,5 +3165,154 @@ func TestCgroupSoftLimitFallback(t *testing.T) {
 	}
 	if got := cgroupLimitMBAt("5:memory:/docker/panel\n", root1); got != 512 {
 		t.Fatalf("v1 soft-only limit = %d, want 512", got)
+	}
+}
+
+// Perf tiers (console 省电/均衡/全速, empty=auto): soft
+// limit + GC + connection budget move together, ordering
+// eco <= balanced <= auto <= full at panel sizes, full
+// keeps a real OOM margin (128MB -> 116MB soft, 12MB
+// margin above the measured ~110MB peak).
+func TestPerfModes(t *testing.T) {
+	for _, tc := range []struct {
+		limit    int
+		mode     string
+		soft, gc int
+	}{
+		{128, "eco", 96, 50},
+		{128, "balanced", 107, 75},
+		{128, "auto", 110, 100},
+		{128, "", 110, 100},
+		{128, "full", 116, 150},
+		{256, "eco", 192, 50},
+		{256, "balanced", 214, 75},
+		{256, "auto", 224, 100},
+		{256, "full", 235, 150},
+		{512, "full", 488, 150},
+	} {
+		soft, gc := memBudgetForMode(tc.limit, tc.mode)
+		if soft != tc.soft || gc != tc.gc {
+			t.Fatalf("memBudgetForMode(%d,%q) = %dMB/gc%d, want %dMB/gc%d",
+				tc.limit, tc.mode, soft, gc, tc.soft, tc.gc)
+		}
+		if soft >= tc.limit {
+			t.Fatalf("mode %q soft %d must stay below cap %d (OOM margin)", tc.mode, soft, tc.limit)
+		}
+	}
+	// Spelling rule incl. Chinese labels; bogus is invalid.
+	for in, want := range map[string]string{
+		"": "auto", "auto": "auto", "自动": "auto",
+		"eco": "eco", "省电": "eco", "省内存": "eco",
+		"balanced": "balanced", "均衡": "balanced",
+		"FULL": "full", "全速": "full", "bogus": "",
+	} {
+		if got := normalizePerfMode(in); got != want {
+			t.Fatalf("normalizePerfMode(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// Connection budget by tier; explicit max_conn wins.
+	for mode, want := range map[string]int{"eco": 64, "balanced": 128, "": 128, "full": 256} {
+		e := &engine{memLimitMB: 128, saved: settings{PerfMode: mode}}
+		if got := e.maxConn(); got != want {
+			t.Fatalf("maxConn 128MB mode %q = %d, want %d", mode, got, want)
+		}
+	}
+	e := &engine{memLimitMB: 256, saved: settings{PerfMode: "full", MaxConn: "42"}}
+	if got := e.maxConn(); got != 42 {
+		t.Fatalf("explicit max_conn must win over tier: %d", got)
+	}
+	// Console validation + tombstone: clearing back to auto
+	// must not resurrect an env PERF_MODE.
+	te := testEngine()
+	if msg := validateSettings(settings{PerfMode: "bogus"}, settings{}, te); msg == "" {
+		t.Fatal("bogus perf_mode must be rejected")
+	}
+	if msg := validateSettings(settings{PerfMode: "full"}, settings{}, te); msg != "" {
+		t.Fatalf("full perf_mode must validate: %q", msg)
+	}
+	t.Setenv("PERF_MODE", "full")
+	if got := cfgFrom(settings{PerfCleared: true}, settings{}, "perf_mode"); got != "" {
+		t.Fatalf("cleared perf_mode resurrected env: %q", got)
+	}
+	if got := cfgFrom(settings{}, settings{}, "perf_mode"); got != "full" {
+		t.Fatalf("env PERF_MODE must resolve: %q", got)
+	}
+	// HY2 BBR profile follows tier; auto omits (standard).
+	te.saved.PerfMode = "full"
+	if cfg := string(te.buildBoxConfig()); !strings.Contains(cfg, `"bbr_profile":"aggressive"`) {
+		t.Fatalf("full mode must set aggressive BBR: %s", cfg)
+	}
+	te.saved.PerfMode = "eco"
+	if cfg := string(te.buildBoxConfig()); !strings.Contains(cfg, `"bbr_profile":"conservative"`) {
+		t.Fatalf("eco mode must set conservative BBR: %s", cfg)
+	}
+	te.saved.PerfMode, te.saved.PerfCleared = "", true // auto, env tombstoned
+	if cfg := string(te.buildBoxConfig()); strings.Contains(cfg, "bbr_profile") {
+		t.Fatalf("auto mode must omit bbr_profile: %s", cfg)
+	}
+	// Console page carries the tier select with auto default.
+	page := te.consolePage()
+	for _, want := range []string{`id="perf_mode"`, "自动（按内存，默认）", "省电", "均衡", "全速"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("console page missing %q", want)
+		}
+	}
+}
+
+// Manual memory cap (console 内存上限） + dynamic memory
+// display fields (RSS / soft limit / cap / tier / source).
+func TestManualMemLimitAndDisplay(t *testing.T) {
+	defer debug.SetMemoryLimit(1 << 62)
+	defer debug.SetGCPercent(100)
+	// Manual cap wins over probes and tiers from it.
+	b, note := applyMemoryBudget("full", 128)
+	if b.limitMB != 128 || b.softMB != 116 || b.gc != 150 || b.source != "manual" || note != "" {
+		t.Fatalf("manual full 128 = %+v/%q, want 128/116/gc150/manual", b, note)
+	}
+	if got := debug.SetMemoryLimit(-1) >> 20; got != 116 {
+		t.Fatalf("runtime soft limit = %dMB, want 116MB", got)
+	}
+	te := testEngine()
+	// Validation range 32-65535, clearing always allowed.
+	for _, tc := range []struct {
+		v  string
+		ok bool
+	}{{"256", true}, {"32", true}, {"31", false}, {"65536", false}, {"abc", false}, {"", true}} {
+		msg := validateSettings(settings{MemLimitMB: tc.v}, settings{}, te)
+		if (msg == "") != tc.ok {
+			t.Fatalf("validate MemLimitMB %q msg=%q, want ok=%v", tc.v, msg, tc.ok)
+		}
+	}
+	// Env resolves; console clear tombstones it.
+	t.Setenv("MEM_LIMIT_MB", "256")
+	if got := cfgFrom(settings{}, settings{}, "mem_limit_mb"); got != "256" {
+		t.Fatalf("env MEM_LIMIT_MB must resolve: %q", got)
+	}
+	if got := cfgFrom(settings{MemLimitCleared: true}, settings{}, "mem_limit_mb"); got != "" {
+		t.Fatalf("cleared manual cap resurrected env: %q", got)
+	}
+	// Engine refresh records display state; console state
+	// carries RSS/soft/cap and the page the manual input.
+	te.saved.PerfMode, te.saved.MemLimitMB = "full", "128"
+	te.refreshMemBudget()
+	if te.memLimitMB != 128 || te.memSoftMB != 116 || te.memGC != 150 ||
+		te.memMode != "full" || te.memSource != "manual" {
+		t.Fatalf("engine budget state = %d/%d/gc%d/%s/%s",
+			te.memLimitMB, te.memSoftMB, te.memGC, te.memMode, te.memSource)
+	}
+	st := te.consoleState()
+	if st["mem_limit_mb"] != 128 || st["mem_soft_mb"] != 116 ||
+		st["mem_mode_label"] != "全速" || st["mem_source_label"] != "手动设置" {
+		t.Fatalf("console memory fields wrong: %v %v %v %v",
+			st["mem_limit_mb"], st["mem_soft_mb"], st["mem_mode_label"], st["mem_source_label"])
+	}
+	if _, ok := st["mem_rss_mb"].(int); !ok {
+		t.Fatalf("console RSS field missing/not int: %v", st["mem_rss_mb"])
+	}
+	page := te.consolePage()
+	for _, want := range []string{`id="mem_limit_mb"`, "没填自动探测", `id="memInfo"`, "软上限"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("console page missing %q", want)
+		}
 	}
 }

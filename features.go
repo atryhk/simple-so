@@ -88,6 +88,17 @@ type settings struct {
 	TunnelProbe *bool `json:"y,omitempty"`
 	// HY2Obfs: Salamander obfuscation password; empty = off.
 	HY2Obfs string `json:"z,omitempty"`
+	// PerfMode: performance/memory tier ("eco", "balanced",
+	// "full"); empty = auto by panel size (console placeholder
+	// default). PerfCleared tombstones a console return to
+	// auto so an env PERF_MODE cannot resurrect underneath.
+	PerfMode    string `json:"pf,omitempty"`
+	PerfCleared bool   `json:"pf2,omitempty"`
+	// MemLimitMB: owner-set memory cap in MB (console manual
+	// peak limit); empty = auto-detect. MemLimitCleared
+	// tombstones a return to auto over env MEM_LIMIT_MB.
+	MemLimitMB      string `json:"ml,omitempty"`
+	MemLimitCleared bool   `json:"ml2,omitempty"`
 	// Cleared tombstones for the defaulted numeric/DNS fields:
 	// clearing a saved value returns to the built-in default,
 	// launcher/env must not resurrect underneath. Two-char
@@ -448,23 +459,25 @@ func savePrefs(s settings) error {
 // envAliases maps a settings key to process-env names, mentor
 // naming first, legacy names kept working.
 var envAliases = map[string][]string{
-	"argo_port":   {"ARGO_PORT"},
-	"argo_domain": {envArgoDomain, envTunnelDomain, "PUBLIC_HOST"},
-	"argo_auth":   {envArgoAuth, envTunnelToken, envTunnelSecret},
-	"node_host":   {"NODE_HOST"},
-	"node_port":   {"NODE_PORT"},
-	"preferred":   {"CF_PREFERRED", "CFIP"},
-	"sub_path":    {"SUB_PATH"},
-	"bot_token":   {envBotToken, envNotifyToken},
-	"chat_id":     {"CHAT_ID", "NOTIFY_CHAT"},
-	"prefix":      {"NODE_PREFIX", "NAME"},
-	"sni":         {"REALITY_SNI"},
-	"fp":          {"FP"},
-	"dns":         {"DNS_SERVER"},
-	"hy2_up":      {"HY2_UP_MBPS"},
-	"hy2_down":    {"HY2_DOWN_MBPS"},
-	"hy2_obfs":    {"HY2_OBFS_PASSWORD"},
-	"max_conn":    {"MAX_CONN"},
+	"argo_port":    {"ARGO_PORT"},
+	"argo_domain":  {envArgoDomain, envTunnelDomain, "PUBLIC_HOST"},
+	"argo_auth":    {envArgoAuth, envTunnelToken, envTunnelSecret},
+	"node_host":    {"NODE_HOST"},
+	"node_port":    {"NODE_PORT"},
+	"preferred":    {"CF_PREFERRED", "CFIP"},
+	"sub_path":     {"SUB_PATH"},
+	"bot_token":    {envBotToken, envNotifyToken},
+	"chat_id":      {"CHAT_ID", "NOTIFY_CHAT"},
+	"prefix":       {"NODE_PREFIX", "NAME"},
+	"sni":          {"REALITY_SNI"},
+	"fp":           {"FP"},
+	"dns":          {"DNS_SERVER"},
+	"hy2_up":       {"HY2_UP_MBPS"},
+	"hy2_down":     {"HY2_DOWN_MBPS"},
+	"hy2_obfs":     {"HY2_OBFS_PASSWORD"},
+	"max_conn":     {"MAX_CONN"},
+	"perf_mode":    {"PERF_MODE"},
+	"mem_limit_mb": {"MEM_LIMIT_MB"},
 	// ARGO_ prefix on purpose: TUNNEL_* names are scrubbed from
 	// the environment while the connector runs.
 	"tunnel_protocol": {"ARGO_PROTOCOL"},
@@ -510,6 +523,10 @@ func (s settings) get(key string) string {
 		return s.MaxConn
 	case "tunnel_protocol":
 		return s.TunnelProtocol
+	case "perf_mode":
+		return s.PerfMode
+	case "mem_limit_mb":
+		return s.MemLimitMB
 	}
 	return ""
 }
@@ -547,6 +564,10 @@ func cfgCandidates(saved, launcher settings, key string) [][2]string {
 	case key == "hy2_up" && saved.HY2Up == "" && saved.HY2UpCleared:
 		return nil
 	case key == "hy2_down" && saved.HY2Down == "" && saved.HY2DownCleared:
+		return nil
+	case key == "perf_mode" && saved.PerfMode == "" && saved.PerfCleared:
+		return nil
+	case key == "mem_limit_mb" && saved.MemLimitMB == "" && saved.MemLimitCleared:
 		return nil
 	}
 	var out [][2]string
@@ -664,6 +685,11 @@ func cfgValidValue(key, v string) bool {
 		return validSubPath(strings.TrimRight(s, "/"))
 	case "tunnel_protocol":
 		return strings.EqualFold(v, "http2") || strings.EqualFold(v, "quic")
+	case "perf_mode":
+		return normalizePerfMode(v) != ""
+	case "mem_limit_mb":
+		n, err := strconv.Atoi(v)
+		return err == nil && n >= 32 && n <= 65535
 	case "chat_id":
 		return validChatID(v)
 	case "bot_token":
@@ -725,6 +751,7 @@ type effectiveConfig struct {
 	Prefix        string // cleaned
 	ArgoDomain    string // cleaned
 	ArgoAuth      string
+	PerfMode      string // normalized: auto/eco/balanced/full
 }
 
 // parsePortCfg is the one port-string rule: a decimal port in
@@ -778,6 +805,7 @@ func (e *engine) effective() effectiveConfig {
 		Prefix:     cleanPrefix(get("prefix")),
 		ArgoDomain: cleanHostCandidate(get("argo_domain")),
 		ArgoAuth:   get("argo_auth"),
+		PerfMode:   normalizePerfMode(get("perf_mode")),
 	}
 }
 
@@ -1152,14 +1180,83 @@ func (e *engine) fp() string {
 	return "chrome"
 }
 
+// normalizePerfMode is the one spelling rule for the
+// performance/memory tier: console select values, env
+// PERF_MODE and the Chinese labels all land on
+// auto/eco/balanced/full; anything else is invalid ("").
+// Empty means auto -- the placeholder default.
+func normalizePerfMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "auto", "自动":
+		return "auto"
+	case "eco", "省电", "省内存":
+		return "eco"
+	case "balanced", "均衡":
+		return "balanced"
+	case "full", "全速", "性能":
+		return "full"
+	}
+	return ""
+}
+
+func (e *engine) perfMode() string {
+	if m := normalizePerfMode(e.cfg("perf_mode")); m != "" {
+		return m
+	}
+	return "auto"
+}
+
+// manualMemLimitMB is the owner-set memory cap (console
+// saved > launcher > env MEM_LIMIT_MB), 0 = auto-detect.
+func (e *engine) manualMemLimitMB() int {
+	if n, err := strconv.Atoi(e.cfg("mem_limit_mb")); err == nil && n >= 32 && n <= 65535 {
+		return n
+	}
+	return 0
+}
+
+// refreshMemBudget (re)applies the memory budget from the
+// current perf tier + manual cap and records the result for
+// the console memory display (RSS / soft limit / cap).
+func (e *engine) refreshMemBudget() {
+	b, note := applyMemoryBudget(e.perfMode(), e.manualMemLimitMB())
+	e.memLimitMB, e.memSoftMB, e.memGC = b.limitMB, b.softMB, b.gc
+	e.memMode, e.memSource, e.memNote = b.mode, b.source, note
+}
+
+// maxConn is the connection budget by panel size and perf
+// tier; an explicit max_conn always wins. Full doubles the
+// auto budget (more parallel streams/segments), eco halves
+// it; the per-source cap in the governor still bounds any
+// single source.
 func (e *engine) maxConn() int {
 	if n, err := strconv.Atoi(e.cfg("max_conn")); err == nil && n > 0 {
 		return n
 	}
+	base := 512
 	if e.memLimitMB > 0 && e.memLimitMB <= 160 {
+		base = 128
+	}
+	switch e.perfMode() {
+	case "eco":
+		return base / 2
+	case "full":
+		return base * 2
+	}
+	return base
+}
+
+// httpSemForMode sizes the origin-HTTP concurrency pool by
+// tier at startup (the channel itself is not resized live;
+// memory/connection budgets are).
+func httpSemForMode(mode string) int {
+	switch mode {
+	case "eco":
+		return 32
+	case "full":
 		return 128
 	}
-	return 512
+	return 64
 }
 
 // ---------- memory budget (128MB floor) ----------
@@ -1340,40 +1437,61 @@ func cpuQuotaAt(procCgroup, sysRoot string) float64 {
 	return best
 }
 
-// memBudgetFor tiers the Go soft limit + GC target by panel
-// size. The old uniform squeeze (soft limit 3/4 of cap,
-// GCPercent 50) put a 256MB panel on a 192MB soft limit --
-// 96MB when the cap was unreadable and the 128MB floor was
-// assumed -- so RSS sat on the limit and GC spun constantly,
-// stealing the little CPU QUIC encryption needs. Measured
-// on device (2026-12-22): unrestricted, this process peaks
-// at ~110MB RSS full-speed and ~90MB running video, so a
-// soft limit is a burst ceiling above the natural peak, not
-// a target it fills. Headroom therefore only needs to cover
-// non-heap memory (stacks, code, loader, buffers): cap/8,
-// clamped to [18,32]MB. That gives 128MB -> 110MB soft with
-// an 18MB margin to the hard cap, and 256MB -> 224MB.
-// GCPercent restores the runtime default 100 at 128MB and
-// up; below that the natural peak exceeds the cap, survival
-// wins, and GC stays at 50.
-func memBudgetFor(limitMB int) (softMB, gcPercent int) {
-	headroom := limitMB / 8
-	if headroom < 18 {
-		headroom = 18
+// memBudgetForMode tiers the Go soft limit + GC target by
+// panel size and perf mode. The old uniform squeeze (soft
+// limit 3/4 of cap, GCPercent 50) put a 256MB panel on a
+// 192MB soft limit -- 96MB when the cap was unreadable and
+// the 128MB floor was assumed -- so RSS sat on the limit
+// and GC spun constantly, stealing the little CPU QUIC
+// encryption needs. Measured on device (2026-12-22):
+// unrestricted, this process peaks at ~110MB RSS full-speed
+// and ~90MB running video, so a soft limit is a burst
+// ceiling above the natural peak, not a target it fills;
+// headroom only needs to cover non-heap memory (stacks,
+// code, loader, buffers).
+//
+//	auto (placeholder default): headroom cap/8 clamped
+//	  [18,32]MB, GC 100 from 128MB up (50 below, where the
+//	  natural peak exceeds the cap and survival wins).
+//	  128MB -> 110MB soft/GC100, 256MB -> 224MB/GC100.
+//	eco 省电： the old frugal form, soft 3/4 cap, GC 50.
+//	  128MB -> 96MB, 256MB -> 192MB. Smallest footprint.
+//	balanced 均衡： headroom cap/6 clamped [18,48]MB, GC 75.
+//	  128MB -> 107MB, 256MB -> 214MB.
+//	full 全速： headroom cap/12 clamped [12,24]MB, GC 150 --
+//	  squeeze performance, keep a real OOM margin.
+//	  128MB -> 116MB soft (12MB margin, above the measured
+//	  110MB peak), 256MB -> 235MB (21MB margin).
+func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
+	clampHeadroom := func(h, lo, hi int) int {
+		if h < lo {
+			return lo
+		}
+		if h > hi {
+			return hi
+		}
+		return h
 	}
-	if headroom > 32 {
-		headroom = 32
+	switch normalizePerfMode(mode) {
+	case "eco":
+		softMB, gcPercent = limitMB*3/4, 50
+	case "balanced":
+		softMB, gcPercent = limitMB-clampHeadroom(limitMB/6, 18, 48), 75
+	case "full":
+		softMB, gcPercent = limitMB-clampHeadroom(limitMB/12, 12, 24), 150
+	default: // auto
+		softMB = limitMB - clampHeadroom(limitMB/8, 18, 32)
+		gcPercent = 100
+		if limitMB < 128 {
+			gcPercent = 50
+		}
 	}
-	softMB = limitMB - headroom
 	if softMB < 16 {
 		// A nonsense tiny cap must not become a zero soft
 		// limit: the runtime GCs nearly continuously at 0.
 		softMB = 16
 	}
-	if limitMB >= 128 {
-		return softMB, 100
-	}
-	return softMB, 50
+	return softMB, gcPercent
 }
 
 // meminfoLimitMB parses /proc/meminfo content for a usable
@@ -1407,22 +1525,32 @@ func meminfoLimitMB(content string) int {
 	return 0
 }
 
+// memBudgetInfo is the applied budget, for the console
+// memory display and diag.
+type memBudgetInfo struct {
+	limitMB, softMB, gc int
+	mode, source        string
+}
+
 // applyMemoryBudget sets the Go memory limit from the real
-// allocation, probing in order: explicit MEM_LIMIT_MB,
-// cgroup hard/soft cap, panel-reported SERVER_MEMORY, then
-// a panel-scale /proc/meminfo total. Returns the limit used
-// and a console note when it had to guess: an unreadable
-// limit degrades loudly (console + diag), never silently,
-// and the 128MB floor stays the last resort. The applied
-// tier is always recorded in the console diag ring so the
-// budget in force is checkable on the device.
-func applyMemoryBudget() (int, string) {
+// allocation, probing in order: owner-set manual cap
+// (console/env), cgroup hard/soft cap, panel-reported
+// SERVER_MEMORY, then a panel-scale /proc/meminfo total.
+// Returns the applied budget and a console note when it had
+// to guess: an unreadable limit degrades loudly (console +
+// diag), never silently, and the 128MB floor stays the last
+// resort. The applied tier is always recorded in the
+// console diag ring so the budget in force is checkable.
+func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 	limit := cgroupLimitMB()
 	note := ""
 	source := "cgroup"
-	if v := envInt("MEM_LIMIT_MB", 0); v > 0 {
-		limit = v
-		source = "env"
+	if manualMB > 0 {
+		// Owner-set cap wins over every probe: it exists
+		// precisely for panels whose real allocation the
+		// probes cannot see (or see wrong).
+		limit = manualMB
+		source = "manual"
 	} else if limit <= 0 {
 		if n, err := strconv.Atoi(strings.TrimSpace(envGet("SERVER_MEMORY"))); err == nil && n > 0 {
 			limit = n
@@ -1432,22 +1560,27 @@ func applyMemoryBudget() (int, string) {
 			if n := meminfoLimitMB(string(raw)); n > 0 {
 				limit = n
 				source = "meminfo"
-				note = "内存上限未从系统读到，已按系统报告的内存总量 " + strconv.Itoa(n) + " MB 做预算；不对可用 MEM_LIMIT_MB 指定。"
+				note = "内存上限未从系统读到，已按系统报告的内存总量 " + strconv.Itoa(n) + " MB 做预算；不对可在控制台手填内存上限。"
 			}
 		}
 	}
 	if limit <= 0 {
 		limit = 128 // unknown: assume the floor, stay frugal
 		source = "fallback"
-		note = "内存上限未探测到，已按 128 MB 保守预算；面板规格更大时性能会受限，可用 MEM_LIMIT_MB 指定。"
+		note = "内存上限未探测到，已按 128 MB 保守预算；面板规格更大时性能会受限，可在控制台手填内存上限。"
 	}
-	softMB, gcPercent := memBudgetFor(limit)
+	mode = normalizePerfMode(mode)
+	if mode == "" {
+		mode = "auto"
+	}
+	softMB, gcPercent := memBudgetForMode(limit, mode)
 	debug.SetMemoryLimit(int64(softMB) << 20)
 	debug.SetGCPercent(gcPercent)
 	recordConsoleDiag(fmt.Sprintf(
-		"memory budget limit=%dMB soft=%dMB gc=%d source=%s",
-		limit, softMB, gcPercent, source))
-	return limit, note
+		"memory budget limit=%dMB soft=%dMB gc=%d mode=%s source=%s",
+		limit, softMB, gcPercent, mode, source))
+	return memBudgetInfo{limitMB: limit, softMB: softMB, gc: gcPercent,
+		mode: mode, source: source}, note
 }
 
 // ---------- country prefix ----------
@@ -2809,7 +2942,12 @@ func (e *engine) consolePage() string {
 <label>REALITY 借用域名 <code>SNI</code></label><input id="sni" placeholder="没填默认 www.iij.ad.jp">
 <label>客户端指纹 <code>fp</code></label><input id="fp" placeholder="没填默认 chrome">
 <label>DNS 服务器</label><input id="dns" placeholder="没填默认 1.1.1.1，填 system 用系统解析">
-<label>最大连接数 <small>直连与隧道长连接上限，保存后立即生效</small></label><input id="max_conn" inputmode="numeric" placeholder="没填按内存档自动">
+<label>最大连接数 <small>直连与隧道长连接上限，保存后立即生效</small></label><input id="max_conn" inputmode="numeric" placeholder="没填按性能档位自动">
+<div class="row" style="margin-top:10px"><span>性能/内存档位</span><select id="perf_mode"><option value="">自动（按内存，默认）</option><option value="eco">省电（省内存）</option><option value="balanced">均衡</option><option value="full">全速（吃满性能）</option></select></div>
+<div class="hint">保存立即生效。自动：128MB 档软上限 110MB；全速：116MB、连接数翻倍，仍留防爆内存边际；省电：96MB、连接数减半，内存最省。256MB 档自动 224MB / 全速 235MB / 省电 192MB。</div>
+<label>内存上限 MB <small>手动峰值上限，保存后立即生效</small></label><input id="mem_limit_mb" inputmode="numeric" placeholder="没填自动探测">
+<div class="hint" id="memInfo">内存信息加载中…</div>
+<div class="hint">探测不到或探测不对时手填面板规格（如 256），软上限按档位自动算；清空保存恢复自动探测。</div>
 </div>
 <div class="card"><h2>日志</h2><div class="log" id="log"></div></div>
 </div>
@@ -2817,8 +2955,8 @@ func (e *engine) consolePage() string {
 <button class="primary" id="saveBtn" onclick="save()">保存并生效</button></div></div>
 <script>
 let state={};
-const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferred','sub_path','bot_token','chat_id','prefix','console_pass','hy2_up','hy2_down','hy2_obfs','sni','fp','dns','max_conn'];
-const S=['tunnel_enable','tg_enable','early_data','tunnel_protocol','tunnel_probe'];
+const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferred','sub_path','bot_token','chat_id','prefix','console_pass','hy2_up','hy2_down','hy2_obfs','sni','fp','dns','max_conn','mem_limit_mb'];
+const S=['tunnel_enable','tg_enable','early_data','tunnel_protocol','tunnel_probe','perf_mode'];
 function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none'}
 function esc(t){const d=document.createElement('span');d.textContent=t==null?'':String(t);return d.innerHTML}
 function copyFallback(s){const ta=document.createElement('textarea');ta.value=s;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.left='0';ta.style.opacity='0';ta.style.fontSize='16px';document.body.appendChild(ta);try{ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);return document.execCommand('copy')}catch(e){return false}finally{ta.remove()}}
@@ -2827,7 +2965,8 @@ async function load(n){n=n||0;let r;try{r=await fetch(location.pathname+'/api/'+
 if(!r.ok){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
 state=await r.json();msg('');
 const tloc=(state.tunnel_locations&&state.tunnel_locations.length)?' · 节点 '+state.tunnel_locations.join('/'):'';
-document.getElementById('sub').textContent='运行 '+state.uptime+' · 内存 '+state.mem_mb+' MB · '+(state.tunnel_up?'隧道已注册'+tloc:(state.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册'));
+document.getElementById('sub').textContent='运行 '+state.uptime+' · '+memText(state)+' · '+(state.tunnel_up?'隧道已注册'+tloc:(state.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册'));
+document.getElementById('memInfo').textContent='当前 '+memText(state)+'（每 5 秒刷新）';
 document.getElementById('nodes').innerHTML=state.node_names.length?state.node_names.map(n=>'<div class="row"><span>'+esc(n)+'</span><span class="badge on">已公布</span></div>').join(''):'<div class="row"><span>暂无可公布节点（等公网地址/隧道注册）</span></div>';
 document.getElementById('thost').textContent=state.tunnel_host||'未注册';
 document.getElementById('detected').textContent=state.node_host_note||('当前公布地址：'+state.detected_host+'。不对就填手动的盖掉。');
@@ -2848,6 +2987,9 @@ let restartArm=0;function forceRestart(b){const now=Date.now();if(now-restartArm
 async function act(a){msg('处理中…');try{const r=await fetch(location.pathname+'/api/'+a,{method:'POST',signal:AbortSignal.timeout(15000)});const j=await r.json();
 if(j.chat_id){document.getElementById('chat_id').value=j.chat_id;msg('Chat ID 已填入，记得保存')}else{msg(j.error||j.ok||'完成');if(a==='refresh')setTimeout(load,4000)}}
 catch(e){msg('请求失败')}}
+function memText(s){return '内存 RSS '+(s.mem_rss_mb||0)+' / 软上限 '+(s.mem_soft_mb||'-')+' / 上限 '+(s.mem_limit_mb||'-')+' MB（'+(s.mem_mode_label||'自动')+' · '+(s.mem_source_label||'')+' · GC '+(s.mem_gc||'-')+'）'}
+async function refreshMem(){try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)});if(!r.ok)return;const s=await r.json();const el=document.getElementById('memInfo');if(el)el.textContent='当前 '+memText(s)+'（每 5 秒刷新）'}catch(e){}}
+setInterval(refreshMem,5000);
 load();
 </script></body></html>`
 }
@@ -2903,6 +3045,7 @@ func (e *engine) consoleState() map[string]any {
 		"tunnel_enable": boolStr(saved.TunnelEnable), "tg_enable": boolStr(saved.TGEnable),
 		"early_data":      boolStr(saved.EarlyData),
 		"tunnel_protocol": saved.TunnelProtocol, "tunnel_probe": boolStr(saved.TunnelProbe),
+		"perf_mode": saved.PerfMode, "mem_limit_mb": saved.MemLimitMB,
 	}
 	detected, note := snap.nodeHost, ""
 	if !snap.nodeReady {
@@ -2952,7 +3095,8 @@ func (e *engine) consoleState() map[string]any {
 	// invalid saved value fell through) is what actually runs.
 	for _, kv := range []struct{ key, label string }{
 		{"dns", "DNS"}, {"hy2_up", "HY2 上行"}, {"hy2_down", "HY2 下行"},
-		{"sni", "SNI"}, {"fp", "指纹"},
+		{"sni", "SNI"}, {"fp", "指纹"}, {"perf_mode", "性能档位"},
+		{"mem_limit_mb", "内存上限"},
 	} {
 		val, src := cfgSource(saved, launcher, kv.key)
 		savedVal := saved.get(kv.key)
@@ -2973,9 +3117,18 @@ func (e *engine) consoleState() map[string]any {
 		"default": "内置默认密码（建议改掉）",
 	}[passSrc]
 	uptime := time.Since(started)
+	rss := rssMB()
 	return map[string]any{
 		"uptime": fmt.Sprintf("%d 小时 %d 分", int(uptime.Hours()), int(uptime.Minutes())%60),
-		"mem_mb": rssMB(), "tunnel_up": snap.tunnelUp, "tunnel_registered": snap.tunnelRegistered, "tunnel_host": snap.tunnelHost,
+		"mem_mb": rss, "mem_rss_mb": rss,
+		"mem_limit_mb": e.memLimitMB, "mem_soft_mb": e.memSoftMB,
+		"mem_gc": e.memGC, "mem_mode": e.memMode,
+		"mem_mode_label": map[string]string{"auto": "自动", "eco": "省电",
+			"balanced": "均衡", "full": "全速"}[e.memMode],
+		"mem_source": e.memSource,
+		"mem_source_label": map[string]string{"cgroup": "系统探测", "panel": "面板上报",
+			"meminfo": "系统总量", "manual": "手动设置", "fallback": "保守假设"}[e.memSource],
+		"tunnel_up": snap.tunnelUp, "tunnel_registered": snap.tunnelRegistered, "tunnel_host": snap.tunnelHost,
 		"apply_seq": applySeq, "apply_status": applyStatus, "apply_msg": applyMsg,
 		"tunnel_locations": e.tunnelLocationsList(),
 		"node_names":       names, "detected_host": detected, "node_host_note": note,
@@ -3041,7 +3194,8 @@ func validateSettings(s, old settings, e *engine) string {
 		name, val, oldVal string
 		min               int
 	}{{"隧道端口", s.ArgoPort, old.ArgoPort, 1}, {"直连端口", s.NodePort, old.NodePort, 1},
-		{"HY2客户端上行", s.HY2Up, old.HY2Up, 0}, {"HY2客户端下行", s.HY2Down, old.HY2Down, 0}, {"最大连接数", s.MaxConn, old.MaxConn, 1}} {
+		{"HY2客户端上行", s.HY2Up, old.HY2Up, 0}, {"HY2客户端下行", s.HY2Down, old.HY2Down, 0}, {"最大连接数", s.MaxConn, old.MaxConn, 1},
+		{"内存上限", s.MemLimitMB, old.MemLimitMB, 32}} {
 		if kv.val == "" || kv.val == kv.oldVal {
 			continue
 		}
@@ -3095,6 +3249,9 @@ func validateSettings(s, old settings, e *engine) string {
 	}
 	if s.TunnelProtocol != "" && s.TunnelProtocol != old.TunnelProtocol && s.TunnelProtocol != "http2" && s.TunnelProtocol != "quic" {
 		return "隧道协议只能填 http2 或 quic"
+	}
+	if s.PerfMode != "" && s.PerfMode != old.PerfMode && normalizePerfMode(s.PerfMode) == "" {
+		return "性能档位只能选自动/省电/均衡/全速"
 	}
 	if s.FP != "" && s.FP != old.FP && !validFP(s.FP) {
 		return "指纹 fp 不支持，填 chrome/firefox/safari 等"
@@ -3245,7 +3402,13 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 		old.ArgoPort != next.ArgoPort || old.TunnelProtocol != next.TunnelProtocol
 	coreChanged := old.ArgoPort != next.ArgoPort || boolStr(old.EarlyData) != boolStr(next.EarlyData) ||
 		old.HY2Up != next.HY2Up || old.HY2Down != next.HY2Down || old.HY2Obfs != next.HY2Obfs ||
-		old.SNI != next.SNI || old.DNS != next.DNS
+		old.SNI != next.SNI || old.DNS != next.DNS || old.PerfMode != next.PerfMode
+	// Perf tier applies live: soft limit + GC retarget now
+	// (connection budget is live-read in maxConn), and the
+	// core rebuild below picks up the HY2 BBR profile.
+	if old.PerfMode != next.PerfMode || old.MemLimitMB != next.MemLimitMB {
+		e.refreshMemBudget()
+	}
 	// Direct host: a publishable hand-filled value wins; clearing
 	// it restores detection (launcher value, panel allocation,
 	// then the egress retry loop). Non-publishable values were
@@ -3317,6 +3480,9 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 				e.hostGen++
 			}
 			e.mu.Unlock()
+			if stillCurrent && (old.PerfMode != next.PerfMode || old.MemLimitMB != next.MemLimitMB) {
+				e.refreshMemBudget()
+			}
 			if stillCurrent {
 				if err := savePrefs(old); err != nil {
 					logf("%s: settings rollback could not be saved", currentLogPrefix())

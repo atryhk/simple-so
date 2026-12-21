@@ -948,7 +948,7 @@ func startGuardCover(flags int) error {
 		startedAt: time.Now(), quit: make(chan struct{}),
 		tunnelRestart: make(chan uint64, 1),
 	}
-	e.memLimitMB, e.memNote = applyMemoryBudget()
+	e.refreshMemBudget()
 	e.connGov = newConnGovernor()
 	e.httpSem = make(chan struct{}, 64)
 	loadPrevDiag()
@@ -1555,6 +1555,10 @@ type engine struct {
 	countryDeadline  time.Time
 	countryGen       int64 // re-arm generation; stale settles don't close a fresh gate
 	memLimitMB       int
+	memSoftMB        int
+	memGC            int
+	memMode          string
+	memSource        string
 	memNote          string // console-only note when the memory limit could not be read
 	tunnelRestart    chan uint64
 	tunnelRestartGen uint64
@@ -2521,7 +2525,7 @@ func startEngine() error {
 		health: "starting", startedAt: time.Now(),
 		quit: make(chan struct{}), tunnelRestart: make(chan uint64, 1),
 	}
-	e.memLimitMB, e.memNote = applyMemoryBudget()
+	e.refreshMemBudget()
 	e.guardFlags = guardFlags
 	loadPrevDiag()
 	if e.memNote != "" {
@@ -2534,7 +2538,7 @@ func startEngine() error {
 		recordConsoleDiag(fmt.Sprintf("env flags=%d", guardFlags))
 	}
 	e.connGov = newConnGovernor()
-	e.httpSem = make(chan struct{}, 64)
+	e.httpSem = make(chan struct{}, httpSemForMode(probe.perfMode()))
 	e.earlyData = e.earlyDataOn()
 	e.publishPort = port
 	if n, err := strconv.Atoi(e.cfg("node_port")); err == nil && n >= 1 && n <= 65535 {
@@ -2641,6 +2645,16 @@ func (e *engine) buildBoxConfig() []byte {
 	}
 	if eff.HY2Obfs != "" {
 		hy2["obfs"] = map[string]any{"type": "salamander", "password": eff.HY2Obfs}
+	}
+	// BBR profile follows the perf tier (only bites when HY2
+	// bandwidth is off / BBR congestion control; Brutal
+	// fixed-rate ignores it). Auto/balanced keep the upstream
+	// standard default by omitting the field.
+	switch eff.PerfMode {
+	case "eco":
+		hy2["bbr_profile"] = "conservative"
+	case "full":
+		hy2["bbr_profile"] = "aggressive"
 	}
 	wsTr := func(path string) map[string]any { return vmessTransport(earlyData, path) }
 	cfg := map[string]any{
@@ -3525,6 +3539,29 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		setStr(&next.FP, "fp")
 		setStr(&next.DNS, "dns")
 		setStr(&next.MaxConn, "max_conn")
+		setStr(&next.MemLimitMB, "mem_limit_mb")
+		if _, ok := body["mem_limit_mb"]; ok {
+			if next.MemLimitMB != "" {
+				next.MemLimitCleared = false
+			} else if old.MemLimitMB != "" {
+				next.MemLimitCleared = true
+			}
+		}
+		if v, ok := body["perf_mode"]; ok {
+			// Canonicalize spellings (incl. Chinese labels);
+			// an unrecognized value survives verbatim so
+			// validateSettings rejects it loudly.
+			if n := normalizePerfMode(v); n == "auto" {
+				next.PerfMode = ""
+				if old.PerfMode != "" {
+					next.PerfCleared = true
+				}
+			} else if n != "" {
+				next.PerfMode, next.PerfCleared = n, false
+			} else {
+				next.PerfMode = strings.TrimSpace(v)
+			}
+		}
 		// Normalize host-shaped fields so a pasted URL/port/path
 		// cannot be published or written into the tunnel config
 		// verbatim. A non-empty value that does not clean to a
@@ -4123,6 +4160,10 @@ func (e *engine) acquireConnKey(key string) bool {
 		return true
 	}
 	limit := e.maxConn()
+	perCeil := 64
+	if e.perfMode() == "full" {
+		perCeil = 128
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if key == "loop" {
@@ -4136,8 +4177,8 @@ func (e *engine) acquireConnKey(key string) bool {
 	if perCap < 16 {
 		perCap = 16
 	}
-	if perCap > 64 {
-		perCap = 64
+	if perCap > perCeil {
+		perCap = perCeil
 	}
 	if limit < perCap {
 		perCap = limit
