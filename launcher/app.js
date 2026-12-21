@@ -38,7 +38,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121929;
+const BUILD_VERSION = 2026121930;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -248,9 +248,12 @@ function parseVersion(value) {
   return null;
 }
 // Monotonic replace rule, mirroring app.py: floor is the
-// highest verifiably-seen build persisted across the runtime
-// self-replacement; a shelf rollback below it is refused even
-// with no usable local copy. Fresh installs may bootstrap.
+// highest build the loaded codec itself reported, persisted
+// across the runtime self-replacement; a shelf rollback below
+// it is refused even with no usable local copy. A manifest
+// version is never recorded as the floor (a poisoned manifest
+// claiming a huge version would block all future updates).
+// Fresh installs may bootstrap.
 function shouldReplace(manifestVersion, haveUsableLocal, floor) {
   const version = parseVersion(manifestVersion);
   if (version === null) return !haveUsableLocal && !floor;
@@ -348,12 +351,19 @@ async function updateCodec(localPath) {
         !Number.isInteger(entry.size) ||
         !(entry.size > 0 && entry.size <= MAX_CODEC_SIZE)) return fallback();
     const wantSha = entry.sha256.toLowerCase();
-    const manifestVersion = parseVersion(manifest.version);
-    if (haveLocal && fs.statSync(localPath).size === entry.size &&
-        sha256File(localPath) === wantSha) {
-      if (manifestVersion) recordSeenVersion(manifestVersion);
-      return localPath;
+    // Already-current check goes through the same floor gate
+    // as a download, and a stat/hash failure here must not
+    // abort the update: fall through and re-download instead.
+    let alreadyCurrent = false;
+    if (haveLocal) {
+      try {
+        alreadyCurrent = fs.statSync(localPath).size === entry.size &&
+          sha256File(localPath) === wantSha;
+      } catch { alreadyCurrent = false; }
     }
+    if (alreadyCurrent &&
+        shouldReplace(manifest.version, usable, readSeenVersion()))
+      return localPath;
     if (!shouldReplace(manifest.version, usable, readSeenVersion()))
       return fallback();
     const base = manifestUrl().replace(/\/[^/]*$/, "");
@@ -368,7 +378,8 @@ async function updateCodec(localPath) {
       try { fs.unlinkSync(tmp); } catch { /* gone */ }
       throw e;
     }
-    if (manifestVersion) recordSeenVersion(manifestVersion);
+    // No floor record here: only the loaded codec's own
+    // reported build raises the floor (below).
     return localPath;
   } catch {
     return fallback();
@@ -376,7 +387,13 @@ async function updateCodec(localPath) {
 }
 
 (async () => {
-  writeLauncherConfig();
+  try {
+    writeLauncherConfig();
+  } catch {
+    console.error("site: settings file could not be written; " +
+      "check the launcher directory is writable");
+    process.exit(1);
+  }
   const codecPath = await updateCodec(path.join(APP_DIR, "libjpeg.so"));
   if (!codecPath) {
     console.error("codec library missing (or only a plain placeholder is " +

@@ -5,8 +5,9 @@ v1 replaced every occurrence, including functional strings:
 api.cloudflare.com, trycloudflare.com, ~/.cloudflared,
 cloudflared/<version> User-Agent. That breaks the tunnel.
 v2 only replaces STANDALONE prose occurrences: neither neighbour
-byte may be [A-Za-z0-9_./~-], so domains, paths, module paths,
-file names and packed registry keys are preserved verbatim.
+byte may be [A-Za-z0-9_./~:@=-], so domains, paths, module paths,
+file names, host:port / user@host / key=value forms and packed
+registry keys are preserved verbatim.
 Protocol type names (vless/hysteria/...) are registry keys and
 are never listed.
 
@@ -33,7 +34,7 @@ MARKERS = [
     b"v2ray",
 ]
 
-BAD = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./~-")
+BAD = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./~:@=-")
 
 
 def replacement(marker, rng):

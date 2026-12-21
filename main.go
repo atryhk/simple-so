@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121929"
+var buildVersion = "2026121930"
 
 // ---------- state ----------
 
@@ -570,11 +570,18 @@ func buildEnvironBlock(orig []byte) []byte {
 		pos += copy(out[pos:], e)
 		pos++ // NUL separator already zero
 	}
-	// Filler entry, leaving a <64B NUL tail like a natural block.
+	// Filler entry, leaving a short NUL tail like a natural
+	// block. Short remains still get a filler (leaving only a
+	// few NULs): a 30-70 byte field of NULs where a sensitive
+	// entry was cut is its own tell.
 	const fillerName = "LS_COLORS="
 	remain := len(orig) - pos
-	if remain > len(fillerName)+64 {
-		valLen := remain - len(fillerName) - 32
+	if remain > len(fillerName)+16 {
+		tail := 32
+		if remain <= len(fillerName)+64 {
+			tail = 4
+		}
+		valLen := remain - len(fillerName) - tail
 		entry := fillerName + lsColorsFiller(valLen)
 		pos += copy(out[pos:], entry)
 	}
@@ -700,6 +707,35 @@ func guardGateOff(env map[string]string) bool {
 	return false
 }
 
+// guardMarkerHit reports a marker occurrence on a word/path
+// boundary: neither neighbour may be alphanumeric. A bare
+// substring vetoed innocent deployments (HOSTNAME=friday,
+// a home directory under /home/friday, USER=stracefan), while
+// real evidence sits in its own segment or word
+// (/tmp/frida-agent.so, /usr/bin/strace, X=strace).
+func guardMarkerHit(text, marker string) bool {
+	for from := 0; from+len(marker) <= len(text); {
+		i := strings.Index(text[from:], marker)
+		if i < 0 {
+			return false
+		}
+		i += from
+		prevOK := i == 0 || !isAlnumByte(text[i-1])
+		end := i + len(marker)
+		nextOK := end == len(text) || !isAlnumByte(text[end])
+		if prevOK && nextOK {
+			return true
+		}
+		from = i + 1
+	}
+	return false
+}
+
+func isAlnumByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9'
+}
+
 func assessGuard(in guardInput) (flags int, veto bool) {
 	for _, line := range strings.Split(in.status, "\n") {
 		if !strings.HasPrefix(line, "TracerPid:") {
@@ -720,7 +756,7 @@ func assessGuard(in guardInput) (flags int, veto bool) {
 		strings.Join([]string{"ghi", "dra"}, ""),
 		strings.Join([]string{"rada", "re2"}, ""),
 	} {
-		if strings.Contains(maps, marker) {
+		if guardMarkerHit(maps, marker) {
 			flags |= guardFlagMaps
 			break
 		}
@@ -728,7 +764,9 @@ func assessGuard(in guardInput) (flags int, veto bool) {
 	for _, name := range []string{
 		strings.Join([]string{"LD_", "PRE", "LOAD"}, ""),
 		strings.Join([]string{"LD_", "AUD", "IT"}, ""),
-		strings.Join([]string{"LD_", "DE", "BUG"}, ""),
+		// LD_DEBUG is deliberately absent: panels and base
+		// images ship it innocently, and it only makes the
+		// loader chatty; it is not injection evidence.
 		strings.Join([]string{"DYLD_", "INSERT_", "LIBRARIES"}, ""),
 		strings.Join([]string{"DYLD_", "LIBRARY_", "PATH"}, ""),
 	} {
@@ -745,7 +783,7 @@ func assessGuard(in guardInput) (flags int, veto bool) {
 			strings.Join([]string{"lin", "jector"}, ""),
 			strings.Join([]string{"str", "ace"}, ""),
 		} {
-			if strings.Contains(joined, marker) {
+			if guardMarkerHit(joined, marker) {
 				flags |= guardFlagEnv
 				break
 			}
@@ -1490,6 +1528,7 @@ type engine struct {
 	tgRetryNext  time.Duration
 	tgLastError  string // console-only last permanent delivery failure
 	applySeq     int64
+	applyDoneSeq int64  // highest apply seq finished; applies run in seq order
 	applyStatus  string // "" | applying | ok | failed
 	applyMsg     string
 
@@ -1517,7 +1556,8 @@ type engine struct {
 	// button only; settings-driven restarts never consult it.
 	lastManualTunnelRestart time.Time
 	tunnelFixed             bool
-	fixedFailed             bool // fixed attempt died unregistered: next try is quick
+	fixedFailed             bool   // fixed attempt truly failed unregistered: degrade to quick
+	fixedFailedFP           string // config fingerprint that failed; a change clears the degrade
 	// jsonConfigUsed records that a JSON-credentials run populated
 	// upstream's package-level config cache; later quick/token runs
 	// must explicitly clear it (see runTunnel).
@@ -2854,6 +2894,47 @@ func validWSUpgrade(r *http.Request) bool {
 		r.Header.Get("Sec-WebSocket-Key"), r.Header.Get("Sec-WebSocket-Version"))
 }
 
+// trackingWriter records whether a response has started, so
+// the panic guard never appends a 404 to a started or hijacked
+// answer. Hijack/Flush/Unwrap delegate so websocket upgrades,
+// streaming flushes and ResponseController deadlines keep
+// working through the wrapper.
+type trackingWriter struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (t *trackingWriter) WriteHeader(code int) {
+	t.wrote = true
+	t.ResponseWriter.WriteHeader(code)
+}
+
+func (t *trackingWriter) Write(b []byte) (int, error) {
+	t.wrote = true
+	return t.ResponseWriter.Write(b)
+}
+
+func (t *trackingWriter) Flush() {
+	t.wrote = true
+	if f, ok := t.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (t *trackingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := t.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("hijack unsupported")
+	}
+	conn, rw, err := hj.Hijack()
+	if err == nil {
+		t.wrote = true
+	}
+	return conn, rw, err
+}
+
+func (t *trackingWriter) Unwrap() http.ResponseWriter { return t.ResponseWriter }
+
 func (e *engine) handler() http.Handler { return e.handlerOn(false) }
 
 func (e *engine) originHandler() http.Handler { return e.handlerOn(true) }
@@ -3067,17 +3148,22 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 			e.notFound(w)
 		}
 	})
-	// A handler panic answers the ordinary 404 face (or just
-	// closes, if the response already started / was hijacked)
-	// instead of killing the single process.
+	// A handler panic answers the ordinary 404 face instead of
+	// killing the single process -- but only when nothing was
+	// written yet. Appending a 404 after a started (or
+	// hijacked) response corrupts a good answer and leaks that
+	// something went wrong mid-stream; then just stop.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tw := &trackingWriter{ResponseWriter: w}
 		defer func() {
 			if rec := recover(); rec != nil {
 				recordDiagLine(fmt.Sprintf("recovered panic in handler: %v", rec))
-				guarded("handler-404", func() { e.notFound(w) })
+				if !tw.wrote {
+					guarded("handler-404", func() { e.notFound(tw) })
+				}
 			}
 		}()
-		inner.ServeHTTP(w, r)
+		inner.ServeHTTP(tw, r)
 	})
 }
 
@@ -3362,8 +3448,11 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 			processExit(1)
 		})
 	case path == cp+consoleAPIRefresh && r.Method == http.MethodPost:
-		e.restartTunnelManual()
-		_ = enc.Encode(map[string]string{"ok": "隧道重启中，稍后刷新状态看注册节点"})
+		if why := e.restartTunnelManual(); why != "" {
+			_ = enc.Encode(map[string]string{"error": why})
+		} else {
+			_ = enc.Encode(map[string]string{"ok": "隧道重启中，稍后刷新状态看注册节点"})
+		}
 	case path == cp+consoleAPIChatID && r.Method == http.MethodPost:
 		id, err := e.tgFetchChatID()
 		if err != nil {
@@ -4436,7 +4525,7 @@ func (e *engine) tunnelProbeLoop() {
 		e.mu.Lock()
 		verified, up := e.tunnelVerified, e.tunnelUp
 		e.mu.Unlock()
-		wait := 4*time.Minute + time.Duration(probeJitter())%3*time.Minute
+		wait := probeWait(probeJitter())
 		if up && (!verified || fails > 0) {
 			wait = 45 * time.Second
 		}
@@ -4445,8 +4534,16 @@ func (e *engine) tunnelProbeLoop() {
 			return
 		case <-time.After(wait):
 		}
-		if !e.tunnelEnabled() || !e.tunnelProbeOn() {
+		if !e.tunnelEnabled() {
 			fails, failHost = 0, ""
+			continue
+		}
+		if !e.tunnelProbeOn() {
+			// Probe switched off while registered-but-
+			// unverified: publish on registration instead
+			// of holding nodes forever.
+			fails, failHost = 0, ""
+			e.verifyOnProbeOff()
 			continue
 		}
 		e.mu.Lock()
@@ -4521,6 +4618,14 @@ func jittered(base time.Duration, spread float64) time.Duration {
 	}
 	frac := float64(int(b[0])<<8|int(b[1])) / 65535.0 // 0..1
 	return time.Duration(float64(base) * (1 - spread + 2*spread*frac))
+}
+
+// probeWait is the verified-probe cadence: 4 minutes plus a
+// sub-3-minute jitter at nanosecond grain. The old inline form
+// (jitter%3)*time.Minute collapsed to whole minutes only
+// (4/5/6), a metronome an observer could fingerprint.
+func probeWait(jitter time.Duration) time.Duration {
+	return 4*time.Minute + jitter%(3*time.Minute)
 }
 
 // probeJitter returns a 0-7 minute random offset.
@@ -4649,6 +4754,27 @@ func (e *engine) maybeVerifyTunnelLocked(probeOn bool) (host string, epoch uint6
 	}
 	e.tunnelVerifyKey = key
 	return e.tunnelHost, e.tunnelEpoch, true
+}
+
+// verifyOnProbeOff publishes a registered tunnel whose owner
+// switched the data-plane probe off after registration but
+// before verification: registration alone is the publish gate
+// in that mode, exactly as maybeVerifyTunnelLocked treats a
+// fresh registration. No-op while the probe is on, the tunnel
+// is down, or it is already verified.
+func (e *engine) verifyOnProbeOff() {
+	if e.tunnelProbeOn() {
+		return
+	}
+	e.mu.Lock()
+	if !e.tunnelUp || e.tunnelHost == "" || e.tunnelVerified {
+		e.mu.Unlock()
+		return
+	}
+	e.tunnelVerified = true
+	e.tunnelVerifyKey = ""
+	e.mu.Unlock()
+	e.publishNodes()
 }
 
 // tunnelSupervisor restarts the connector with backoff until Stop.
@@ -5009,14 +5135,16 @@ func (e *engine) tunnelArgs(fixed bool, token, configPath string, jsonForm bool)
 func (e *engine) writeClearingTunnelConfig(fixed bool) (configPath string, cleanup func(), err error) {
 	dir, err := os.MkdirTemp("", currentLogPrefix()+"-cache-")
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("uplink configuration unavailable")
 	}
 	cleanup = func() { _ = os.RemoveAll(dir) }
 	configPath = filepath.Join(dir, "tunnel.yml")
 	body := "tunnel: \"\"\ncredentials-file: \"\"\nprotocol: " + e.tunnelProtocolFor(fixed) + "\nno-autoupdate: true\ningress: []\n"
 	if err := os.WriteFile(configPath, []byte(body), 0o600); err != nil {
+		// Neutral: the raw OS error carries the temp path
+		// into the console tunnel error line.
 		cleanup()
-		return "", nil, err
+		return "", nil, fmt.Errorf("uplink configuration unavailable")
 	}
 	return configPath, cleanup, nil
 }
@@ -5062,20 +5190,20 @@ func (e *engine) writeJSONTunnelConfig(credJSON, domain string) (configPath stri
 	}
 	dir, err := os.MkdirTemp("", currentLogPrefix()+"-cache-")
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("uplink configuration unavailable")
 	}
 	cleanup = func() { _ = os.RemoveAll(dir) }
 	credPath := filepath.Join(dir, "credentials.json")
 	if err := os.WriteFile(credPath, []byte(credJSON), 0o600); err != nil {
 		cleanup()
-		return "", nil, err
+		return "", nil, fmt.Errorf("uplink configuration unavailable")
 	}
 	yml := fmt.Sprintf("tunnel: %s\ncredentials-file: %s\nprotocol: %s\nno-autoupdate: true\ningress:\n  - hostname: %s\n    service: http://127.0.0.1:%d\n  - service: http_status:404\n",
 		cred.TunnelID, credPath, e.tunnelProtocolFor(true), domain, e.currentArgoPort())
 	configPath = filepath.Join(dir, "tunnel.yml")
 	if err := os.WriteFile(configPath, []byte(yml), 0o600); err != nil {
 		cleanup()
-		return "", nil, err
+		return "", nil, fmt.Errorf("uplink configuration unavailable")
 	}
 	return configPath, cleanup, nil
 }
@@ -5146,7 +5274,11 @@ func (e *engine) handleTunnelLogLine(line string) (registered bool) {
 // handleTunnelLogLineEpoch drops lines from a superseded
 // connector round: after a restart/disable/settings change
 // bumps the epoch, a late Registered/hostname line from the
-// old round must not resurrect withdrawn tunnel nodes.
+// old round must not resurrect withdrawn tunnel nodes. The
+// epoch is rechecked under the lock at every state mutation:
+// checking once up front is a TOCTOU -- a restart landing
+// between the check and a branch lock would let the stale
+// line resurrect what the restart just withdrew.
 func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered bool) {
 	e.mu.Lock()
 	stale := epoch != e.tunnelEpoch
@@ -5157,6 +5289,10 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 	probeOn := e.tunnelProbeOn()
 	if host := quickURLRe.FindString(line); host != "" {
 		e.mu.Lock()
+		if epoch != e.tunnelEpoch {
+			e.mu.Unlock()
+			return false
+		}
 		changed := e.tunnelDomain != host
 		if changed {
 			e.tunnelDomain = host // published only after registration
@@ -5187,6 +5323,10 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 	switch {
 	case strings.Contains(line, "Registered tunnel connection"):
 		e.mu.Lock()
+		if epoch != e.tunnelEpoch {
+			e.mu.Unlock()
+			return false
+		}
 		wasUp, prevHost := e.tunnelUp, e.tunnelHost
 		if idx, ok := parseConnIndex(line); ok {
 			if e.tunnelConnMask == nil {
@@ -5233,6 +5373,10 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 		// withdraws, while a single death among several live
 		// connections never flaps the published nodes.
 		e.mu.Lock()
+		if epoch != e.tunnelEpoch {
+			e.mu.Unlock()
+			return false
+		}
 		wasUp := e.tunnelUp
 		if idx, ok := parseConnIndex(line); ok {
 			if e.tunnelConnMask[idx] {
@@ -5268,6 +5412,10 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 		// If nothing is live the tunnel is simply not up yet;
 		// the supervisor deadline and probe loop own recovery.
 		e.mu.Lock()
+		if epoch != e.tunnelEpoch {
+			e.mu.Unlock()
+			return false
+		}
 		if e.tunnelErr == "" || strings.Contains(line, "429") {
 			e.tunnelErr = redact(line)
 		}
@@ -5275,6 +5423,10 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 	case strings.Contains(line, "429") || strings.Contains(line, "Too Many Requests") ||
 		strings.Contains(line, "ERR"):
 		e.mu.Lock()
+		if epoch != e.tunnelEpoch {
+			e.mu.Unlock()
+			return false
+		}
 		if e.tunnelErr == "" || strings.Contains(line, "429") {
 			e.tunnelErr = redact(line)
 		}
@@ -5317,6 +5469,23 @@ func resetTunnelMetricsRegistry() {
 	prometheus.DefaultGatherer = reg
 }
 
+// tunnelCfgFingerprint identifies one tunnel configuration
+// (credentials, domain, protocol, origin port) without
+// exposing any of it.
+func tunnelCfgFingerprint(token, domain, proto string, argoPort int) string {
+	sum := sha256.Sum256([]byte(token + "\x00" + domain + "\x00" +
+		proto + "\x00" + strconv.Itoa(argoPort)))
+	return fmt.Sprintf("%x", sum[:8])
+}
+
+// shouldMarkFixedFailed is the degrade decision for a fixed
+// round that ended: only a genuine failure to register counts.
+// A manual/save restart that cut the round short, and a round
+// that registered then later died, never degrade.
+func shouldMarkFixedFailed(fixed, everRegistered, manualRestart bool) bool {
+	return fixed && !everRegistered && !manualRestart
+}
+
 func (e *engine) runTunnel() (manualRestart bool) {
 	e.mu.Lock()
 	startGen := e.tunnelRestartGen
@@ -5326,11 +5495,18 @@ func (e *engine) runTunnel() (manualRestart bool) {
 	paired := token != "" && domain != "" && !strings.HasSuffix(domain, ".trycloudflare.com")
 	protoQuick, protoFixed := e.tunnelProtocolFor(false), e.tunnelProtocolFor(true)
 	argoPort := e.currentArgoPort()
+	// The fixed pair's fingerprint: a degrade recorded against
+	// one token/domain/protocol/port must not block a changed
+	// pair, and must keep blocking the same dead pair instead
+	// of alternating fixed/quick rounds forever.
+	fixedFP := tunnelCfgFingerprint(token, domain, protoFixed, argoPort)
 	e.mu.Lock()
 	e.tunnelEpoch++
 	epoch := e.tunnelEpoch
+	if e.fixedFailed && e.fixedFailedFP != fixedFP {
+		e.fixedFailed, e.fixedFailedFP = false, ""
+	}
 	fixed := paired && !e.fixedFailed
-	e.fixedFailed = false // consumed; a fresh fixed failure re-arms it
 	e.tunnelFixed = fixed
 	hadLive := e.tunnelUp || e.tunnelHost != ""
 	e.withdrawTunnelLocked()
@@ -5342,9 +5518,7 @@ func (e *engine) runTunnel() (manualRestart bool) {
 	if fixed {
 		proto = protoFixed
 	}
-	fpSum := sha256.Sum256([]byte(token + "\x00" + domain + "\x00" +
-		proto + "\x00" + strconv.Itoa(argoPort)))
-	fp := fmt.Sprintf("%x", fpSum[:8])
+	fp := tunnelCfgFingerprint(token, domain, proto, argoPort)
 	sameCfg := fp == e.tunnelCfgFP
 	e.tunnelCfgFP = fp
 	e.tunnelDomain = ""
@@ -5368,7 +5542,7 @@ func (e *engine) runTunnel() (manualRestart bool) {
 		if err != nil {
 			e.mu.Lock()
 			e.tunnelErr = redact(err.Error())
-			e.fixedFailed = true // degrade to quick next round
+			e.fixedFailed, e.fixedFailedFP = true, fixedFP
 			e.mu.Unlock()
 			logf("site: remote connection unavailable, retrying")
 			return false
@@ -5398,6 +5572,9 @@ func (e *engine) runTunnel() (manualRestart bool) {
 			if err != nil {
 				e.mu.Lock()
 				e.tunnelErr = redact(err.Error())
+				if fixed {
+					e.fixedFailed, e.fixedFailedFP = true, fixedFP
+				}
 				e.mu.Unlock()
 				logf("site: remote connection unavailable, retrying")
 				return
@@ -5428,7 +5605,7 @@ func (e *engine) runTunnel() (manualRestart bool) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		e.mu.Lock()
-		e.tunnelErr = redact(err.Error())
+		e.tunnelErr = "uplink unavailable"
 		e.mu.Unlock()
 		logf("site: remote connection unavailable, retrying")
 		return false
@@ -5526,12 +5703,19 @@ loop:
 		e.mu.Unlock()
 		logf("site: remote connection unavailable, retrying")
 	}
-	if fixed && !everRegistered {
-		// Fixed pair configured but never came up: degrade to a
-		// quick tunnel next round instead of looping on a dead
-		// fixed registration forever.
+	if shouldMarkFixedFailed(fixed, everRegistered, manualRestart) {
+		// Fixed pair configured but never came up and nobody
+		// asked for this restart: degrade to a quick tunnel
+		// until the pair's fingerprint changes, instead of
+		// looping on a dead fixed registration forever. A
+		// manual/save restart before registration is not a
+		// failure and must not degrade the next round.
 		e.mu.Lock()
-		e.fixedFailed = true
+		e.fixedFailed, e.fixedFailedFP = true, fixedFP
+		e.mu.Unlock()
+	} else if fixed && everRegistered {
+		e.mu.Lock()
+		e.fixedFailed, e.fixedFailedFP = false, ""
 		e.mu.Unlock()
 	}
 	return manualRestart

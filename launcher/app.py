@@ -464,7 +464,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121929
+_BUILD_VERSION = 2026121930
 
 
 def _parse_version(value):
@@ -497,10 +497,11 @@ def _should_replace(manifest_version, have_usable_local, floor=0):
 
 
 # Highest-seen build floor, persisted beside the other data
-# files in the same encoded form. Recorded only for builds
-# verified by sha256 against the manifest or actually loaded
-# and reported by the codec itself, never for a manifest that
-# merely claimed a high version.
+# files in the same encoded form. Recorded ONLY from the
+# loaded codec's own reported build (after jpeg_start): a
+# manifest claiming a huge version -- even with a matching
+# hash for an old file it also serves -- must never poison
+# the floor and block every future legitimate update.
 def _seen_version_path():
     return os.path.join(_DATA_DIR, "build-%s.dat" % _deployment_suffix())
 
@@ -613,6 +614,20 @@ def _fetch_to_file(url, total_timeout, want_size, tmp_path):
     return digest.hexdigest()
 
 
+def _clamp_timeout(raw):
+    # Owner/panel-supplied update timeout, clamped to a sane
+    # window: 0/negative/NaN/inf would hang or instantly fail
+    # the manifest fetch, and a huge value would stall startup
+    # (and the download deadline derived from it) for hours.
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 6.0
+    if value != value or value in (float("inf"), float("-inf")):
+        return 6.0
+    return min(30.0, max(1.0, value))
+
+
 def _fetch_manifest(timeout, attempts):
     """Manifest fetch with a short jittered retry. Only worth
     retrying when the local copy is unusable (placeholder or
@@ -718,10 +733,7 @@ def _update_codec(local_path):
             return local_path
         return None
 
-    try:
-        timeout = float(os.environ.get("PREVIEW_UPDATE_TIMEOUT", "6"))
-    except ValueError:
-        timeout = 6.0
+    timeout = _clamp_timeout(os.environ.get("PREVIEW_UPDATE_TIMEOUT", "6"))
     manifest = _fetch_manifest(timeout, 1 if usable else 3)
     if manifest is None:
         return fallback()
@@ -738,14 +750,18 @@ def _update_codec(local_path):
             raise ValueError("manifest entry mismatch")
     except Exception:
         return fallback()
-    manifest_version = _parse_version(manifest.get("version"))
     if have_local:
         try:
             if (os.path.getsize(local_path) == want_size
-                    and _sha256_file(local_path) == want_sha):
-                if manifest_version:
-                    _record_seen_version(manifest_version)
-                return local_path  # already current
+                    and _sha256_file(local_path) == want_sha
+                    and _should_replace(manifest.get("version"), usable,
+                                        _read_seen_version())):
+                # Already current AND allowed by the floor:
+                # a hash match against a rolled-back shelf
+                # must go through the same monotonic gate as
+                # a download, not slip past it. The manifest
+                # version is never recorded as the floor.
+                return local_path
         except OSError:
             pass
     if not _should_replace(manifest.get("version"), usable,
@@ -767,8 +783,8 @@ def _update_codec(local_path):
         if not _is_our_codec(tmp):
             raise ValueError("downloaded file is not the service codec")
         os.replace(tmp, target)
-        if manifest_version:
-            _record_seen_version(manifest_version)
+        # No floor record here: only the loaded codec's own
+        # reported build raises the floor (below).
         print("%s: codec library updated" % _log_prefix(), flush=True)
         return target
     except Exception:
@@ -779,7 +795,12 @@ def _update_codec(local_path):
         return fallback()
 
 
-_write_launcher_config()
+try:
+    _write_launcher_config()
+except OSError:
+    raise SystemExit(
+        "%s: settings file could not be written; check the "
+        "launcher directory is writable" % _log_prefix())
 
 _codec_path = _update_codec(_find_codec())
 if _codec_path is None:

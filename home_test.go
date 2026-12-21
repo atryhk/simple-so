@@ -320,13 +320,17 @@ func TestGamePublicSurfaceClean(t *testing.T) {
 	if diff < -1 || diff > 1 {
 		t.Fatalf("uptime drift: status=%v healthz=%v", st["uptime_s"], hz["uptime_s"])
 	}
-	// Subscription path collision: user-chosen /leaderboard still
-	// serves the subscription (route order priority).
+	// Subscription path collision: /leaderboard is a public
+	// route and reserved, so a saved sub path naming it falls
+	// back to the default instead of shadowing the page.
 	e2 := testEngine()
 	e2.saved = settings{SubPath: "/leaderboard"}
 	rec = gameReq(e2.handler(), "GET", "/leaderboard", "", nil, "")
-	if rec.Code != 200 || strings.Contains(rec.Body.String(), "Top pilots") {
-		t.Fatalf("sub collision -> %d", rec.Code)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "Top pilots") {
+		t.Fatalf("public route shadowed by sub path -> %d", rec.Code)
+	}
+	if got := e2.subPrefixCfg(); got != subPrefix {
+		t.Fatalf("reserved sub path not falling back: %q", got)
 	}
 }
 

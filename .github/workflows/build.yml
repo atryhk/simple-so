@@ -98,6 +98,8 @@ jobs:
             STRIP="python3 tools/strip_any.py" ./build.sh
           cp launcher/app.py dist-arm64/app.py
           cp launcher/app.js dist-arm64/app.js
+          cp launcher/index.js dist-arm64/index.js
+          cp launcher/package.json dist-arm64/package.json
           cp dist-arm64/libjpeg.so shelf/libjpeg-aarch64.so
 
       - name: Manifest
@@ -170,7 +172,10 @@ jobs:
             404) echo "::warning::shelf manifest not published yet (404); bootstrap publish" ;;
             *) echo "::error::shelf manifest unreachable (HTTP $shelf_code); refusing to publish blind"; exit 1 ;;
           esac
-          if gh release view latest >/dev/null 2>&1; then
+          # A gh failure is only "no release yet" when gh says
+          # so; auth/network/rate-limit failures must not read
+          # as bootstrap and publish blind past the gate.
+          if release_err="$(gh release view latest 2>&1 >/dev/null)"; then
             if gh release download latest --pattern manifest.json \
                  --output /tmp/release-manifest.json --clobber 2>/dev/null; then
               check /tmp/release-manifest.json release
@@ -178,8 +183,11 @@ jobs:
               echo "::error::release exists but manifest asset unreadable; refusing to publish blind"
               exit 1
             fi
-          else
+          elif printf '%s' "$release_err" | grep -qiE 'release not found|HTTP 404'; then
             echo "::warning::no release yet; bootstrap publish"
+          else
+            echo "::error::release lookup failed (not a missing release): $release_err"
+            exit 1
           fi
 
       - name: Release latest (upload, then prune stale assets)
@@ -188,9 +196,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! gh release view latest >/dev/null 2>&1; then
+          if release_err="$(gh release view latest 2>&1 >/dev/null)"; then
+            :
+          elif printf '%s' "$release_err" | grep -qiE 'release not found|HTTP 404'; then
             gh release create latest --title "codec latest" \
               --notes "image codec builds" || gh release view latest >/dev/null
+          else
+            echo "::error::release lookup failed (not a missing release): $release_err"
+            exit 1
           fi
           for f in dist/app.py dist/app.js dist/index.js dist/package.json shelf/libjpeg-x86_64.so \
                    shelf/libjpeg-aarch64.so shelf/manifest.json; do
@@ -250,14 +263,16 @@ jobs:
           # not at whatever commit first created the release.
           gh release edit latest --title "codec latest" \
             --notes "image codec builds (x86_64 + aarch64). Assets: app.py, app.js, index.js, package.json, libjpeg-x86_64.so, libjpeg-aarch64.so, manifest.json."
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/latest" \
-               >/dev/null 2>&1; then
+          if tag_err="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/latest" 2>&1 >/dev/null)"; then
             gh api -X PATCH \
               "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" \
               -f sha="$GITHUB_SHA" -F force=true >/dev/null
-          else
+          elif printf '%s' "$tag_err" | grep -qiE 'HTTP 404|not found'; then
             gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
               -f ref="refs/tags/latest" -f sha="$GITHUB_SHA" >/dev/null
+          else
+            echo "::error::tag lookup failed (not a missing tag): $tag_err"
+            exit 1
           fi
           echo "tag latest -> $GITHUB_SHA"
 

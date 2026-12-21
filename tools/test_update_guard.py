@@ -22,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "launcher", "app.py")
 WANT = {"_parse_version", "_should_replace", "_encode_blob",
         "_decode_blob", "_seen_version_path", "_read_seen_version",
-        "_record_seen_version", "_fetch_to_file"}
+        "_record_seen_version", "_fetch_to_file", "_clamp_timeout"}
 
 
 def load(data_dir):
@@ -90,6 +90,14 @@ def main():
         assert parse(local) == local and parse(str(local)) == local
         assert parse("  %d " % local) == local
         assert parse("20261218x") is None and parse(1.5) is None
+
+        # Update timeout is clamped to a sane window.
+        clamp = ns["_clamp_timeout"]
+        for raw, want in [("6", 6.0), ("0", 1.0), ("-5", 1.0),
+                          ("99999", 30.0), ("nan", 6.0),
+                          ("inf", 6.0), ("-inf", 6.0),
+                          ("junk", 6.0), (None, 6.0), ("2.5", 2.5)]:
+            assert clamp(raw) == want, (raw, clamp(raw), want)
 
         # Seen-version floor persists and only rises.
         assert ns["_read_seen_version"]() == 0
@@ -174,6 +182,33 @@ def main():
                 raise AssertionError("arch swap accepted")
             except SystemExit:
                 pass
+    # Floor poisoning guard: neither launcher may record a
+    # manifest-claimed version as the floor; only the loaded
+    # codec's own reported build may raise it.
+    app_py = open(SRC).read()
+    assert "_record_seen_version(manifest" not in app_py
+    assert "_record_seen_version(_running_version)" in app_py
+    for js_name in ("app.js", "index.js"):
+        app_js = open(os.path.join(HERE, "..", "launcher", js_name)).read()
+        assert "recordSeenVersion(manifest" not in app_js, js_name
+        assert "recordSeenVersion(runningVersion)" in app_js, js_name
+        # stat/hash failure on the already-current check must
+        # fall through to download, not abort the update.
+        assert "alreadyCurrent" in app_js, js_name
+
+    # Scrub neighbour set: standalone prose is scrubbed, but
+    # host:port / user@host / key=value functional forms stay.
+    scrub = load_tool("scrub_inner")
+    import random as _random
+    data = bytearray(b" cloudflare cloudflare:443 user@cloudflare "
+                     b"key=cloudflare end")
+    scrub.scrub(data, _random.Random(1))
+    text = bytes(data)
+    assert b" cloudflare " not in text, text
+    assert b"cloudflare:443" in text, text
+    assert b"user@cloudflare" in text, text
+    assert b"key=cloudflare" in text, text
+
     print("update guard ok (local build %d, %d cases)" % (local, len(cases)))
 
 

@@ -747,14 +747,22 @@ func (e *engine) earlyDataOn() bool {
 // validSubPath is the one subscription-path rule for every layer
 // (console save, launcher file, environment): a reserved or
 // malformed value falls back to the built-in default instead of
-// shadowing the console, WS, health or preview routes.
-// (/leaderboard is an owner-choice collision: subscription
-// route priority wins by design.)
+// shadowing the console, WS, health, preview or any public
+// site route. The charset is URL-path-safe only: a path with
+// <, >, quotes, &, ;, @, controls or non-ASCII breaks client
+// subscription URLs (or forges markup where the URL is shown).
 func validSubPath(v string) bool {
-	if len(v) < 2 || !strings.HasPrefix(v, "/") ||
-		strings.ContainsAny(v, " \t\r\n?#%\\") || strings.Contains(v, "//") ||
-		strings.HasSuffix(v, "/login") {
+	if len(v) < 2 || len(v) > 128 || !strings.HasPrefix(v, "/") ||
+		strings.Contains(v, "//") || strings.HasSuffix(v, "/login") {
 		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' ||
+			c == '/' || c == '-' || c == '_' || c == '.' || c == '~') {
+			return false
+		}
 	}
 	// Dot segments would be cleaned by muxes/clients into a
 	// different path than the one configured (collision or
@@ -765,10 +773,15 @@ func validSubPath(v string) bool {
 		}
 	}
 	switch v {
-	case "/", "/ws", "/vless-ws", "/trojan-ws", "/healthz", "/preview", "/favicon.ico", "/robots.txt", consoleBase:
+	case "/", "/ws", "/vless-ws", "/trojan-ws", "/healthz", "/preview",
+		"/favicon.ico", "/robots.txt", "/leaderboard", "/spectate",
+		"/image-preview", "/about", "/api", "/assets",
+		"/assets/arena.css", "/assets/arena.js",
+		"/api/status", "/api/leaderboard", "/api/join", "/api/score",
+		consoleBase:
 		return false
 	}
-	for _, p := range []string{consoleBase + "/", "/api/", "/preview/"} {
+	for _, p := range []string{consoleBase + "/", "/api/", "/preview/", "/assets/"} {
 		if strings.HasPrefix(v, p) {
 			return false
 		}
@@ -2526,6 +2539,7 @@ let state={};
 const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferred','sub_path','bot_token','chat_id','prefix','console_pass','hy2_up','hy2_down','hy2_obfs','sni','fp','dns','max_conn'];
 const S=['tunnel_enable','tg_enable','early_data','tunnel_protocol','tunnel_probe'];
 function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none'}
+function esc(t){const d=document.createElement('span');d.textContent=t==null?'':String(t);return d.innerHTML}
 function copyFallback(s){const ta=document.createElement('textarea');ta.value=s;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.left='0';ta.style.opacity='0';ta.style.fontSize='16px';document.body.appendChild(ta);try{ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);return document.execCommand('copy')}catch(e){return false}finally{ta.remove()}}
 async function copyText(t,name){const s=t||'';if(!s){msg(name+'暂不可用（等公网地址/隧道注册）');return}try{if(window.isSecureContext&&navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(s)}else if(!copyFallback(s)){throw 0}msg(name+'已复制')}catch(e){if(copyFallback(s))msg(name+'已复制');else msg('复制失败，请长按手动复制')}}
 async function load(n){n=n||0;let r;try{r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)})}catch(e){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
@@ -2533,7 +2547,7 @@ if(!r.ok){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败'
 state=await r.json();msg('');
 const tloc=(state.tunnel_locations&&state.tunnel_locations.length)?' · 节点 '+state.tunnel_locations.join('/'):'';
 document.getElementById('sub').textContent='运行 '+state.uptime+' · 内存 '+state.mem_mb+' MB · '+(state.tunnel_up?'隧道已注册'+tloc:(state.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册'));
-document.getElementById('nodes').innerHTML=state.node_names.length?state.node_names.map(n=>'<div class="row"><span>'+n+'</span><span class="badge on">已公布</span></div>').join(''):'<div class="row"><span>暂无可公布节点（等公网地址/隧道注册）</span></div>';
+document.getElementById('nodes').innerHTML=state.node_names.length?state.node_names.map(n=>'<div class="row"><span>'+esc(n)+'</span><span class="badge on">已公布</span></div>').join(''):'<div class="row"><span>暂无可公布节点（等公网地址/隧道注册）</span></div>';
 document.getElementById('thost').textContent=state.tunnel_host||'未注册';
 document.getElementById('detected').textContent=state.node_host_note||('当前公布地址：'+state.detected_host+'。不对就填手动的盖掉。');
 document.getElementById('prefixHint').textContent=state.prefix_note||'';
@@ -2636,6 +2650,12 @@ func (e *engine) consoleState() map[string]any {
 	warnings := []string{}
 	if note := e.halfPairNote(); note != "" {
 		warnings = append(warnings, note)
+	}
+	e.mu.Lock()
+	fixedDegraded := e.fixedFailed
+	e.mu.Unlock()
+	if fixedDegraded {
+		warnings = append(warnings, "固定隧道上次未注册成功，已降级为临时隧道；改固定域名/密钥/协议后保存会自动重试固定。")
 	}
 	if e.memNote != "" {
 		warnings = append(warnings, e.memNote)
@@ -2857,7 +2877,8 @@ func (e *engine) reservedSubPath(v string) bool {
 	if v == consoleBase || strings.HasPrefix(v, consoleBase+"/") {
 		return true
 	}
-	for _, p := range []string{"/api", "/preview", "/healthz"} {
+	for _, p := range []string{"/api", "/preview", "/healthz", "/assets",
+		"/leaderboard", "/spectate", "/image-preview", "/about"} {
 		if v == p || strings.HasPrefix(v, p+"/") {
 			return true
 		}
@@ -2877,6 +2898,34 @@ func (e *engine) reservedSubPath(v string) bool {
 // rollback on failure. The page never bounces, the session and
 // listeners survive every tier.
 func (e *engine) applySettings(old, next settings, seq int64) {
+	// Applies run strictly in save order. The save handler
+	// releases lifecycleMu before the spawned apply is
+	// scheduled, so a second save can persist and spawn its
+	// apply first; without this turnstile the two applies race
+	// for the lock and the stale one can land last, rolling
+	// back over the newer save. Waiting happens before taking
+	// lifecycleMu so the newer save handler is never blocked
+	// behind an apply that is only waiting its turn.
+	defer func() {
+		e.mu.Lock()
+		if seq > e.applyDoneSeq {
+			e.applyDoneSeq = seq
+		}
+		e.mu.Unlock()
+	}()
+	for {
+		e.mu.Lock()
+		turn := e.applyDoneSeq >= seq-1
+		e.mu.Unlock()
+		if turn {
+			break
+		}
+		select {
+		case <-e.quit:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()
 	defer func() {
@@ -2961,15 +3010,24 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 				e.applyMsg = "保存已落盘但生效失败，已回滚到上一份配置；检查刚改的值后重试。"
 			}
 			e.mu.Unlock()
+			// Roll back only while this save is still the
+			// newest: a later save already persisted its
+			// settings, and writing old over them (disk or
+			// memory) would silently lose it. The later
+			// apply runs after this one (seq order) and
+			// settles host/port from its own values.
 			e.mu.Lock()
-			if e.saved == next {
+			stillCurrent := e.applySeq == seq && e.saved == next
+			if stillCurrent {
 				e.saved = old
+				e.nodeHost, e.hostSource, e.publishPort = prevNodeHost, prevHostSource, prevPublishPort
+				e.hostGen++
 			}
-			e.nodeHost, e.hostSource, e.publishPort = prevNodeHost, prevHostSource, prevPublishPort
-			e.hostGen++
 			e.mu.Unlock()
-			if err := savePrefs(old); err != nil {
-				logf("%s: settings rollback could not be saved", currentLogPrefix())
+			if stillCurrent {
+				if err := savePrefs(old); err != nil {
+					logf("%s: settings rollback could not be saved", currentLogPrefix())
+				}
 			}
 			if err := e.rebuildCore(); err != nil {
 				logf("%s: settings rollback rebuild failed", currentLogPrefix())
@@ -2992,6 +3050,10 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 		e.restartTunnel()
 		return
 	}
+	// Probe just switched off (or was already off) with a
+	// registered-but-unverified tunnel: publish now instead
+	// of leaving nodes held until a reconnect.
+	e.verifyOnProbeOff()
 	e.publishNodes()
 }
 
@@ -3017,15 +3079,21 @@ func (e *engine) restartTunnel() {
 // repeated taps cannot churn the connector, while the queued
 // generation mechanism already coalesces restarts. Settings
 // changes call restartTunnel directly and are never throttled.
-func (e *engine) restartTunnelManual() {
+// Returns "" when a restart was queued, else the honest reason
+// it was not (the button used to report success either way).
+func (e *engine) restartTunnelManual() string {
+	if !e.tunnelEnabled() {
+		return "隧道开关是关的，先打开隧道再重启"
+	}
 	e.mu.Lock()
 	if time.Since(e.lastManualTunnelRestart) < 5*time.Second {
 		e.mu.Unlock()
-		return
+		return "刚重启过，等几秒再点"
 	}
 	e.lastManualTunnelRestart = time.Now()
 	e.mu.Unlock()
 	e.restartTunnel()
+	return ""
 }
 
 // targetArgoPort decides where the origin mux lives after a

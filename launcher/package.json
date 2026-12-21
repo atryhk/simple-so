@@ -1,1 +1,1 @@
-{"dependencies":{"koffi":"^2.0.0"},"main":"index.js","name":"site","private":true,"version":"1.0.0"}
+{"dependencies":{"koffi":"^2.0.0"},"engines":{"node":">=18"},"main":"index.js","name":"site","private":true,"version":"1.0.0"}

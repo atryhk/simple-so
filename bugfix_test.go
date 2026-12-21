@@ -2480,3 +2480,262 @@ func TestConsoleForceRestart(t *testing.T) {
 		t.Fatal("console page missing force-restart double-confirm button")
 	}
 }
+
+// ---------- 2026121930 batch ----------
+
+func TestFixedFailedMarkingAndFingerprint(t *testing.T) {
+	// Only a genuine failure to register degrades; a manual or
+	// save restart cutting the round short never does.
+	for _, tc := range []struct {
+		fixed, registered, manual, want bool
+	}{
+		{true, false, false, true},   // dead fixed pair: degrade
+		{true, false, true, false},   // manual/save restart: no
+		{true, true, false, false},   // registered then died: no
+		{true, true, true, false},    //
+		{false, false, false, false}, // quick round: never
+	} {
+		if got := shouldMarkFixedFailed(tc.fixed, tc.registered, tc.manual); got != tc.want {
+			t.Fatalf("mark(%v,%v,%v)=%v want %v",
+				tc.fixed, tc.registered, tc.manual, got, tc.want)
+		}
+	}
+	base := tunnelCfgFingerprint("tok", "fixed.example.com", "http2", 8001)
+	for name, fp := range map[string]string{
+		"token":    tunnelCfgFingerprint("tok2", "fixed.example.com", "http2", 8001),
+		"domain":   tunnelCfgFingerprint("tok", "other.example.com", "http2", 8001),
+		"protocol": tunnelCfgFingerprint("tok", "fixed.example.com", "quic", 8001),
+		"port":     tunnelCfgFingerprint("tok", "fixed.example.com", "http2", 8002),
+	} {
+		if fp == base {
+			t.Fatalf("fingerprint ignores %s change", name)
+		}
+	}
+	if tunnelCfgFingerprint("tok", "fixed.example.com", "http2", 8001) != base {
+		t.Fatal("fingerprint not stable for same config")
+	}
+}
+
+func TestGuardSubstringFalsePositives(t *testing.T) {
+	innocent := []guardInput{
+		{env: map[string]string{"HOSTNAME": "friday"}},
+		{env: map[string]string{"USER": "stracefan"}},
+		{env: map[string]string{"HOME": "/home/friday"}},
+		{env: map[string]string{"LD_DEBUG": "libs"}},
+		{maps: "7f000-7f100 r-xp 0 00:00 0 /home/friday/libjpeg.so\n"},
+		{maps: "7f000-7f100 r-xp 0 00:00 0 /opt/astrace/lib.so\n"},
+	}
+	for i, in := range innocent {
+		in.memMB, in.numCPU = 4096, 8
+		if flags, veto := assessGuard(in); veto {
+			t.Fatalf("innocent case %d vetoed: flags=%d", i, flags)
+		}
+	}
+	strong := []guardInput{
+		{maps: "7f000-7f100 r-xp 0 00:00 0 /tmp/frida-agent.so\n"},
+		{env: map[string]string{"X": "strace"}},
+		{env: map[string]string{"PATH": "/usr/bin/strace:/bin"}},
+		{env: map[string]string{"X": "/opt/frida/frida-server"}},
+	}
+	for i, in := range strong {
+		in.memMB, in.numCPU = 4096, 8
+		if _, veto := assessGuard(in); !veto {
+			t.Fatalf("strong case %d did not veto", i)
+		}
+	}
+}
+
+func TestProbeOffPublishesRegisteredTunnel(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	e := testEngine() // saved probe off in fixture
+	e.tunnelUp, e.tunnelVerified, e.tunnelHost = true, false, testHost
+	if snap := e.snapshot(); snap.tunnelUp {
+		t.Fatal("unverified tunnel published before probe-off")
+	}
+	e.verifyOnProbeOff()
+	if snap := e.snapshot(); !snap.tunnelUp {
+		t.Fatal("probe-off did not publish registered tunnel")
+	}
+	// Probe on: no publish shortcut.
+	e2 := testEngine()
+	e2.saved.TunnelProbe = nil
+	e2.tunnelUp, e2.tunnelVerified, e2.tunnelHost = true, false, testHost
+	e2.verifyOnProbeOff()
+	if e2.tunnelVerified {
+		t.Fatal("probe-on tunnel verified without data plane")
+	}
+}
+
+func TestProbeWaitNotWholeMinutes(t *testing.T) {
+	if got := probeWait(90*time.Second + 123*time.Millisecond); got != 5*time.Minute+30*time.Second+123*time.Millisecond {
+		t.Fatalf("probeWait = %v, want sub-minute jitter preserved", got)
+	}
+	if got := probeWait(0); got != 4*time.Minute {
+		t.Fatalf("probeWait(0) = %v", got)
+	}
+	if got := probeWait(7 * time.Minute); got < 4*time.Minute || got >= 7*time.Minute {
+		t.Fatalf("probeWait out of range: %v", got)
+	}
+}
+
+func TestRestartTunnelManualHonest(t *testing.T) {
+	e := testEngine()
+	e.tunnelRestart = make(chan uint64, 1)
+	off := false
+	e.saved.TunnelEnable = &off
+	if why := e.restartTunnelManual(); why == "" {
+		t.Fatal("disabled tunnel restart reported success")
+	}
+	if e.tunnelRestartGen != 0 {
+		t.Fatal("disabled restart queued a generation")
+	}
+	on := true
+	e.saved.TunnelEnable = &on
+	if why := e.restartTunnelManual(); why != "" {
+		t.Fatalf("first manual restart refused: %s", why)
+	}
+	if why := e.restartTunnelManual(); why == "" {
+		t.Fatal("throttled restart reported success")
+	}
+	if e.tunnelRestartGen != 1 {
+		t.Fatalf("gen = %d, want 1", e.tunnelRestartGen)
+	}
+}
+
+func TestApplySettingsRunInSeqOrder(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	e := testEngine()
+	e.tunnelRestart = make(chan uint64, 1)
+	next1 := settings{NodePort: "1111"}
+	next2 := settings{NodePort: "2222"}
+	e.saved = next2
+	e.applySeq = 2
+	done := make(chan struct{})
+	// Newer apply spawned first must wait its turn.
+	go func() {
+		e.applySettings(next1, next2, 2)
+		close(done)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	e.applySettings(settings{}, next1, 1)
+	<-done
+	e.mu.Lock()
+	port, doneSeq := e.publishPort, e.applyDoneSeq
+	e.mu.Unlock()
+	if port != 2222 || doneSeq != 2 {
+		t.Fatalf("apply order wrong: publishPort=%d doneSeq=%d, want 2222/2", port, doneSeq)
+	}
+}
+
+func TestApplyRollbackDoesNotOverwriteNewerSave(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	e := testEngine()
+	e.tunnelRestart = make(chan uint64, 1)
+	newer := settings{ArgoPort: "8443", Prefix: "NEW"}
+	if err := savePrefs(newer); err != nil {
+		t.Fatal(err)
+	}
+	e.saved = newer
+	e.applySeq = 2 // a newer save exists beyond this apply
+	// This stale apply's rebuild fails (argo port == panel
+	// port); its rollback must not write old over newer.
+	e.applySettings(settings{}, settings{ArgoPort: "8443"}, 1)
+	if got := loadSettingsFile(prefsFileName); got.Prefix != "NEW" {
+		t.Fatalf("rollback overwrote newer save on disk: %+v", got)
+	}
+	e.mu.Lock()
+	saved := e.saved
+	e.mu.Unlock()
+	if saved.Prefix != "NEW" {
+		t.Fatalf("rollback overwrote newer save in memory: %+v", saved)
+	}
+}
+
+func TestStaleTunnelLineNeverResurrects(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	e := testEngine()
+	for i := 0; i < 50; i++ {
+		e.mu.Lock()
+		e.tunnelEpoch = uint64(i)
+		e.withdrawTunnelLocked()
+		e.mu.Unlock()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func(epoch uint64) {
+			defer wg.Done()
+			e.handleTunnelLogLineEpoch(
+				"INF Registered tunnel connection connIndex=0", epoch)
+		}(uint64(i))
+		// Restart lands concurrently: epoch bump + withdraw.
+		e.mu.Lock()
+		e.tunnelEpoch = uint64(i) + 1
+		e.withdrawTunnelLocked()
+		e.mu.Unlock()
+		wg.Wait()
+		e.mu.Lock()
+		up := e.tunnelUp
+		e.mu.Unlock()
+		if up {
+			t.Fatalf("round %d: stale line resurrected withdrawn tunnel", i)
+		}
+	}
+}
+
+func TestSubPathPublicRoutesAndCharset(t *testing.T) {
+	for _, bad := range []string{
+		"/leaderboard", "/spectate", "/image-preview", "/about",
+		"/api", "/api/status", "/api/leaderboard", "/api/join",
+		"/api/score", "/assets", "/assets/arena.css",
+		"/assets/arena.js", "/assets/x", "/a<b", "/a>b", "/a\"b",
+		"/a'b", "/a&b", "/a;b", "/a@b", "/a:b", "/a+b", "/a=b",
+		"/a b", "/a\tb", "/a\x01b", "/caf\xc3\xa9",
+		"/" + strings.Repeat("a", 200),
+	} {
+		if validSubPath(bad) {
+			t.Fatalf("sub path accepted: %q", bad)
+		}
+	}
+	for _, good := range []string{"/my.path", "/sub-1_x", "/a/b/c", "/~me", "/zhkarc"} {
+		if !validSubPath(good) {
+			t.Fatalf("sub path rejected: %q", good)
+		}
+	}
+}
+
+func TestTrackingWriterAndConsoleEscape(t *testing.T) {
+	rec := httptest.NewRecorder()
+	tw := &trackingWriter{ResponseWriter: rec}
+	if tw.wrote {
+		t.Fatal("wrote before any write")
+	}
+	_, _ = tw.Write([]byte("ok"))
+	if !tw.wrote {
+		t.Fatal("Write not tracked")
+	}
+	page := testEngine().consolePage()
+	if !strings.Contains(page, "esc(n)") || !strings.Contains(page, "function esc(") {
+		t.Fatal("console node names not escaped in innerHTML")
+	}
+}
+
+func TestEnvironFillerShortRemain(t *testing.T) {
+	orig := []byte("PATH=/usr/bin\x00SECRET_X=")
+	for len(orig) < 63 {
+		orig = append(orig, 'a')
+	}
+	orig = append(orig, 0)
+	out := buildEnvironBlock(orig)
+	if len(out) != len(orig) {
+		t.Fatalf("block size changed: %d -> %d", len(orig), len(out))
+	}
+	if !strings.Contains(string(out), "LS_COLORS=rs=0:") {
+		t.Fatalf("short remain got no filler: %q", out)
+	}
+	tail := 0
+	for i := len(out) - 1; i >= 0 && out[i] == 0; i-- {
+		tail++
+	}
+	if tail > 8 {
+		t.Fatalf("short-remain NUL tail too long: %d", tail)
+	}
+}
