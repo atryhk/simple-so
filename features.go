@@ -3179,6 +3179,10 @@ func runConsoleTerm(cmd, cwd string) map[string]any {
 		}
 	} else if err != nil {
 		rc = -1
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			rc = ee.ExitCode()
+		}
 	}
 	if ctx.Err() == context.DeadlineExceeded {
 		text += "\n[超时 20 秒，已终止]"
