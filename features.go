@@ -1236,13 +1236,38 @@ func (e *engine) refreshMemBudget() {
 // auto budget (more parallel streams/segments), eco halves
 // it; the per-source cap in the governor still bounds any
 // single source.
+// memTierMB buckets a detected/manual cap into the
+// 128/256/512/1G/2G+ tiers king asked for: smallest tier
+// at or above the cap, doubling past 2G (4G, 8G, ...) so
+// GB-scale servers scale proportionally instead of being
+// squeezed into the 256MB form. Unknown (0) is the 128
+// floor tier.
+func memTierMB(limitMB int) int {
+	for _, tier := range []int{128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536} {
+		if limitMB <= tier {
+			return tier
+		}
+	}
+	return 65536
+}
+
 func (e *engine) maxConn() int {
 	if n, err := strconv.Atoi(e.cfg("max_conn")); err == nil && n > 0 {
 		return n
 	}
-	base := 512
+	// Connection budget scales with the memory tier:
+	// 128MB->128, 256MB->512, 512MB->1024, 1G->2048,
+	// 2G->4096, 4G+->8192 (capped; per-source governor
+	// still bounds any single source).
+	base := memTierMB(e.memLimitMB) * 2
+	if base < 128 {
+		base = 128
+	}
 	if e.memLimitMB > 0 && e.memLimitMB <= 160 {
 		base = 128
+	}
+	if base > 8192 {
+		base = 8192
 	}
 	switch e.perfMode() {
 	case "eco":
@@ -1256,14 +1281,24 @@ func (e *engine) maxConn() int {
 // httpSemForMode sizes the origin-HTTP concurrency pool by
 // tier at startup (the channel itself is not resized live;
 // memory/connection budgets are).
-func httpSemForMode(mode string) int {
-	switch mode {
-	case "eco":
-		return 32
-	case "full":
-		return 128
+func httpSemForMode(mode string, limitMB int) int {
+	// Origin-HTTP pool scales with the tier too:
+	// 128MB->64, 256MB->128, 512MB->256, 1G->512,
+	// 2G->1024, 4G+->2048 cap; eco halves, full doubles.
+	base := memTierMB(limitMB) / 2
+	if base < 64 {
+		base = 64
 	}
-	return 64
+	if base > 2048 {
+		base = 2048
+	}
+	switch normalizePerfMode(mode) {
+	case "eco":
+		return base / 2
+	case "full":
+		return base * 2
+	}
+	return base
 }
 
 // ---------- memory budget (128MB floor) ----------
@@ -1479,18 +1514,32 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 		}
 		return h
 	}
+	// Soft limit is proportional at every tier (headroom
+	// clamps keep only a real OOM margin, so 1G/2G/4G
+	// servers get ~992/2016/4064MB auto, ~1000/2024/4072
+	// full); GC target rises with tier so big-memory
+	// boxes do not pay small-panel GC frequency.
 	switch normalizePerfMode(mode) {
 	case "eco":
 		softMB, gcPercent = limitMB*3/4, 50
 	case "balanced":
 		softMB, gcPercent = limitMB-clampHeadroom(limitMB/6, 18, 48), 75
+		if limitMB >= 1024 {
+			gcPercent = 100
+		}
 	case "full":
 		softMB, gcPercent = limitMB-clampHeadroom(limitMB/12, 12, 24), 150
+		if limitMB >= 1024 {
+			gcPercent = 200
+		}
 	default: // auto
 		softMB = limitMB - clampHeadroom(limitMB/8, 18, 32)
 		gcPercent = 100
 		if limitMB < 128 {
 			gcPercent = 50
+		}
+		if limitMB >= 1024 {
+			gcPercent = 150
 		}
 	}
 	if softMB < 16 {
@@ -1502,13 +1551,16 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 }
 
 // meminfoLimitMB parses /proc/meminfo content for a usable
-// memory cap. MemTotal only counts when it is panel-scale
-// (<=1024MB): then it is either a container view of the
-// allocation (lxcfs-style) or a genuinely small host, and
-// either way it bounds this process. A host-scale total is
-// the shared machine behind the panel, not our allocation,
-// and trusting it would budget gigabytes into a 256MB
-// cgroup -- ignored, and the caller falls through loudly.
+// memory cap. Panel-scale MemTotal (<=1024MB) counts as-is:
+// container view of the allocation or a genuinely small
+// host. Host-scale totals (several GB) may be a dedicated
+// VM (the allocation) or the shared machine behind a
+// panel; trusting them whole could budget gigabytes into
+// a small cgroup, but ignoring them squeezed GB servers
+// with no visible cgroup into the 128MB floor. Compromise:
+// cap the meminfo-derived budget at 1024MB and say so in
+// the console note; cgroup/SERVER_MEMORY/manual caps are
+// never capped and scale to the full GB tier.
 func meminfoLimitMB(content string) int {
 	for _, line := range strings.Split(content, "\n") {
 		rest, ok := strings.CutPrefix(line, "MemTotal:")
@@ -1524,8 +1576,11 @@ func meminfoLimitMB(content string) int {
 			return 0
 		}
 		mb := int(kb >> 10)
-		if mb <= 0 || mb > 1024 {
+		if mb <= 0 {
 			return 0
+		}
+		if mb > 1024 {
+			return 1024
 		}
 		return mb
 	}
@@ -3627,10 +3682,10 @@ func (e *engine) consolePage() string {
 <label>DNS 服务器</label><input id="dns" placeholder="没填默认 1.1.1.1，填 system 用系统解析">
 <label>最大连接数 <small>直连与隧道长连接上限，保存后立即生效</small></label><input id="max_conn" inputmode="numeric" placeholder="没填按性能档位自动">
 <div class="row" style="margin-top:10px"><span>性能/内存档位</span><select id="perf_mode"><option value="">自动（按内存，默认）</option><option value="eco">省电（省内存）</option><option value="balanced">均衡</option><option value="full">全速（吃满性能）</option></select></div>
-<div class="hint">保存立即生效。自动：128MB 档软上限 110MB；全速：116MB、连接数翻倍，仍留防爆内存边际；省电：96MB、连接数减半，内存最省。256MB 档自动 224MB / 全速 235MB / 省电 192MB。</div>
+<div class="hint">保存立即生效。按探测到的内存上限自动选档（128/256/512MB、1G/2G/4G+）比例缩放：自动软上限 110/224/480/992/2016/4064MB，全速 116/235/488/1000/2024/4072MB 且连接数翻倍，省电为上限的 3/4 且连接数减半。几 GB 的服务器不会被压进小面板档；探测不对时在下面手填实际规格（如 4096）。</div>
 <label>内存上限 MB <small>手动峰值上限，保存后立即生效</small></label><input id="mem_limit_mb" inputmode="numeric" placeholder="没填自动探测">
 <div class="hint" id="memInfo">内存信息加载中…</div>
-<div class="hint">探测不到或探测不对时手填面板规格（如 256），软上限按档位自动算；清空保存恢复自动探测。</div>
+<div class="hint">探测不到或探测不对时手填实际规格（如 256、1024、4096），软上限与连接数按档位比例自动算；清空保存恢复自动探测。无 cgroup 时系统内存总量只按最高 1G 预算，几 GB 的机器手填可吃满。</div>
 </div>
 </section><section class="page" id="page-log"><div class="card"><h2>日志</h2><div class="log" id="log"></div></div>
 </section></main></div>

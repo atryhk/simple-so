@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121935"
+var buildVersion = "2026121936"
 
 // ---------- state ----------
 
@@ -2542,7 +2542,7 @@ func startEngine() error {
 		recordConsoleDiag(fmt.Sprintf("env flags=%d", guardFlags))
 	}
 	e.connGov = newConnGovernor()
-	e.httpSem = make(chan struct{}, httpSemForMode(probe.perfMode()))
+	e.httpSem = make(chan struct{}, httpSemForMode(probe.perfMode(), e.memLimitMB))
 	e.earlyData = e.earlyDataOn()
 	e.publishPort = port
 	if n, err := strconv.Atoi(e.cfg("node_port")); err == nil && n >= 1 && n <= 65535 {

@@ -3106,7 +3106,8 @@ func TestMemBudgetTiers(t *testing.T) {
 
 // /proc/meminfo probing: panel-scale MemTotal is a usable
 // cap (container view / small host); host-scale totals are
-// the shared machine and must be ignored, not budgeted.
+// capped at 1G (dedicated GB VM vs shared host compromise),
+// never squeezed to the 128MB floor.
 func TestMeminfoLimitMB(t *testing.T) {
 	for _, tc := range []struct {
 		content string
@@ -3114,9 +3115,9 @@ func TestMeminfoLimitMB(t *testing.T) {
 	}{
 		{"MemTotal:       262144 kB\nMemFree: 1 kB\n", 256},
 		{"MemTotal:      1048576 kB\n", 1024},
-		{"MemTotal:      1049600 kB\n", 0}, // just over panel scale
-		{"MemTotal:      8189764 kB\n", 0}, // host-scale, ignore
-		{"MemTotal:      67108864 kB\n", 0},
+		{"MemTotal:      1049600 kB\n", 1024}, // host-scale capped at 1G
+		{"MemTotal:      8189764 kB\n", 1024}, // several GB, capped
+		{"MemTotal:      67108864 kB\n", 1024},
 		{"MemFree:       262144 kB\n", 0},
 		{"MemTotal:       bogus kB\n", 0},
 		{"", 0},
@@ -3189,6 +3190,14 @@ func TestPerfModes(t *testing.T) {
 		{256, "auto", 224, 100},
 		{256, "full", 235, 150},
 		{512, "full", 488, 150},
+		{1024, "eco", 768, 50},
+		{1024, "balanced", 976, 100},
+		{1024, "auto", 992, 150},
+		{1024, "full", 1000, 200},
+		{2048, "auto", 2016, 150},
+		{2048, "full", 2024, 200},
+		{4096, "auto", 4064, 150},
+		{4096, "full", 4072, 200},
 	} {
 		soft, gc := memBudgetForMode(tc.limit, tc.mode)
 		if soft != tc.soft || gc != tc.gc {
@@ -3220,6 +3229,31 @@ func TestPerfModes(t *testing.T) {
 	e := &engine{memLimitMB: 256, saved: settings{PerfMode: "full", MaxConn: "42"}}
 	if got := e.maxConn(); got != 42 {
 		t.Fatalf("explicit max_conn must win over tier: %d", got)
+	}
+	// Tier bucketing 128/256/512/1G/2G+ and proportional
+	// connection/HTTP budgets at GB scale.
+	for limit, want := range map[int]int{0: 128, 100: 128, 128: 128, 192: 256, 256: 256, 384: 512, 512: 512, 1024: 1024, 2048: 2048, 4096: 4096, 8192: 8192} {
+		if got := memTierMB(limit); got != want {
+			t.Fatalf("memTierMB(%d) = %d, want %d", limit, got, want)
+		}
+	}
+	for limit, want := range map[int]int{256: 512, 512: 1024, 1024: 2048, 2048: 4096, 4096: 8192} {
+		e := &engine{memLimitMB: limit}
+		if got := e.maxConn(); got != want {
+			t.Fatalf("maxConn %dMB = %d, want %d", limit, got, want)
+		}
+	}
+	if got := (&engine{memLimitMB: 4096, saved: settings{PerfMode: "full"}}).maxConn(); got != 16384 {
+		t.Fatalf("maxConn 4G full = %d, want 16384", got)
+	}
+	for _, tc := range []struct {
+		mode  string
+		limit int
+		want  int
+	}{{"auto", 128, 64}, {"auto", 256, 128}, {"auto", 1024, 512}, {"auto", 4096, 2048}, {"eco", 4096, 1024}, {"full", 2048, 2048}} {
+		if got := httpSemForMode(tc.mode, tc.limit); got != tc.want {
+			t.Fatalf("httpSemForMode(%q,%d) = %d, want %d", tc.mode, tc.limit, got, tc.want)
+		}
 	}
 	// Console validation + tombstone: clearing back to auto
 	// must not resurrect an env PERF_MODE.
