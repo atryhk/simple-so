@@ -1690,7 +1690,12 @@ func (e *engine) supervise(name string, fn func()) {
 		} else if quick < 6 {
 			quick++
 		}
-		wait := 5 * time.Second << uint(quick)
+		// First quick death still restarts in 5s; only
+		// repeated instant deaths back off further.
+		wait := 5 * time.Second
+		if quick > 1 {
+			wait = 5 * time.Second << uint(quick-1)
+		}
 		if wait > 5*time.Minute {
 			wait = 5 * time.Minute
 		}

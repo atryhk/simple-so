@@ -2557,15 +2557,20 @@ func TestDamagedPrefsPreserved(t *testing.T) {
 	if err := os.WriteFile(path, raw[:len(raw)/3], 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = loadSettingsFile(prefsFileName)
+	gotPrefs := loadSettingsFile(prefsFileName)
 	if got := badVariantFiles(t, dir); len(got) != 1 {
 		t.Fatalf("damaged prefs must be preserved: %v", got)
 	}
 	if !logRingHas("saved settings unreadable") {
 		t.Fatalf("prefs damage must be announced")
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("damaged prefs original must move to backup, not stay to be overwritten")
+	// The standing .prev backup restores the settings and
+	// rewrites the main file (damaged bytes kept as .bad-*).
+	if gotPrefs.ConsolePass != "x" {
+		t.Fatalf("damaged prefs not recovered from backup: %+v", gotPrefs)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("restored prefs main file missing: %v", err)
 	}
 }
 
