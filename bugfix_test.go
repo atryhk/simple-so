@@ -3370,9 +3370,19 @@ func TestConsoleTools(t *testing.T) {
 		t.Fatal("console state missing monitor")
 	}
 	page := te.consolePage()
-	for _, want := range []string{"监控", "文件", "终端", `id="flist"`, `id="termIn"`, `id="spark"`} {
+	for _, want := range []string{"数据仪表", "文件管理", "终端", "设置", "日志", `id="flist"`, `id="termIn"`, `id="spark"`, `id="page-dash"`} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("console page missing %q", want)
 		}
+	}
+}
+
+func TestCronExpr(t *testing.T) {
+	if !cronValid("0 4 * * *") || !cronValid("*/15 1-6 * * 1,3") || cronValid("61 * * * *") || cronValid("* * * *") {
+		t.Fatal("cronValid wrong")
+	}
+	at := time.Date(2026, 12, 22, 4, 0, 0, 0, time.Local) // Tuesday
+	if !cronDue("0 4 * * *", at) || cronDue("0 5 * * *", at) || !cronDue("0 4 * * 2", at) {
+		t.Fatal("cronDue wrong")
 	}
 }

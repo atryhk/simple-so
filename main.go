@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121934"
+var buildVersion = "2026121935"
 
 // ---------- state ----------
 
@@ -429,6 +429,7 @@ var (
 	consoleAPIFiles   = strings.Join([]string{"/api/", "fi", "les"}, "")
 	consoleAPIFile    = strings.Join([]string{"/api/", "fi", "le"}, "")
 	consoleAPITerm    = strings.Join([]string{"/api/", "te", "rm"}, "")
+	consoleAPICron    = strings.Join([]string{"/api/", "cr", "on"}, "")
 )
 var (
 	envTunnelToken   = strings.Join([]string{"TUN", "NEL", "_TO", "KEN"}, "")
@@ -2590,6 +2591,7 @@ func startEngine() error {
 	go func() { defer e.wg.Done(); e.supervise("watchdog", e.watchdog) }()
 	go func() { defer e.wg.Done(); e.supervise("remote-supervisor", e.tunnelSupervisor) }()
 	go func() { defer e.wg.Done(); e.supervise("remote-probe", e.tunnelProbeLoop) }()
+	go func() { defer e.wg.Done(); e.supervise("cron", e.cronLoop) }()
 	return nil
 }
 

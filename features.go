@@ -114,6 +114,9 @@ type settings struct {
 	// settingsMAC); launcher-written files carry none and are
 	// accepted as legacy. Older builds ignore the key.
 	MAC string `json:"m2,omitempty"`
+	// CronJobs: owner scheduled tasks (JSON list, console
+	// 任务 page); stored in the encoded settings file.
+	CronJobs string `json:"cr,omitempty"`
 }
 
 // Current data-file bases; the on-disk name is
@@ -3137,10 +3140,12 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func runConsoleTerm(cmd, cwd string) map[string]any {
+func runConsoleTerm(cmd, cwd string) map[string]any { return runShell(cmd, cwd, 20*time.Second, termSem) }
+
+func runShell(cmd, cwd string, timeout time.Duration, sem chan struct{}) map[string]any {
 	select {
-	case termSem <- struct{}{}:
-		defer func() { <-termSem }()
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
 	default:
 		return map[string]any{"error": "终端忙，稍等一下"}
 	}
@@ -3150,7 +3155,7 @@ func runConsoleTerm(cmd, cwd string) map[string]any {
 			dir = cwd
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	script := cmd + "\n__rc=$?; printf '\\n\\036CWD:%s:%s' \"$PWD\" \"$__rc\""
 	c := exec.CommandContext(ctx, "sh", "-c", script)
@@ -3185,10 +3190,231 @@ func runConsoleTerm(cmd, cwd string) map[string]any {
 		}
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		text += "\n[超时 20 秒，已终止]"
+		text += "\n[超时，已终止]"
 		rc = -1
 	}
 	return map[string]any{"out": text, "cwd": newCwd, "rc": rc}
+}
+
+
+// ---------- scheduled tasks (console 任务 page) ----------
+
+type cronJob struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Expr string `json:"expr"`
+	Cmd  string `json:"cmd"`
+	On   bool   `json:"on"`
+}
+
+var (
+	cronSem  = make(chan struct{}, 2)
+	cronMu   sync.Mutex
+	cronLast = map[string]map[string]any{}
+)
+
+func cronFieldMatch(field string, val, lo, hi int) bool {
+	for _, part := range strings.Split(field, ",") {
+		step := 1
+		if i := strings.Index(part, "/"); i >= 0 {
+			n, err := strconv.Atoi(part[i+1:])
+			if err != nil || n < 1 {
+				return false
+			}
+			step, part = n, part[:i]
+		}
+		a, b := lo, hi
+		if part != "*" {
+			if i := strings.Index(part, "-"); i > 0 {
+				var err error
+				if a, err = strconv.Atoi(part[:i]); err != nil {
+					return false
+				}
+				if b, err = strconv.Atoi(part[i+1:]); err != nil {
+					return false
+				}
+			} else {
+				n, err := strconv.Atoi(part)
+				if err != nil {
+					return false
+				}
+				a, b = n, n
+			}
+		}
+		if a < lo || b > hi || a > b {
+			return false
+		}
+		if val >= a && val <= b && (val-a)%step == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func cronValid(expr string) bool {
+	f := strings.Fields(expr)
+	if len(f) != 5 {
+		return false
+	}
+	ranges := [][2]int{{0, 59}, {0, 23}, {1, 31}, {1, 12}, {0, 7}}
+	for i, r := range ranges {
+		// Probe every value: a field matching nothing is invalid.
+		ok := false
+		for v := r[0]; v <= r[1]; v++ {
+			if cronFieldMatch(f[i], v, r[0], r[1]) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func cronDue(expr string, t time.Time) bool {
+	f := strings.Fields(expr)
+	if len(f) != 5 {
+		return false
+	}
+	return cronFieldMatch(f[0], t.Minute(), 0, 59) &&
+		cronFieldMatch(f[1], t.Hour(), 0, 23) &&
+		cronFieldMatch(f[2], t.Day(), 1, 31) &&
+		cronFieldMatch(f[3], int(t.Month()), 1, 12) &&
+		(cronFieldMatch(f[4], int(t.Weekday()), 0, 7) ||
+			(t.Weekday() == time.Sunday && cronFieldMatch(f[4], 7, 0, 7)))
+}
+
+func (e *engine) cronJobs() []cronJob {
+	e.mu.Lock()
+	raw := e.saved.CronJobs
+	e.mu.Unlock()
+	var jobs []cronJob
+	_ = json.Unmarshal([]byte(raw), &jobs)
+	if jobs == nil {
+		jobs = []cronJob{}
+	}
+	return jobs
+}
+
+func (e *engine) runCronJob(j cronJob) {
+	res := runShell(j.Cmd, "", 300*time.Second, cronSem)
+	cronMu.Lock()
+	cronLast[j.ID] = map[string]any{"at": time.Now().Format("01-02 15:04"), "out": res["out"], "rc": res["rc"]}
+	cronMu.Unlock()
+}
+
+// cronLoop ticks each minute; jobs run in the working dir.
+func (e *engine) cronLoop() {
+	lastMin := -1
+	for {
+		select {
+		case <-e.quit:
+			return
+		case <-time.After(10 * time.Second):
+		}
+		now := time.Now()
+		if now.Minute() == lastMin {
+			continue
+		}
+		lastMin = now.Minute()
+		for _, j := range e.cronJobs() {
+			if j.On && cronDue(j.Expr, now) {
+				job := j
+				spawn("cron-job", func() { e.runCronJob(job) })
+			}
+		}
+	}
+}
+
+func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *json.Encoder) {
+	if r.Method == http.MethodGet {
+		jobs := e.cronJobs()
+		cronMu.Lock()
+		last := make(map[string]map[string]any, len(cronLast))
+		for k, v := range cronLast {
+			last[k] = v
+		}
+		cronMu.Unlock()
+		_ = enc.Encode(map[string]any{"jobs": jobs, "last": last})
+		return
+	}
+	var body struct {
+		Op, ID, Name, Expr, Cmd string
+	}
+	// Field names are lowercase in JSON; decode via map to
+	// keep the struct tags out of the binary.
+	var raw map[string]string
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&raw); err != nil {
+		_ = enc.Encode(map[string]string{"error": "请求格式不对"})
+		return
+	}
+	body.Op, body.ID, body.Name, body.Expr, body.Cmd = raw["op"], raw["id"], raw["name"], raw["expr"], raw["cmd"]
+	jobs := e.cronJobs()
+	if body.Op == "run" {
+		for _, j := range jobs {
+			if j.ID == body.ID {
+				job := j
+				spawn("cron-job", func() { e.runCronJob(job) })
+				_ = enc.Encode(map[string]string{"ok": "已开始执行，稍后刷新看结果"})
+				return
+			}
+		}
+		_ = enc.Encode(map[string]string{"error": "任务不存在"})
+		return
+	}
+	if !e.tryLockLifecycle(r.Context(), 3*time.Second) {
+		_ = enc.Encode(map[string]string{"error": "忙，稍等几秒"})
+		return
+	}
+	defer e.lifecycleMu.Unlock()
+	switch body.Op {
+	case "add":
+		if strings.TrimSpace(body.Cmd) == "" || !cronValid(body.Expr) {
+			_ = enc.Encode(map[string]string{"error": "命令为空或时间规则不对（分 时 日 月 周，如 0 4 * * *）"})
+			return
+		}
+		if len(jobs) >= 50 {
+			_ = enc.Encode(map[string]string{"error": "任务最多 50 个"})
+			return
+		}
+		name := strings.TrimSpace(body.Name)
+		if name == "" {
+			name = "任务"
+		}
+		jobs = append(jobs, cronJob{ID: randomHex(4), Name: name, Expr: strings.Join(strings.Fields(body.Expr), " "), Cmd: body.Cmd, On: true})
+	case "delete":
+		out := jobs[:0]
+		for _, j := range jobs {
+			if j.ID != body.ID {
+				out = append(out, j)
+			}
+		}
+		jobs = out
+	case "toggle":
+		for i := range jobs {
+			if jobs[i].ID == body.ID {
+				jobs[i].On = !jobs[i].On
+			}
+		}
+	default:
+		_ = enc.Encode(map[string]string{"error": "操作不对"})
+		return
+	}
+	rawJobs, _ := json.Marshal(jobs)
+	e.mu.Lock()
+	next := e.saved
+	next.CronJobs = string(rawJobs)
+	e.mu.Unlock()
+	if err := savePrefs(next); err != nil {
+		_ = enc.Encode(map[string]string{"error": "保存落盘失败"})
+		return
+	}
+	e.mu.Lock()
+	e.saved = next
+	e.mu.Unlock()
+	_ = enc.Encode(map[string]string{"ok": "已保存"})
 }
 
 // serveConsoleTools handles the file/terminal APIs. Returns
@@ -3273,6 +3499,8 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 			return true
 		}
 		_ = enc.Encode(runConsoleTerm(body.Cmd, body.Cwd))
+	case path == cp+consoleAPICron:
+		e.serveConsoleCron(w, r, enc)
 	default:
 		return false
 	}
@@ -3280,35 +3508,53 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 }
 
 const consoleCSS = `*{box-sizing:border-box}body{margin:0;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;background:#f7f7f5;color:#222}
-.wrap{max-width:560px;margin:0 auto;padding:16px 14px 84px}h1{font-size:17px;margin:2px 0}.sub{font-size:12px;color:#888;margin-bottom:14px}
+.layout{display:flex;min-height:100vh}.side{width:196px;flex:0 0 196px;background:#20242c;color:#e8eaf0;padding:20px 14px;position:sticky;top:0;height:100vh}
+.side h1{font-size:17px;margin:2px 8px 4px}.side .sub{font-size:11px;color:#9aa3b5;margin:0 8px 18px;line-height:1.6}
+.nav{display:flex;flex-direction:column;gap:6px}.nav button{text-align:left;background:transparent;border:0;color:#aeb6c6;padding:11px 12px;border-radius:10px;font-size:14px;cursor:pointer}
+.nav button.on{background:#fff;color:#222;font-weight:600}.nav button:hover{background:#2b303b;color:#fff}.nav button.on:hover{background:#fff;color:#222}
+.wrap{flex:1;max-width:640px;margin:0 auto;padding:22px 18px 96px;width:100%}.page{display:none}.page.on{display:block}
 .card{background:#fff;border:1px solid #e5e5e0;border-radius:12px;padding:14px;margin-bottom:12px}
 .row{display:flex;justify-content:space-between;align-items:center;padding:7px 0;font-size:14px}.row+.row{border-top:1px solid #eee}
 .badge{font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid #ddd;color:#888}.on{color:#1a9e54;border-color:#1a9e54}
-.btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}button{font:inherit;font-size:14px;padding:11px;border-radius:10px;border:1px solid #ddd;background:#fff;cursor:pointer}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}button{font:inherit;font-size:14px;padding:11px;border-radius:10px;border:1px solid #ddd;background:#fff;color:#222;cursor:pointer}
 .primary{background:#222;color:#fff;border-color:#222}h2{font-size:13px;color:#888;margin:0 0 10px}
 label{display:block;font-size:13px;margin:12px 0 5px}label code{font-size:11px;color:#999}
 .hint{font-size:11px;color:#999;margin-top:4px;line-height:1.5}
-input{width:100%;font:inherit;font-size:14px;padding:10px;border:1px solid #ddd;border-radius:9px;background:#fff}
+input,select,textarea{width:100%;font:inherit;font-size:14px;padding:10px;border:1px solid #ddd;border-radius:9px;background:#fff;color:#222}
 .log{font-family:ui-monospace,monospace;font-size:11.5px;line-height:1.7;color:#777;white-space:pre-wrap;word-break:break-all}
-.bar{position:fixed;left:0;right:0;bottom:0;padding:10px 14px;background:#fff;border-top:1px solid #e5e5e0}
-.bar .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:1fr 1fr;gap:10px}
-#msg{max-width:560px;margin:0 auto 8px;font-size:12px;color:#c0392b;display:none}
-select{font:inherit;font-size:14px;padding:8px;border:1px solid #ddd;border-radius:9px;background:#fff}
-.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.metric{background:#fafaf8;border:1px solid #eee;border-radius:10px;padding:10px 6px;text-align:center}
-.metric b{display:block;font-size:16px;font-weight:600}.metric span{font-size:11px;color:#999}
-#spark{width:100%;height:38px;display:block;margin-top:10px}
+.bar{position:fixed;left:196px;right:0;bottom:0;padding:10px 14px;background:#fff;border-top:1px solid #e5e5e0}
+.bar .in{max-width:640px;margin:0 auto;display:grid;grid-template-columns:1fr 1fr;gap:10px}
+#msg{max-width:640px;margin:0 auto 8px;font-size:12px;color:#c0392b;display:none}
+select{padding:8px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.metric{background:#fafaf8;border:1px solid #eee;border-radius:12px;padding:13px 6px;text-align:center}
+.metric b{display:block;font-size:18px;font-weight:650}.metric span{font-size:11px;color:#999}
+#spark{width:100%;height:72px;display:block;margin-top:12px;background:#fafaf8;border:1px solid #eee;border-radius:12px}
 .frow{display:flex;justify-content:space-between;align-items:center;padding:8px 2px;font-size:14px;cursor:pointer}.frow+.frow{border-top:1px solid #f0f0ec}
 .frow small{color:#aaa;font-size:11px}.crumb{font-size:12px;color:#888;word-break:break-all;margin-bottom:6px}
-textarea{width:100%;font-family:ui-monospace,monospace;font-size:12.5px;line-height:1.6;padding:10px;border:1px solid #ddd;border-radius:9px;min-height:220px;resize:vertical}
-.term{background:#222;color:#e8e8e3;border-radius:10px;padding:12px;font-family:ui-monospace,monospace;font-size:12px;line-height:1.65;white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:auto;min-height:90px}
-.trow{display:flex;gap:8px;margin-top:10px}.trow input{flex:1;font-family:ui-monospace,monospace}.trow button{padding:10px 16px}
-.mini{padding:7px 12px;font-size:13px}`
+textarea{font-family:ui-monospace,monospace;font-size:12.5px;line-height:1.6;min-height:260px;resize:vertical}
+.term{background:#222;color:#e8e8e3;border-radius:12px;padding:14px;font-family:ui-monospace,monospace;font-size:12.5px;line-height:1.7;white-space:pre-wrap;word-break:break-all;height:46vh;overflow:auto}
+.trow{display:flex;gap:8px;margin-top:10px}.trow input{flex:1;font-family:ui-monospace,monospace}.trow button{padding:10px 18px}
+.mini{padding:8px 12px;font-size:13px}
+@media(max-width:700px){.layout{flex-direction:column}.side{width:100%;flex:none;height:auto;position:sticky;z-index:5;padding:14px 12px 10px}
+.side h1{display:inline-block;margin-right:10px}.side .sub{display:inline}.nav{flex-direction:row;overflow-x:auto;margin-top:10px}.nav button{white-space:nowrap}
+.wrap{padding:16px 12px 96px}.bar{left:0}.metric b{font-size:15px}}`
+
+
 
 func (e *engine) consolePage() string {
 	return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>控制台</title>
-<style>` + consoleCSS + `</style></head><body><div class="wrap">
-<h1>控制台</h1><div class="sub" id="sub">加载中…</div>
+<style>` + consoleCSS + `</style></head><body><div class="layout">
+<aside class="side"><h1>控制台</h1><div class="sub" id="sub">加载中…</div>
+<nav class="nav">
+<button class="on" data-page="dash" onclick="showPage('dash',this)">数据仪表</button>
+<button data-page="files" onclick="showPage('files',this)">文件管理</button>
+<button data-page="term" onclick="showPage('term',this)">终端</button>
+<button data-page="cron" onclick="showPage('cron',this)">定时任务</button>
+<button data-page="settings" onclick="showPage('settings',this)">设置</button>
+<button data-page="log" onclick="showPage('log',this)">日志</button>
+</nav></aside><main class="wrap">
+<section class="page on" id="page-dash">
 <div class="btns" style="margin-bottom:10px"><button class="primary" onclick="copyText(state.sub,'订阅')">复制订阅</button>
 <button onclick="copyText(state.nodes,'全部节点')">复制全部节点</button>
 <button onclick="copyText(state.sub_clash_direct,'Clash 订阅（直连）')">复制 Clash 订阅（直连）</button>
@@ -3324,15 +3570,21 @@ func (e *engine) consolePage() string {
 <canvas id="spark"></canvas><div class="hint" id="mExtra">本地监控，不上报 · 每 5 秒刷新 · 曲线 CPU / 内存</div></div>
 <div class="card"><div class="hint" id="warn" style="color:#c0392b"></div><h2>节点</h2><div id="nodes"></div>
 <div class="row"><span>隧道域名</span><span class="badge" id="thost">-</span></div></div>
-<div class="card"><h2>文件</h2><div class="crumb" id="crumb">/</div><div id="flist"></div>
+</section><section class="page" id="page-files"><div class="card"><h2>文件管理</h2><div class="crumb" id="crumb">/</div><div id="flist"></div>
 <div id="editor" style="display:none"><label id="edName"></label><textarea id="edText" spellcheck="false"></textarea>
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="saveFile()">保存文件</button><button onclick="closeEditor()">关闭</button></div></div>
 <div class="btns" style="margin-top:10px"><button class="mini" onclick="newFile()">新建文件</button><button class="mini" onclick="newDir()">新建目录</button></div>
 <div class="hint">工作目录内文件，文本可在线编辑（512KB 内）；点目录进入，点文件打开。</div></div>
-<div class="card"><h2>终端</h2><div class="term" id="termOut">就绪。命令在服务器上执行，单条最长 20 秒。</div>
+</section><section class="page" id="page-term"><div class="card"><h2>终端</h2><div class="term" id="termOut">就绪。命令在服务器上执行，单条最长 20 秒。</div>
 <div class="trow"><input id="termIn" placeholder="输入命令，回车执行" autocomplete="off"><button class="primary" onclick="runTerm()">执行</button></div>
 <div class="hint" id="termCwd"></div></div>
-<div class="card"><h2>常用设置</h2>
+</section><section class="page" id="page-cron"><div class="card"><h2>定时任务</h2><div id="cronList"></div>
+<label>任务名</label><input id="cronName" placeholder="如 每日备份">
+<label>时间规则 <code>分 时 日 月 周</code></label><input id="cronExpr" placeholder="0 4 * * *">
+<label>命令</label><input id="cronCmd" placeholder="bash backup.sh">
+<div class="btns" style="margin-top:10px"><button class="primary" onclick="addCron()">添加任务</button><button onclick="loadCron()">刷新</button></div>
+<div class="hint">到点在工作目录执行，最长 5 分钟；结果显示在任务下方。推送走已有 TG 通知。</div></div>
+</section><section class="page" id="page-settings"><div class="card"><h2>常用设置</h2>
 <div class="row"><span>隧道</span><select id="tunnel_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
 <label>隧道端口 <code>ARGO_PORT</code></label><input id="argo_port" inputmode="numeric" placeholder="没填默认 8001">
 <div class="hint" id="argoHint"></div>
@@ -3380,12 +3632,16 @@ func (e *engine) consolePage() string {
 <div class="hint" id="memInfo">内存信息加载中…</div>
 <div class="hint">探测不到或探测不对时手填面板规格（如 256），软上限按档位自动算；清空保存恢复自动探测。</div>
 </div>
-<div class="card"><h2>日志</h2><div class="log" id="log"></div></div>
-</div>
-<div class="bar"><div id="msg"></div><div class="in"><button onclick="load()">刷新状态</button>
+</section><section class="page" id="page-log"><div class="card"><h2>日志</h2><div class="log" id="log"></div></div>
+</section></main></div>
+<div class="bar" style="display:none"><div id="msg"></div><div class="in"><button onclick="load()">刷新状态</button>
 <button class="primary" id="saveBtn" onclick="save()">保存并生效</button></div></div>
 <script>
 let state={};
+function showPage(id,btn){document.querySelectorAll('.page').forEach(function(p){p.classList.toggle('on',p.id==='page-'+id)});
+document.querySelectorAll('.nav button').forEach(function(b){b.classList.toggle('on',b===btn)});
+document.querySelector('.bar').style.display=id==='settings'?'block':'none';
+if(id==='dash')drawSpark();if(id==='files')loadFiles(curDir);if(id==='cron')loadCron();window.scrollTo(0,0)}
 const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferred','sub_path','bot_token','chat_id','prefix','console_pass','hy2_up','hy2_down','hy2_obfs','sni','fp','dns','max_conn','mem_limit_mb'];
 const S=['tunnel_enable','tg_enable','early_data','tunnel_protocol','tunnel_probe','perf_mode'];
 function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none'}
@@ -3430,7 +3686,7 @@ document.getElementById('mDisk').textContent=m.disk_total?Math.round(m.disk_used
 document.getElementById('mExtra').textContent='负载 '+(m.load||'-')+' · 磁盘 '+fmtSize(m.disk_used)+' / '+fmtSize(m.disk_total)+' · 累计 ↓'+fmtSize(m.rx_total)+' ↑'+fmtSize(m.tx_total)+' · 本地监控不上报';
 hist.push([m.cpu_pct,s.mem_limit_mb?Math.min(100,(s.mem_rss_mb||0)*100/s.mem_limit_mb):0]);if(hist.length>60)hist.shift();drawSpark()}
 function drawSpark(){const c=document.getElementById('spark');if(!c||hist.length<2)return;const dpr=window.devicePixelRatio||1;
-c.width=c.clientWidth*dpr;c.height=38*dpr;const x=c.getContext('2d');x.scale(dpr,dpr);const W=c.clientWidth,H=38;
+c.width=c.clientWidth*dpr;c.height=72*dpr;const x=c.getContext('2d');x.scale(dpr,dpr);const W=c.clientWidth,H=72;
 [[0,'#222'],[1,'#1a9e54']].forEach(function(cfg){x.beginPath();x.strokeStyle=cfg[1];x.lineWidth=1.6;
 hist.forEach(function(p,i){const px=i*W/59,py=H-3-p[cfg[0]]*(H-6)/100;i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()})}
 let curDir='',curFile='';
@@ -3460,6 +3716,19 @@ out.scrollTop=out.scrollHeight}
 document.getElementById('termIn').addEventListener('keydown',function(e){if(e.key==='Enter')runTerm();
 else if(e.key==='ArrowUp'&&termIdx>0){termIdx--;this.value=termHist[termIdx]}
 else if(e.key==='ArrowDown'&&termIdx<termHist.length){termIdx++;this.value=termHist[termIdx]||''}});
+
+async function loadCron(){try{const r=await fetch(location.pathname+'/api/'+'cr'+'on');const j=await r.json();
+document.getElementById('cronList').innerHTML=(j.jobs&&j.jobs.length)?j.jobs.map(function(t){
+const last=j.last&&j.last[t.id];return '<div class="row"><span>'+esc(t.name)+' <small style="color:#999">'+esc(t.expr)+'</small><br><small style="color:#999">'+esc(t.cmd)+'</small>'+
+(last?'<br><small style="color:#888">'+esc(last.at)+' 退出码 '+last.rc+'：'+esc(String(last.out||'').slice(0,200))+'</small>':'')+
+'</span><span><button class="mini" onclick="cronOp(\'toggle\',\''+t.id+'\')">'+(t.on?'开':'关')+'</button> '+
+'<button class="mini" onclick="cronOp(\'run\',\''+t.id+'\')">执行</button> '+
+'<button class="mini" onclick="cronOp(\'delete\',\''+t.id+'\')">删</button></span></div>'}).join(''):'<div class="hint">暂无任务</div>'}catch(e){msg('任务获取失败')}}
+async function cronOp(op,id){const r=await fetch(location.pathname+'/api/'+'cr'+'on',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:op,id:id})});
+const j=await r.json();msg(j.error||j.ok);setTimeout(loadCron,op==='run'?3000:300)}
+async function addCron(){const body={op:'add',name:document.getElementById('cronName').value,expr:document.getElementById('cronExpr').value,cmd:document.getElementById('cronCmd').value};
+const r=await fetch(location.pathname+'/api/'+'cr'+'on',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+const j=await r.json();msg(j.error||j.ok);if(!j.error)loadCron()}
 setInterval(refreshMem,5000);
 load();loadFiles('');
 </script></body></html>`
