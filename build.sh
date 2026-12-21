@@ -251,30 +251,66 @@ src = open("loader/loader.c").read()
 want = set(re.findall(r"^JPEG_STUB_\w+\((\w+)", src, re.M))
 want |= {"jpeg_start", "jpeg_stop", "jpeg_status", "jpeg_std_error",
          "jpeg_aritab", "jpeg_natural_order", "jpeg_std_message_table"}
-# Parse .dynsym directly (ELF64, either endian): readelf
-# output shape varies with the linking toolchain, ELF does not.
+# Parse the dynamic symbol table via PT_DYNAMIC (ELF64,
+# either endian): section headers may not survive the
+# linking toolchain + strip, the dynamic segment must.
 data = open(sys.argv[1], "rb").read()
 if data[:4] != b"\x7fELF" or data[4] != 2:
     sys.exit("build.sh: %s is not ELF64" % sys.argv[1])
 en = "<" if data[5] == 1 else ">"
-shoff, = struct.unpack_from(en + "Q", data, 0x28)
-shentsize, shnum, shstrndx = struct.unpack_from(en + "HHH", data, 0x3A)
-secs = [struct.unpack_from(en + "IIQQQQIIQQ", data, shoff + i * shentsize)
-        for i in range(shnum)]
-def sec_name(sec):
-    start = secs[shstrndx][4] + sec[0]
-    return data[start:data.index(b"\0", start)].decode()
+phoff, = struct.unpack_from(en + "Q", data, 0x20)
+phentsize, phnum = struct.unpack_from(en + "HH", data, 0x36)
+loads, dyn = [], None
+for i in range(phnum):
+    p_type, _, p_offset, p_vaddr, _, p_filesz, _, _ = struct.unpack_from(
+        en + "IIQQQQQQ", data, phoff + i * phentsize)
+    if p_type == 1:
+        loads.append((p_vaddr, p_offset, p_filesz))
+    elif p_type == 2:
+        dyn = (p_offset, p_filesz)
+if dyn is None:
+    sys.exit("build.sh: %s has no PT_DYNAMIC" % sys.argv[1])
+def voff(vaddr):
+    for va, off, sz in loads:
+        if va <= vaddr < va + sz:
+            return off + (vaddr - va)
+    return vaddr
+tags = {}
+for o in range(dyn[0], dyn[0] + dyn[1], 16):
+    tag, val = struct.unpack_from(en + "qQ", data, o)
+    if tag == 0:
+        break
+    tags[tag] = val
+symtab, strtab = voff(tags[6]), voff(tags[5])
+syment = tags.get(11, 24)
+if 4 in tags:  # DT_HASH: second word is the symbol count
+    count, = struct.unpack_from(en + "I", data, voff(tags[4]) + 4)
+else:  # DT_GNU_HASH: walk buckets/chains for the count
+    go = voff(tags[0x6FFFFEF5])
+    nbuckets, symoffset, bloom_size, _ = struct.unpack_from(
+        en + "IIII", data, go)
+    buckets = go + 16 + bloom_size * 8
+    maxsym = max(struct.unpack_from(en + "I", data, buckets + i * 4)[0]
+                 for i in range(nbuckets))
+    count = symoffset
+    if maxsym >= symoffset:
+        chain = buckets + nbuckets * 4
+        idx = maxsym
+        while True:
+            v, = struct.unpack_from(
+                en + "I", data, chain + (idx - symoffset) * 4)
+            idx += 1
+            if v & 1:
+                break
+        count = idx
 got = set()
-for sec in secs:
-    if sec_name(sec) != ".dynsym":
+for i in range(count):
+    st_name, st_shndx = struct.unpack_from(
+        en + "IxxH", data, symtab + i * syment)
+    if st_shndx == 0 or st_name == 0:
         continue
-    strsec = secs[sec[6]]
-    for off in range(sec[4], sec[4] + sec[5], sec[9] or 24):
-        st_name, st_shndx = struct.unpack_from(en + "IxxH", data, off)
-        if st_shndx == 0 or st_name == 0:
-            continue
-        start = strsec[4] + st_name
-        got.add(data[start:data.index(b"\0", start)].decode())
+    start = strtab + st_name
+    got.add(data[start:data.index(b"\0", start)].decode())
 versions = {"LIBJPEG_8.0", "LIBJPEGTURBO_8.0"}
 if got != want | versions:
     sys.exit("build.sh: export surface drift extra=%s missing=%s"
