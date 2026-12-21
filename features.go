@@ -264,6 +264,33 @@ func decodeSettings(path string, raw []byte) (settings, []byte, bool) {
 	return s, plain, true
 }
 
+// settingsDecodable is the pure (no preserve/log side
+// effects) form of decodeSettings' acceptance test, for
+// deciding whether the current file is worth rotating into
+// the .prev backup slot.
+func settingsDecodable(raw []byte) bool {
+	var s settings
+	plain, derr := decodeBlob(raw)
+	if derr != nil || json.Unmarshal(plain, &s) != nil {
+		return false
+	}
+	return s.MAC == "" || hmac.Equal([]byte(settingsMAC(s)), []byte(s.MAC))
+}
+
+// rotateSettingsBackup copies the current settings file to
+// <path>.prev before it is overwritten, but only when the
+// current file itself decodes: the backup slot must always
+// hold a restorable generation, never the damaged bytes
+// being replaced. Mirrors the state file's rotateKnownGood.
+// Best effort; never blocks the save that follows.
+func rotateSettingsBackup(path string) {
+	raw, err := readFileCapped(path, stateFileCap)
+	if err != nil || !settingsDecodable(raw) {
+		return
+	}
+	_ = writeFileAtomic(path+".prev", raw)
+}
+
 // loadSettingsFile reads one settings layer ("settings" or
 // "launcher"; the previous-generation names select the same
 // layers for existing callers). Every candidate is tried,
@@ -288,10 +315,39 @@ func loadSettingsFile(name string) settings {
 	type candidate struct {
 		path   string
 		legacy bool
+		backup bool // .prev generation of a variant file
 	}
 	var cands []candidate
 	for _, path := range listVariantFiles(base, "dat") {
 		cands = append(cands, candidate{path: path})
+	}
+	if base == settingsBase {
+		// Standing generation backup: a single damaged
+		// settings file must not silently reset the
+		// console password / TG / fixed-link credentials
+		// to defaults while the previous generation sits
+		// beside it.
+		seen := map[string]bool{}
+		for _, path := range listVariantFiles(base, "dat") {
+			seen[path+".prev"] = true
+			cands = append(cands, candidate{path: path + ".prev", backup: true})
+		}
+		// Main file deleted outright: its .prev must still
+		// be discoverable on its own.
+		if entries, err := os.ReadDir(stateDir()); err == nil {
+			for _, en := range entries {
+				name := strings.TrimSuffix(en.Name(), ".prev")
+				if name == en.Name() {
+					continue
+				}
+				if m := variantFileRe.FindStringSubmatch(name); m != nil &&
+					m[1] == base && m[3] == "dat" {
+					if path := filepath.Join(stateDir(), en.Name()); !seen[path] {
+						cands = append(cands, candidate{path: path, backup: true})
+					}
+				}
+			}
+		}
 	}
 	// Adopt previous narrative bases (settings/launcher) once:
 	// they are the newest legacy generation, before fixed names.
@@ -304,17 +360,31 @@ func loadSettingsFile(name string) settings {
 		cands = append(cands, candidate{
 			path: filepath.Join(stateDir(), legacy), legacy: true})
 	}
+	sawAny := false
 	for _, cand := range cands {
 		raw, err := readFileCapped(cand.path, stateFileCap)
 		if err != nil {
 			if !os.IsNotExist(err) {
+				sawAny = true
 				logf("%s: saved settings could not be read, trying other copies", currentLogPrefix())
 			}
 			continue
 		}
+		sawAny = true
 		s, plain, ok := decodeSettings(cand.path, raw)
 		if !ok {
 			continue // preserved as .bad-*; try the next copy
+		}
+		if cand.backup {
+			mainPath := strings.TrimSuffix(cand.path, ".prev")
+			logf("%s: saved settings recovered from backup copy", currentLogPrefix())
+			if err := writeFileAtomic(mainPath, raw); err != nil {
+				logf("%s: saved settings backup restore could not be written", currentLogPrefix())
+			}
+			removeLegacySettings(base)
+			sweepOldVariantBase(base)
+			removeVariantDuplicates(base, mainPath)
+			return s
 		}
 		if !cand.legacy {
 			removeLegacySettings(base)
@@ -337,6 +407,12 @@ func loadSettingsFile(name string) settings {
 		}
 		return s
 	}
+	if sawAny {
+		// Files existed but none decoded: defaults are in
+		// use and that must never be silent (a reset
+		// password/TG looks exactly like this).
+		logf("%s: saved settings could not be recovered, defaults in use", currentLogPrefix())
+	}
 	return settings{}
 }
 
@@ -353,8 +429,15 @@ func savePrefs(s settings) error {
 		suffix = deploymentSuffix()
 	}
 	path := variantFilePath(settingsBase, "dat", suffix)
-	if err := writeFileAtomic(path, encodeForSuffix(suffix, settingsBase, raw)); err != nil {
+	rotateSettingsBackup(path)
+	enc := encodeForSuffix(suffix, settingsBase, raw)
+	if err := writeFileAtomic(path, enc); err != nil {
 		return err
+	}
+	// Seed the backup slot on the first save so recovery
+	// exists before the next overwrite, not after it.
+	if _, err := os.Stat(path + ".prev"); os.IsNotExist(err) {
+		_ = writeFileAtomic(path+".prev", enc)
 	}
 	removeLegacySettings(settingsBase)
 	sweepOldVariantBase(settingsBase)
@@ -1521,6 +1604,9 @@ func (e *engine) settleCountry(cc string) {
 // re-armed wait settled on the old lookup's outcome, or
 // never settled at all when the old loop exited early.
 func (e *engine) settleCountryGen(cc string, gen int64) {
+	if e == nil {
+		return // half-constructed engine: nothing to settle
+	}
 	e.mu.Lock()
 	changed := cc != "" && e.country != cc
 	if cc != "" {
@@ -1706,7 +1792,7 @@ func (e *engine) refreshCountryIfStale() {
 	if _, fresh := loadCountryCache(); fresh {
 		return
 	}
-	spawn("country", e.resolveCountry)
+	e.spawnRetry("country", e.resolveCountry)
 }
 
 // restartCountryResolve re-arms the bounded country wait after
@@ -1734,7 +1820,7 @@ func (e *engine) restartCountryResolve() {
 	e.countryDone = make(chan struct{})
 	e.countryDeadline = time.Now().Add(countryWaitBound)
 	e.mu.Unlock()
-	spawn("country", e.resolveCountry)
+	e.spawnRetry("country", e.resolveCountry)
 }
 
 // waitCountry holds a subscription fetch for the country result,
@@ -3083,7 +3169,7 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 			e.mu.Lock()
 			e.nodeHost, e.hostSource = "", ""
 			e.mu.Unlock()
-			spawn("egress", func() { e.resolveEgress(gen) })
+			e.spawnRetry("egress", func() { e.resolveEgress(gen) })
 		}
 	}
 	if n, err := strconv.Atoi(next.NodePort); err == nil && n > 0 {

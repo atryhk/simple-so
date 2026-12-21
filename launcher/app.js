@@ -38,7 +38,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121931;
+const BUILD_VERSION = 2026121932;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -361,7 +361,7 @@ async function fetchToFile(url, timeoutMs, wantSize, tmpPath) {
     throw new Error("download size mismatch");
   const hash = crypto.createHash("sha256");
   let total = 0;
-  const fd = fs.openSync(tmpPath, "w", 0o644);
+  const fd = fs.openSync(tmpPath, "wx", 0o644); // wx: never follow a pre-planted symlink
   try {
     for await (const chunk of res.body) {
       total += chunk.length;
@@ -461,7 +461,7 @@ async function updateCodec(localPath) {
       return fallback();
     if (usable && !saveBackup(localPath)) return localPath;
     const base = manifestUrl().replace(/\/[^/]*$/, "");
-    const tmp = localPath + ".tmp-" + crypto.randomBytes(4).toString("hex");
+    const tmp = localPath + ".tmp-" + crypto.randomBytes(8).toString("hex");
     try {
       const gotSha = await fetchToFile(base + "/" + entry.file, 120000, entry.size, tmp);
       if (gotSha !== wantSha || !elfArchMatches(tmp) || !usableCodec(tmp))

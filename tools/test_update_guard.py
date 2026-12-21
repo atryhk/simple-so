@@ -24,7 +24,7 @@ WANT = {"_parse_version", "_should_replace", "_encode_blob",
         "_decode_blob", "_seen_version_path", "_read_seen_version",
         "_record_seen_version", "_read_seen_state", "_write_seen_state",
         "_read_bad_sha", "_record_bad_sha",
-        "_fetch_to_file", "_clamp_timeout"}
+        "_fetch_to_file", "_clamp_timeout", "_set_read_timeout"}
 
 
 def load(data_dir):
@@ -148,11 +148,23 @@ def main():
         print("streaming download peak %.2f MiB for 8 MiB payload"
               % (peak / 1048576))
         # Oversize body aborts instead of landing.
+        os.unlink(tmp)
         try:
             ns["_fetch_to_file"](base + "/big", 30, len(payload), tmp)
             raise AssertionError("oversize download accepted")
         except Exception:
             pass
+        # Pre-planted symlink at tmp name is refused, target untouched.
+        victim = os.path.join(data_dir, "victim")
+        open(victim, "wb").write(b"keep")
+        link = os.path.join(data_dir, "dl-link.tmp")
+        os.symlink(victim, link)
+        try:
+            ns["_fetch_to_file"](base + "/pkg", 30, len(payload), link)
+            raise AssertionError("symlink tmp accepted")
+        except Exception:
+            pass
+        assert open(victim, "rb").read() == b"keep"
         server.shutdown()
 
     # Publish monotonic gate helpers.

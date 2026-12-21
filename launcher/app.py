@@ -464,7 +464,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121931
+_BUILD_VERSION = 2026121932
 
 
 def _parse_version(value):
@@ -586,6 +586,25 @@ def _manifest_url():
 _MAX_CODEC_SIZE = 64 << 20
 
 
+def _set_read_timeout(resp, seconds):
+    """Best-effort per-read socket timeout so one blocking
+    read cannot outlive the total deadline by a whole socket
+    timeout (urlopen's timeout is per-operation, and the
+    deadline check only runs between chunks)."""
+    obj = resp
+    for _ in range(4):
+        sock = getattr(obj, "_sock", None) or getattr(obj, "sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(max(0.1, seconds))
+            except OSError:
+                pass
+            return
+        obj = getattr(obj, "fp", None) or getattr(obj, "raw", None)
+        if obj is None:
+            return
+
+
 def _fetch(url, timeout, limit):
     """Small response (manifest) with a total deadline, not
     just a per-read socket timeout a slow drip can outlive."""
@@ -595,8 +614,10 @@ def _fetch(url, timeout, limit):
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         chunks, total = [], 0
         while True:
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise ValueError("response too slow")
+            _set_read_timeout(resp, remaining)
             chunk = resp.read(16384)
             if not chunk:
                 break
@@ -625,10 +646,16 @@ def _fetch_to_file(url, total_timeout, want_size, tmp_path):
         if declared is not None and int(declared) != want_size:
             raise ValueError("download size mismatch")
         read_chunk = getattr(resp, "read1", resp.read)
-        with open(tmp_path, "wb") as fh:
+        # O_EXCL|O_NOFOLLOW: a pre-planted symlink at the tmp
+        # name must not redirect the download write.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(tmp_path, flags, 0o644), "wb") as fh:
             while True:
-                if time.monotonic() > deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise ValueError("download too slow")
+                _set_read_timeout(resp, min(30.0, remaining))
                 chunk = read_chunk(256 << 10)
                 if not chunk:
                     break
@@ -840,13 +867,22 @@ def _update_codec(local_path):
         # Shelf build would downgrade this deployment: keep a
         # usable local copy, refuse a placeholder bootstrap.
         return fallback()
+    if usable and _parse_version(manifest.get("version")) == max(
+            _BUILD_VERSION, _read_seen_version()):
+        # Same version, different package (hash mismatch is
+        # why we are here): allowed, but never silent -- a
+        # same-version swap is exactly what a hijacked shelf
+        # would look like.
+        print("%s: same-version package differs, updating"
+              % _log_prefix(), flush=True)
     if usable and not _save_backup(local_path):
         # No rollback copy could be kept: keep the working
         # package rather than replacing it unprotected.
         return local_path
     base = _manifest_url().rsplit("/", 1)[0]
     target = os.path.join(_APP_DIR, "libjpeg.so")
-    tmp = "%s.tmp-%d" % (target, os.getpid())
+    tmp = "%s.tmp-%d-%s" % (target, os.getpid(),
+                            os.urandom(4).hex())
     try:
         got_sha = _fetch_to_file(base + "/" + name,
                                   max(timeout, 120.0), want_size, tmp)

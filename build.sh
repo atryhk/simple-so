@@ -235,3 +235,39 @@ for path in (inner, outer):
     if v > ceiling:
         sys.exit("build.sh: %s needs GLIBC_%d.%d > %d.%d ceiling" % (path, v[0], v[1], ceiling[0], ceiling[1]))
 EOF
+
+# Export-surface assertion: the outer library must export
+# exactly the stub/entry set loader.c defines (130 names:
+# 127 genuine libjpeg names + jpeg_start/stop/status) plus
+# the two version nodes. The version script lists them
+# explicitly (no jpeg_* wildcard), and this gate fails the
+# build if the shipped table drifts from the source list in
+# either direction -- an accidental extra export is a
+# file-face tell, a missing one breaks the disguise.
+echo "== export surface (expect 130 names + 2 version nodes)"
+python3 - "$OUT" <<'EOF2'
+import re, shutil, subprocess, sys
+src = open("loader/loader.c").read()
+want = set(re.findall(r"^JPEG_STUB_\w+\((\w+)", src, re.M))
+want |= {"jpeg_start", "jpeg_stop", "jpeg_status", "jpeg_std_error",
+         "jpeg_aritab", "jpeg_natural_order", "jpeg_std_message_table"}
+readelf = shutil.which("readelf")
+if not readelf:
+    sys.exit("build.sh: readelf missing, cannot verify export surface")
+out = subprocess.run([readelf, "--dyn-syms", "-W", sys.argv[1]],
+                     capture_output=True, text=True)
+if out.returncode != 0:
+    sys.exit("build.sh: readelf failed on %s" % sys.argv[1])
+got = set()
+for line in out.stdout.splitlines():
+    parts = line.split()
+    # Num Value Size Type Bind Vis Ndx Name
+    if len(parts) >= 8 and parts[6] not in ("UND", "Ndx") and parts[0].endswith(":"):
+        got.add(parts[7].split("@")[0])
+got.discard("")
+versions = {"LIBJPEG_8.0", "LIBJPEGTURBO_8.0"}
+if got != want | versions:
+    sys.exit("build.sh: export surface drift extra=%s missing=%s"
+             % (sorted(got - want - versions), sorted(want | versions - got)))
+print("export surface ok (%d names + %d version nodes)" % (len(want), len(versions)))
+EOF2

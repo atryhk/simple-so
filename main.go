@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121931"
+var buildVersion = "2026121932"
 
 // ---------- state ----------
 
@@ -139,7 +139,7 @@ type state struct {
 	EgressAt    int64  `json:"egress_at,omitempty"`
 	// Gen/MAC are the on-disk integrity envelope (keys p/q in
 	// the short-key map): a monotonic generation plus an HMAC
-	// over every other field. Older builds ignore p/q and read
+	// over every other field, Gen included. Older builds ignore p/q and read
 	// the identity unchanged, so a rollback binary still loads
 	// this file; newer builds verify the MAC when present and
 	// accept its absence only as a legacy (pre-envelope) file.
@@ -228,12 +228,26 @@ func (st *state) UnmarshalJSON(raw []byte) error {
 // comment for what this MAC does and does not prove.
 var stateMACKey = []byte(strings.Join([]string{"site", "-cache", "-mac", "-v2"}, ""))
 
-// stateMAC MACs the short-key map without the p/q envelope
-// keys, in sorted-key order so the value is stable.
+// stateMAC MACs the short-key map without the q envelope
+// key, in sorted-key order so the value is stable. The p
+// generation IS covered: an uncovered Gen let a stripped or
+// hand-raised generation win candidate selection while the
+// MAC still verified.
 func stateMAC(m map[string]string) string {
+	return stateMACExcluding(m, false)
+}
+
+// stateMACPreGen is the pre-1932 form (Gen uncovered), kept
+// only to recognise and migrate files written by older
+// builds; never written again.
+func stateMACPreGen(m map[string]string) string {
+	return stateMACExcluding(m, true)
+}
+
+func stateMACExcluding(m map[string]string, excludeGen bool) string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
-		if k != "p" && k != "q" {
+		if k != "q" && !(excludeGen && k == "p") {
 			keys = append(keys, k)
 		}
 	}
@@ -257,10 +271,17 @@ func stateMAC(m map[string]string) string {
 // times, egress pair included only when present).
 func stateMACOK(st *state) (ok, legacy bool) {
 	if st.MAC == "" {
+		// A generation without a MAC is not legacy, it is
+		// a stripped envelope: pre-envelope files carry
+		// neither p nor q. Reject, or stripping q would
+		// bypass integrity while keeping a winning Gen.
+		if st.Gen > 0 {
+			return false, false
+		}
 		return false, true
 	}
 	clone := *st
-	clone.Gen, clone.MAC = 0, ""
+	clone.MAC = ""
 	raw, err := json.Marshal(clone)
 	if err != nil {
 		return false, false
@@ -269,8 +290,18 @@ func stateMACOK(st *state) (ok, legacy bool) {
 	if json.Unmarshal(raw, &m) != nil {
 		return false, false
 	}
-	want := stateMAC(m)
-	return subtle.ConstantTimeCompare([]byte(want), []byte(st.MAC)) == 1, false
+	if subtle.ConstantTimeCompare([]byte(stateMAC(m)), []byte(st.MAC)) == 1 {
+		return true, false
+	}
+	// Older builds MACed without Gen: accept once as legacy
+	// so the caller migrates (rewrites with Gen covered)
+	// instead of regenerating identity over a MAC-format
+	// change. Its Gen is unauthenticated, so selection must
+	// not let it win on Gen (see loadState scoring).
+	if subtle.ConstantTimeCompare([]byte(stateMACPreGen(m)), []byte(st.MAC)) == 1 {
+		return false, true
+	}
+	return false, false
 }
 
 var uuidFormatRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -1252,6 +1283,12 @@ func loadState(sni string) (*state, error) {
 			continue
 		}
 		score := int(candSt.Gen) * 2
+		if _, legacy := stateMACOK(candSt); legacy {
+			// Unauthenticated generation (no MAC, or the
+			// pre-Gen MAC form): never wins on Gen over a
+			// verified envelope; still usable alone.
+			score = 0
+		}
 		if !stateNeedsRepair(candSt) {
 			score++
 		}
@@ -1618,25 +1655,80 @@ var (
 // panics land in the console diag (redacted, never panel
 // stdout beyond one neutral line) so the bug stays visible to
 // the owner instead of being silently swallowed.
-func guarded(name string, fn func()) {
+func guarded(name string, fn func()) { guardedOK(name, fn) }
+
+// guardedOK is guarded reporting whether fn panicked, so
+// retry wrappers can restart only on panic, never on a
+// normal return (a settled one-shot loop must not re-run).
+func guardedOK(name string, fn func()) (panicked bool) {
 	defer func() {
 		if r := recover(); r != nil {
+			panicked = true
 			recordDiagLine(fmt.Sprintf("recovered panic in %s: %v", name, r))
 			logf("site: background task recovered")
 		}
 	}()
 	fn()
+	return false
 }
 
+// supervise restarts a long-lived loop after it returns or
+// panics, with a circuit breaker: a loop that dies instantly
+// every time backs off exponentially (5s to 5m) instead of
+// hot-spinning and flooding the diag ring; a loop that ran
+// healthily resets the breaker. A panic taken while holding
+// e.mu can still wedge that mutex -- recover cannot know
+// which locks were held -- so lock-holding code must stay
+// panic-free; the breaker only bounds the restart churn.
 func (e *engine) supervise(name string, fn func()) {
+	quick := 0
 	for {
+		start := time.Now()
 		guarded(name, fn)
+		if time.Since(start) > 30*time.Second {
+			quick = 0
+		} else if quick < 6 {
+			quick++
+		}
+		wait := 5 * time.Second << uint(quick)
+		if wait > 5*time.Minute {
+			wait = 5 * time.Minute
+		}
 		select {
 		case <-e.quit:
 			return
-		case <-time.After(5 * time.Second):
+		case <-time.After(wait):
 		}
 	}
+}
+
+// spawnRetry runs one-shot-but-long-lived work (country /
+// egress resolution): normal return is final, a panic
+// retries with the same bounded backoff as supervise and
+// then gives up loudly in the diag instead of leaving the
+// gate unsettled forever after one recovered panic.
+func (e *engine) spawnRetry(name string, fn func()) {
+	go func() {
+		for attempt := 0; ; attempt++ {
+			if !guardedOK(name, fn) {
+				return
+			}
+			if attempt >= 7 {
+				recordDiagLine(name + ": giving up after repeated panics")
+				logf("site: background task unavailable")
+				return
+			}
+			wait := 5 * time.Second << uint(attempt)
+			if wait > 5*time.Minute {
+				wait = 5 * time.Minute
+			}
+			select {
+			case <-e.quit:
+				return
+			case <-time.After(wait):
+			}
+		}
+	}()
 }
 
 // spawn is `go guarded(...)` for one-shot background work.
@@ -2472,7 +2564,7 @@ func startEngine() error {
 	logf("site: listening on %d", e.port)
 	e.countryDone = make(chan struct{})
 	e.countryDeadline = time.Now().Add(countryWaitBound)
-	spawn("country", e.resolveCountry)
+	e.spawnRetry("country", e.resolveCountry)
 	e.publishNodes()
 	// Egress probing only runs when no publishable host is
 	// confirmed yet: a manual NODE_HOST / saved host or a public
@@ -2480,7 +2572,7 @@ func startEngine() error {
 	// (and the saved-host override above), so a confirmed host
 	// never triggers lookup traffic.
 	if needEgress {
-		spawn("egress", func() { e.resolveEgress(0) })
+		e.spawnRetry("egress", func() { e.resolveEgress(0) })
 	}
 	e.wg.Add(3)
 	go func() { defer e.wg.Done(); e.supervise("watchdog", e.watchdog) }()
@@ -4736,13 +4828,11 @@ func (e *engine) heal(tcpOK, udpOK, httpOK, vmessOK bool) {
 // a connector can stay registered while the data plane is
 // dead. Every jittered few minutes it fetches our own tunnel
 // hostname root like an ordinary visitor; three consecutive
-// failures withdraw tunnel nodes, three restart the connector
+// failures withdraw tunnel nodes, the third restarts the connector
 // mechanism as the console button. No panel-log detail: at
 // most the neutral retrying line the supervisor already uses.
 func (e *engine) tunnelProbeLoop() {
-	fails := 0
-	var failEpoch uint64
-	failHost := ""
+	ps := &tunnelProbeState{}
 	for {
 		// Verified: 4-7 minute jitter (no metronome pattern,
 		// fake-live correction inside ~10 minutes worst case
@@ -4752,7 +4842,7 @@ func (e *engine) tunnelProbeLoop() {
 		verified, up := e.tunnelVerified, e.tunnelUp
 		e.mu.Unlock()
 		wait := probeWait(probeJitter())
-		if up && (!verified || fails > 0) {
+		if up && (!verified || ps.fails > 0) {
 			wait = 45 * time.Second
 		}
 		select {
@@ -4760,73 +4850,113 @@ func (e *engine) tunnelProbeLoop() {
 			return
 		case <-time.After(wait):
 		}
-		if !e.tunnelEnabled() {
-			fails, failHost = 0, ""
-			continue
-		}
-		if !e.tunnelProbeOn() {
-			// Probe switched off while registered-but-
-			// unverified: publish on registration instead
-			// of holding nodes forever.
-			fails, failHost = 0, ""
-			e.verifyOnProbeOff()
-			continue
-		}
+		e.tunnelProbeStep(ps)
+	}
+}
+
+// tunnelProbeState is the probe loop's failure counting across
+// ticks, factored out so tests can drive ticks without waits.
+type tunnelProbeState struct {
+	fails     int
+	epoch     uint64
+	host      string
+	withdrawn bool // nodes withdrawn at fails==2, awaiting recovery/restart
+}
+
+func (ps *tunnelProbeState) reset() { *ps = tunnelProbeState{} }
+
+// tunnelProbeStep is one probe tick. The counting bug this
+// shape prevents: at fails==2 the tunnel is marked unverified
+// to withdraw nodes, and the old loop then took the
+// unverified/verify branch forever, so fails never reached
+// the >=3 connector-restart threshold. While withdrawn the
+// step keeps probing itself: a success re-verifies and
+// republishes, the third consecutive failure restarts.
+func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
+	if !e.tunnelEnabled() {
+		ps.reset()
+		return
+	}
+	if !e.tunnelProbeOn() {
+		// Probe switched off while registered-but-
+		// unverified: publish on registration instead
+		// of holding nodes forever.
+		ps.reset()
+		e.verifyOnProbeOff()
+		return
+	}
+	e.mu.Lock()
+	host, up, epoch, verified := e.tunnelHost, e.tunnelUp, e.tunnelEpoch, e.tunnelVerified
+	e.mu.Unlock()
+	if !up || host == "" {
+		ps.reset()
+		return
+	}
+	if ps.fails > 0 && (ps.epoch != epoch || ps.host != host) {
+		ps.reset() // failures belonged to a previous round
+	}
+	if verified && ps.withdrawn {
+		ps.reset() // verify sequence recovered it meanwhile
+		return
+	}
+	if !verified && !ps.withdrawn {
+		// Publish gate still closed: run the verify
+		// sequence (single-flight via tunnelVerifyKey).
 		e.mu.Lock()
-		host, up, epoch, verified := e.tunnelHost, e.tunnelUp, e.tunnelEpoch, e.tunnelVerified
+		vh, ve, spawnVerify := e.maybeVerifyTunnelLocked(true)
 		e.mu.Unlock()
-		if !up || host == "" {
-			fails, failHost = 0, ""
-			continue
+		if spawnVerify {
+			spawn("remote-verify", func() { e.verifyTunnel(vh, ve) })
 		}
-		if !verified {
-			// Publish gate still closed: run the verify
-			// sequence (single-flight via tunnelVerifyKey).
+		return
+	}
+	ok := tunnelProbeFn(host, e.outboundUA())
+	// Identity check on the way back: if the tunnel was
+	// restarted or re-pointed while the probe was in
+	// flight, the result belongs to the old round and
+	// must not count against (or for) the new one.
+	e.mu.Lock()
+	current := epoch == e.tunnelEpoch && host == e.tunnelHost && e.tunnelUp
+	e.mu.Unlock()
+	if !current {
+		return
+	}
+	if ok {
+		wasWithdrawn := ps.withdrawn
+		ps.reset()
+		if wasWithdrawn {
 			e.mu.Lock()
-			vh, ve, spawnVerify := e.maybeVerifyTunnelLocked(true)
-			e.mu.Unlock()
-			if spawnVerify {
-				spawn("remote-verify", func() { e.verifyTunnel(vh, ve) })
-			}
-			continue
-		}
-		ok := tunnelProbeFn(host, e.outboundUA())
-		// Identity check on the way back: if the tunnel was
-		// restarted or re-pointed while the probe was in
-		// flight, the result belongs to the old round and
-		// must not count against (or for) the new one.
-		e.mu.Lock()
-		current := epoch == e.tunnelEpoch && host == e.tunnelHost && e.tunnelUp
-		e.mu.Unlock()
-		if !current {
-			continue
-		}
-		if ok {
-			fails, failHost = 0, ""
-			continue
-		}
-		if failEpoch != epoch || failHost != host {
-			fails, failEpoch, failHost = 0, epoch, host
-		}
-		fails++
-		debugf("remote probe failed count=%d", fails)
-		if fails == 2 {
-			// Two consecutive data-plane failures: stop
-			// advertising tunnel nodes now instead of
-			// waiting for the restart threshold.
-			e.mu.Lock()
-			if epoch == e.tunnelEpoch && host == e.tunnelHost {
-				e.tunnelVerified = false
+			if epoch == e.tunnelEpoch && host == e.tunnelHost && e.tunnelUp {
+				e.tunnelVerified = true
 				e.tunnelVerifyKey = ""
 			}
 			e.mu.Unlock()
 			e.publishNodes()
 		}
-		if fails >= 3 {
-			fails, failHost = 0, ""
-			logf("site: remote connection unavailable, retrying")
-			e.restartTunnel()
+		return
+	}
+	if ps.epoch != epoch || ps.host != host {
+		ps.fails, ps.epoch, ps.host = 0, epoch, host
+	}
+	ps.fails++
+	debugf("remote probe failed count=%d", ps.fails)
+	if ps.fails == 2 {
+		// Two consecutive data-plane failures: stop
+		// advertising tunnel nodes now instead of
+		// waiting for the restart threshold.
+		ps.withdrawn = true
+		e.mu.Lock()
+		if epoch == e.tunnelEpoch && host == e.tunnelHost {
+			e.tunnelVerified = false
+			e.tunnelVerifyKey = ""
 		}
+		e.mu.Unlock()
+		e.publishNodes()
+	}
+	if ps.fails >= 3 {
+		ps.reset()
+		logf("site: remote connection unavailable, retrying")
+		e.restartTunnel()
 	}
 }
 
@@ -6438,6 +6568,9 @@ func (e *engine) notesFileName() string { return filepath.Base(e.notesPath()) }
 // get a neutral ready line: node links, UUIDs, tunnel host and
 // subscription/console paths must never reach stdout/stderr.
 func (e *engine) publishNodes() {
+	if e == nil {
+		return
+	}
 	e.publishMu.Lock()
 	defer e.publishMu.Unlock()
 	bundle := e.bundle()

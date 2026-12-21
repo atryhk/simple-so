@@ -125,6 +125,19 @@ def main():
             print("shelf already at %d, refusing to downgrade to %d"
                   % (shelf_version, local_version), file=sys.stderr)
             return 3
+        if shelf_version is not None and shelf_version == local_version:
+            # Same-version swap: allowed, never silent.
+            try:
+                with open(os.path.join(src, "manifest.json")) as fh:
+                    local_files = json.load(fh).get("files")
+                with open(os.path.join(dest, "manifest.json")) as fh:
+                    shelf_files = json.load(fh).get("files")
+            except Exception:
+                local_files = shelf_files = None
+            if local_files != shelf_files:
+                print("warning: shelf already at %d with DIFFERENT "
+                      "package hashes; same-version swap publishing"
+                      % local_version, file=sys.stderr)
         for name in FILES:
             shutil.copyfile(os.path.join(src, name), os.path.join(dest, name))
         run(["git", "add", "--", SUBDIR], cwd=repo, env=env)

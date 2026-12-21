@@ -1883,8 +1883,11 @@ func TestSettingsMACRejectsTamper(t *testing.T) {
 	if err := os.WriteFile(path, encodeBlob(plain), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadSettingsFile(prefsFileName); got.ConsolePass != "" {
-		t.Fatalf("tampered settings accepted: %+v", got)
+	// Tampered main is rejected; the standing .prev backup
+	// (seeded on save) restores the real password instead of
+	// silently resetting to defaults.
+	if got := loadSettingsFile(prefsFileName); got.ConsolePass != "secret-123" {
+		t.Fatalf("tampered settings not recovered from backup: %+v", got)
 	}
 	if got := badVariantFiles(t, dir); len(got) == 0 {
 		t.Fatal("tampered settings not preserved")
@@ -2865,4 +2868,185 @@ func TestCountryStaleSettleDoesNotCloseFreshGate(t *testing.T) {
 	default:
 		t.Fatal("countryDone not closed on settle")
 	}
+}
+
+// ---------- 2026121932 batch ----------
+
+// Probe counting: the third consecutive failure must restart
+// the connector. Regression for the withdrawn-at-2 state
+// taking the unverified/verify branch forever (fails stuck
+// at 2, restart threshold unreachable).
+func TestProbeThirdFailureRestartsConnector(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	e := testEngine()
+	on := true
+	e.saved.TunnelProbe = &on
+	e.tunnelRestart = make(chan uint64, 1)
+	old := tunnelProbeFn
+	tunnelProbeFn = func(string, string) bool { return false }
+	defer func() { tunnelProbeFn = old }()
+	ps := &tunnelProbeState{}
+	e.tunnelProbeStep(ps)
+	if ps.fails != 1 || !e.tunnelVerified {
+		t.Fatalf("after 1st failure fails=%d verified=%v", ps.fails, e.tunnelVerified)
+	}
+	e.tunnelProbeStep(ps)
+	if ps.fails != 2 || e.tunnelVerified {
+		t.Fatalf("after 2nd failure fails=%d verified=%v, want withdrawn", ps.fails, e.tunnelVerified)
+	}
+	e.tunnelProbeStep(ps)
+	select {
+	case <-e.tunnelRestart:
+	default:
+		t.Fatal("3rd consecutive probe failure did not restart connector")
+	}
+	if ps.fails != 0 {
+		t.Fatalf("fails not reset after restart: %d", ps.fails)
+	}
+}
+
+// Withdrawn then recovered: a successful probe while
+// withdrawn re-verifies and republishes instead of counting
+// toward restart.
+func TestProbeRecoveryWhileWithdrawn(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	e := testEngine()
+	on := true
+	e.saved.TunnelProbe = &on
+	e.tunnelRestart = make(chan uint64, 1)
+	old := tunnelProbeFn
+	ok := false
+	tunnelProbeFn = func(string, string) bool { return ok }
+	defer func() { tunnelProbeFn = old }()
+	ps := &tunnelProbeState{}
+	e.tunnelProbeStep(ps)
+	e.tunnelProbeStep(ps) // withdrawn
+	ok = true
+	e.tunnelProbeStep(ps)
+	if ps.fails != 0 || !e.tunnelVerified {
+		t.Fatalf("recovery fails=%d verified=%v", ps.fails, e.tunnelVerified)
+	}
+}
+
+// Settings standing backup: corrupt main recovers previous
+// generation (password/TG), corrupt both falls to defaults.
+func TestSettingsBackupRecovery(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	if err := savePrefs(settings{ConsolePass: "pw-one", ChatID: "111"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrefs(settings{ConsolePass: "pw-two", ChatID: "222"}); err != nil {
+		t.Fatal(err)
+	}
+	path := variantPath(t, dir, settingsBase, "dat")
+	if _, err := os.Stat(path + ".prev"); err != nil {
+		t.Fatalf("settings .prev backup missing: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("garbage-not-a-blob"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := loadSettingsFile(prefsFileName)
+	if got.ConsolePass != "pw-one" || got.ChatID != "111" {
+		t.Fatalf("corrupt main did not recover previous generation: %+v", got)
+	}
+	// Main was rewritten from backup: next load reads it.
+	if got := loadSettingsFile(prefsFileName); got.ConsolePass != "pw-one" {
+		t.Fatalf("restored main not readable: %+v", got)
+	}
+	// Both generations damaged: defaults (and a loud log).
+	_ = os.WriteFile(path, []byte("garbage"), 0o600)
+	_ = os.WriteFile(path+".prev", []byte("garbage"), 0o600)
+	if got := loadSettingsFile(prefsFileName); got.ConsolePass != "" {
+		t.Fatalf("double-corrupt settings not defaulted: %+v", got)
+	}
+}
+
+// State MAC covers Gen; a stripped MAC with a raised Gen is
+// rejected, and the pre-Gen MAC form migrates instead of
+// regenerating identity.
+func TestStateMACGenCoveredAndStripRejected(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	t.Setenv("UUID", "")
+	st1, err := loadState("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := variantPath(t, dir, "cache", "dat")
+	raw, _ := os.ReadFile(path)
+	plain, err := decodeBlob(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]string
+	if err := json.Unmarshal(plain, &m); err != nil {
+		t.Fatal(err)
+	}
+	// Raise Gen, keep MAC: must not verify (Gen is covered).
+	m["p"] = "999999"
+	forged, _ := json.Marshal(m)
+	var cand state
+	if err := json.Unmarshal(forged, &cand); err != nil {
+		t.Fatal(err)
+	}
+	if ok, legacy := stateMACOK(&cand); ok || legacy {
+		t.Fatal("raised-Gen state verified under old MAC")
+	}
+	// Strip MAC, keep raised Gen: not legacy, rejected, and
+	// loadState keeps the real identity from .prev.
+	delete(m, "q")
+	forged, _ = json.Marshal(m)
+	if err := json.Unmarshal(forged, &cand); err != nil {
+		t.Fatal(err)
+	}
+	if ok, legacy := stateMACOK(&cand); ok || legacy {
+		t.Fatal("stripped-MAC state treated as legacy/valid")
+	}
+	if err := os.WriteFile(path, encodeBlob(forged), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := loadState("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.UUID != st1.UUID {
+		t.Fatalf("stripped-MAC identity won: %s", st2.UUID)
+	}
+	// Pre-Gen MAC form (older build): recognised as legacy
+	// for one migration, then rewritten with Gen covered.
+	raw, _ = os.ReadFile(path)
+	plain, _ = decodeBlob(raw)
+	m = map[string]string{}
+	_ = json.Unmarshal(plain, &m)
+	m["q"] = stateMACPreGen(m)
+	legacyRaw, _ := json.Marshal(m)
+	var legacyCand state
+	_ = json.Unmarshal(legacyRaw, &legacyCand)
+	if ok, legacy := stateMACOK(&legacyCand); ok || !legacy {
+		t.Fatalf("pre-Gen MAC not legacy: ok=%v legacy=%v", ok, legacy)
+	}
+	if err := os.WriteFile(path, encodeBlob(legacyRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st3, err := loadState("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st3.UUID != st1.UUID {
+		t.Fatal("legacy migration changed identity")
+	}
+	raw, _ = os.ReadFile(path)
+	plain, _ = decodeBlob(raw)
+	var migrated state
+	_ = json.Unmarshal(plain, &migrated)
+	if ok, legacy := stateMACOK(&migrated); !ok || legacy {
+		t.Fatalf("migrated state not Gen-covered MAC: ok=%v legacy=%v", ok, legacy)
+	}
+}
+
+func TestSettleCountryGenNilEngine(t *testing.T) {
+	var e *engine
+	e.settleCountryGen("HK", 1) // must not panic
+	e.publishNodes()             // must not panic
 }

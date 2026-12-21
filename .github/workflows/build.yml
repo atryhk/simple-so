@@ -167,6 +167,13 @@ jobs:
                   echo "::error::$2 already at $remote_v, refusing to downgrade to $local_v (old run rerun?)"
                   exit 1
                 fi
+                if [ "$remote_v" -eq "$local_v" ]; then
+                  # Same version, different package hashes:
+                  # allowed (rebuild), never silent.
+                  if ! python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); b=json.load(open("shelf/manifest.json")); sys.exit(0 if a.get("files")==b.get("files") else 1)' "$1"; then
+                    echo "::warning::$2 already at $remote_v with DIFFERENT package hashes; same-version swap publishing"
+                  fi
+                fi
                 echo "$2 at $remote_v, local $local_v: monotonic ok" ;;
             esac
           }
