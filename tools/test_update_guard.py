@@ -22,7 +22,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "launcher", "app.py")
 WANT = {"_parse_version", "_should_replace", "_encode_blob",
         "_decode_blob", "_seen_version_path", "_read_seen_version",
-        "_record_seen_version", "_fetch_to_file", "_clamp_timeout"}
+        "_record_seen_version", "_read_seen_state", "_write_seen_state",
+        "_read_bad_sha", "_record_bad_sha",
+        "_fetch_to_file", "_clamp_timeout"}
 
 
 def load(data_dir):
@@ -87,6 +89,8 @@ def main():
         for mv, usable, floor, want in cases:
             got = should(mv, usable, floor)
             assert got is want, (mv, usable, floor, got, want)
+        assert parse("9" * 10000) is None  # overlong digits: no crash
+        assert parse(10 ** 30) is None
         assert parse(local) == local and parse(str(local)) == local
         assert parse("  %d " % local) == local
         assert parse("20261218x") is None and parse(1.5) is None
@@ -106,6 +110,10 @@ def main():
         ns["_record_seen_version"](local - 5)
         assert ns["_read_seen_version"]() == local
         ns["_record_seen_version"](local + 2)
+        assert ns["_read_seen_version"]() == local + 2
+        # Bad-package hash persists alongside the floor.
+        ns["_record_bad_sha"]("a" * 64)
+        assert ns["_read_bad_sha"]() == "a" * 64
         assert ns["_read_seen_version"]() == local + 2
 
         # Streaming download: bounded memory, exact size, hash.
@@ -164,22 +172,28 @@ def main():
     # make_manifest refuses arch-swapped / non-ELF inputs.
     mm = load_tool("make_manifest")
     with tempfile.TemporaryDirectory() as d:
-        def fake_elf(machine, size=200 << 10):
+        def fake_elf(machine, size=200 << 10, cls=2, data=1,
+                     marker=b"jpeg_status"):
             head = bytearray(64)
             head[:4] = b"\x7fELF"
-            head[4], head[5] = 2, 1
+            head[4], head[5] = cls, data
+            head[16:18] = (3).to_bytes(2, "little")  # ET_DYN
             head[18:20] = machine.to_bytes(2, "little")
-            path = os.path.join(d, "f%d.so" % machine)
+            path = os.path.join(
+                d, "f%d-%d-%d-%d.so" % (machine, cls, data, len(marker)))
             with open(path, "wb") as fh:
-                fh.write(bytes(head) + b"\0" * (size - 64))
+                fh.write(bytes(head) + marker + b"\0" * (size - 64 - len(marker)))
             return path
 
         x86, arm = fake_elf(62), fake_elf(183)
         assert mm.entry(x86, "libjpeg-x86_64.so", "x86_64")["size"] > 0
-        for path, arch in [(arm, "x86_64"), (x86, "aarch64")]:
+        for path, arch in [(arm, "x86_64"), (x86, "aarch64"),
+                           (fake_elf(62, cls=1), "x86_64"),
+                           (fake_elf(62, data=2), "x86_64"),
+                           (fake_elf(62, marker=b""), "x86_64")]:
             try:
                 mm.entry(path, "x.so", arch)
-                raise AssertionError("arch swap accepted")
+                raise AssertionError("bad manifest input accepted: %s" % path)
             except SystemExit:
                 pass
     # Floor poisoning guard: neither launcher may record a

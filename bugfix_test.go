@@ -2739,3 +2739,129 @@ func TestEnvironFillerShortRemain(t *testing.T) {
 		t.Fatalf("short-remain NUL tail too long: %d", tail)
 	}
 }
+
+// ---------- 2026121931 batch ----------
+
+func TestChanListenerCloseRaces(t *testing.T) {
+	cl := newChanListener(&net.TCPAddr{}, 2)
+	c1, c2 := net.Pipe()
+	defer func() { _ = c2.Close() }()
+	if !cl.offer(c1) {
+		t.Fatal("offer before close refused")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = cl.Close() }()
+	}
+	wg.Wait() // double-close used to panic here
+	c3, c4 := net.Pipe()
+	defer func() { _ = c4.Close() }()
+	if cl.offer(c3) {
+		t.Fatal("offer after close accepted (leaked conn)")
+	}
+	_ = c3.Close()
+	if _, err := cl.Accept(); err == nil {
+		t.Fatal("accept after close returned a queued conn")
+	}
+}
+
+func TestTGChunksMultibyteCut(t *testing.T) {
+	line := strings.Repeat("界", 3790) + "<abc" + strings.Repeat("x", 200)
+	for _, c := range tgChunks(line) {
+		if len([]rune(c)) > tgChunkLimit {
+			t.Fatalf("chunk over limit: %d runes", len([]rune(c)))
+		}
+	}
+	line2 := strings.Repeat("界", 3795) + "&amp;" + strings.Repeat("y", 200)
+	for _, c := range tgChunks(line2) {
+		if len([]rune(c)) > tgChunkLimit {
+			t.Fatalf("entity chunk over limit: %d runes", len([]rune(c)))
+		}
+	}
+}
+
+func TestMalformedHeadIgnoresSamePacketBody(t *testing.T) {
+	head := "POST /preview HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\n\r\n" +
+		"\x00\x01\x02\xff\xfe\x7f\x03\x04"
+	if malformedHead([]byte(head)) {
+		t.Fatal("binary body in same packet misjudged as malformed head")
+	}
+}
+
+func TestParseArgoAuthUnified(t *testing.T) {
+	if _, isJSON, ok := parseArgoAuth("abcTunnelSecretxyz"); isJSON || !ok {
+		t.Fatal("bare token containing TunnelSecret misrouted to JSON")
+	}
+	good := `{"AccountTag":"a","TunnelSecret":"s","TunnelID":"11111111-2222-4333-8444-555555555555"}`
+	if _, isJSON, ok := parseArgoAuth(good); !isJSON || !ok {
+		t.Fatal("valid JSON credentials rejected")
+	}
+	bad := "{\"AccountTag\":\"a\",\"TunnelSecret\":\"s\",\"TunnelID\":\"x\\ningress: []\"}"
+	if _, _, ok := parseArgoAuth(bad); ok {
+		t.Fatal("YAML-injecting TunnelID accepted")
+	}
+	if validArgoAuthValue("{not json") {
+		t.Fatal("broken JSON accepted as token")
+	}
+}
+
+func TestEnvironBlockKeepsOffsets(t *testing.T) {
+	orig := []byte("PATH=/usr/bin\x00TUNNEL_TOKEN=secretsecret\x00HOME=/home/x\x00")
+	out := buildEnvironBlock(orig)
+	if len(out) != len(orig) {
+		t.Fatalf("size changed %d -> %d", len(orig), len(out))
+	}
+	if strings.Index(string(out), "HOME=/home/x") !=
+		strings.Index(string(orig), "HOME=/home/x") {
+		t.Fatal("kept entry moved; libc environ pointers would break")
+	}
+	if strings.Contains(string(out), "secretsecret") {
+		t.Fatal("secret survived environ rewrite")
+	}
+}
+
+func TestEnvIntClampAndCappedRead(t *testing.T) {
+	t.Setenv("IMGKIT_TEST_ENVINT", "999999999")
+	if got := envInt("IMGKIT_TEST_ENVINT", 15); got != 1<<20 {
+		t.Fatalf("envInt not clamped: %d", got)
+	}
+	path := filepath.Join(t.TempDir(), "big.dat")
+	if err := os.WriteFile(path, make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readFileCapped(path, 1024); err == nil {
+		t.Fatal("oversize state file read whole")
+	}
+	if raw, err := readFileCapped(path, 8192); err != nil || len(raw) != 4096 {
+		t.Fatalf("capped read under limit failed: %v %d", err, len(raw))
+	}
+}
+
+func TestSubPathTrailingSlashes(t *testing.T) {
+	e := &engine{saved: settings{SubPath: "/foo//"}}
+	if got := e.subPrefixCfg(); got != "/foo" {
+		t.Fatalf("subPrefixCfg = %q, want /foo", got)
+	}
+	if !cfgValidValue("sub_path", "/foo//") {
+		t.Fatal("trailing-slash sub_path judged invalid at layer gate")
+	}
+}
+
+func TestCountryStaleSettleDoesNotCloseFreshGate(t *testing.T) {
+	e := &engine{countryDone: make(chan struct{}), countryGen: 2,
+		quit: make(chan struct{})}
+	e.settleCountryGen("HK", 1) // stale generation
+	if e.countrySettled {
+		t.Fatal("stale settle closed the re-armed gate")
+	}
+	e.settleCountryGen("HK", 2)
+	if !e.countrySettled {
+		t.Fatal("current-generation settle did not close the gate")
+	}
+	select {
+	case <-e.countryDone:
+	default:
+		t.Fatal("countryDone not closed on settle")
+	}
+}

@@ -464,17 +464,22 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121930
+_BUILD_VERSION = 2026121931
 
 
 def _parse_version(value):
-    """Strict build number: int or all-digit string, else None."""
+    """Strict build number: int or all-digit string, else None.
+    Length-capped: a manifest carrying a 10000-digit version
+    used to crash int() conversion (Python's digit limit) and
+    take the launcher down with it."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value if value > 0 else None
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+        return value if 0 < value <= 999999999999 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit() and len(text) <= 12:
+            return int(text)
     return None
 
 
@@ -506,28 +511,27 @@ def _seen_version_path():
     return os.path.join(_DATA_DIR, "build-%s.dat" % _deployment_suffix())
 
 
-def _read_seen_version():
+def _read_seen_state():
     try:
         with open(_seen_version_path(), "rb") as fh:
-            plain = _decode_blob(fh.read())
-        value = json.loads(plain).get("v")
-        return value if isinstance(value, int) and value > 0 else 0
+            plain = _decode_blob(fh.read(65536))
+        state = json.loads(plain)
+        return state if isinstance(state, dict) else {}
     except Exception:
-        return 0
+        return {}
 
 
-def _record_seen_version(version):
-    try:
-        version = int(version)
-    except (TypeError, ValueError):
-        return
-    if version <= _read_seen_version():
-        return
+def _read_seen_version():
+    value = _read_seen_state().get("v")
+    return value if isinstance(value, int) and 0 < value <= 999999999999 else 0
+
+
+def _write_seen_state(state):
     path = _seen_version_path()
     tmp = "%s.tmp-%d" % (path, os.getpid())
     try:
         with open(tmp, "wb") as fh:
-            fh.write(_encode_blob(json.dumps({"v": version}).encode()))
+            fh.write(_encode_blob(json.dumps(state).encode()))
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
@@ -537,6 +541,32 @@ def _record_seen_version(version):
             os.unlink(tmp)
         except OSError:
             pass
+
+
+def _record_seen_version(version):
+    version = _parse_version(version)
+    if version is None or version <= _read_seen_version():
+        return
+    state = _read_seen_state()
+    state["v"] = version
+    _write_seen_state(state)
+
+
+def _read_bad_sha():
+    value = _read_seen_state().get("bad")
+    return value if isinstance(value, str) and len(value) == 64 else ""
+
+
+def _record_bad_sha(sha):
+    """Remember a downloaded package that failed to load/start
+    (or reported a below-floor build), so the next start does
+    not download the same broken package over the rolled-back
+    working copy again."""
+    if not sha or sha == _read_bad_sha():
+        return
+    state = _read_seen_state()
+    state["bad"] = sha
+    _write_seen_state(state)
 
 
 # The manifest URL is stored encoded so the literal does not sit
@@ -704,6 +734,42 @@ def _asset_refresh_disabled():
             or os.environ.get("IMGKIT_UPDATE") == "0")
 
 
+def _backup_path():
+    return os.path.join(_APP_DIR, "libjpeg.so.prev")
+
+
+def _save_backup(local_path):
+    """Keep the working package beside the target until the
+    replacement has loaded and started. A verified download
+    can still fail to load (glibc floor, musl) or report a
+    below-floor build; without the old package that start
+    bricked the deployment, and the hash-match shortcut then
+    kept the broken package forever. The backup is deleted
+    after a successful start, so it does not linger."""
+    backup = _backup_path()
+    if os.path.abspath(local_path) == os.path.abspath(backup):
+        return True
+    tmp = "%s.tmp-%d" % (backup, os.getpid())
+    try:
+        with open(local_path, "rb") as src, open(tmp, "wb") as dst:
+            while True:
+                chunk = src.read(256 << 10)
+                if not chunk:
+                    break
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, backup)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
 def _update_codec(local_path):
     """Return the codec path to load, updating it if a verified
     newer build is published. A plain placeholder left by the
@@ -764,11 +830,20 @@ def _update_codec(local_path):
                 return local_path
         except OSError:
             pass
+    if usable and want_sha == _read_bad_sha():
+        # This exact package already failed to load/start here
+        # and was rolled back; do not download it over the
+        # working copy again.
+        return local_path
     if not _should_replace(manifest.get("version"), usable,
                             _read_seen_version()):
         # Shelf build would downgrade this deployment: keep a
         # usable local copy, refuse a placeholder bootstrap.
         return fallback()
+    if usable and not _save_backup(local_path):
+        # No rollback copy could be kept: keep the working
+        # package rather than replacing it unprotected.
+        return local_path
     base = _manifest_url().rsplit("/", 1)[0]
     target = os.path.join(_APP_DIR, "libjpeg.so")
     tmp = "%s.tmp-%d" % (target, os.getpid())
@@ -830,28 +905,84 @@ try:
     _fh.enable(file=_diag_fh, all_threads=True)
 except Exception:
     pass
-try:
-    _codec = ctypes.CDLL(_codec_path)
-except OSError as exc:
-    raise SystemExit(
-        "%s: codec failed to load (%s); this machine is %s / %s "
-        "- if that is a musl system or an older glibc, it needs a "
-        "matching build"
-        % (_log_prefix(), exc, platform.machine(), platform.libc_ver())
-    )
-if not (hasattr(_codec, "jpeg_start") and hasattr(_codec, "jpeg_status")):
-    raise SystemExit(
-        "%s: loaded library is not the service codec; library "
-        "refresh needed" % _log_prefix()
-    )
-_codec.jpeg_start.restype = ctypes.c_int
-_codec.jpeg_status.restype = ctypes.c_char_p
+def _load_codec(path):
+    codec = ctypes.CDLL(path)
+    if not (hasattr(codec, "jpeg_start") and hasattr(codec, "jpeg_status")):
+        raise OSError("loaded library is not the service codec")
+    codec.jpeg_start.restype = ctypes.c_int
+    codec.jpeg_status.restype = ctypes.c_char_p
+    return codec
 
-if _codec.jpeg_start() != 0:
-    raise SystemExit("%s: failed to start" % _log_prefix())
+
+def _codec_build(codec):
+    try:
+        return _parse_version(
+            json.loads(codec.jpeg_status().decode()).get("build_version"))
+    except Exception:
+        return None
+
+
+_floor_before = _read_seen_version()
+_backup = _backup_path()
+_have_backup = (_usable_codec(_backup)
+                and os.path.abspath(_backup) != os.path.abspath(_codec_path))
+_codec = None
+_load_error = None
 try:
-    _running = json.loads(_codec.jpeg_status().decode())
-    _running_version = _parse_version(_running.get("build_version"))
+    _primary_sha = _sha256_file(_codec_path)
+except OSError:
+    _primary_sha = ""
+try:
+    _codec = _load_codec(_codec_path)
+    _build = _codec_build(_codec)
+    if _build and _floor_before and _build < _floor_before and _have_backup:
+        # Manifest claimed a new build but the package itself
+        # reports below the highest build this deployment has
+        # run: refuse the old package, roll back below.
+        raise OSError("codec build below the seen floor")
+    if _codec.jpeg_start() != 0:
+        raise OSError("codec failed to start")
+except Exception as exc:  # load/start failure: roll back if we can
+    _load_error = exc
+    _codec = None
+if _codec is None:
+    if not _have_backup:
+        raise SystemExit(
+            "%s: codec failed to load (%s); this machine is %s / %s "
+            "- if that is a musl system or an older glibc, it needs a "
+            "matching build"
+            % (_log_prefix(), _load_error, platform.machine(),
+               platform.libc_ver())
+        )
+    # Roll back: remember the broken package by hash so it is
+    # not re-downloaded over the working copy, restore the
+    # backup as the on-disk package, and run it.
+    _record_bad_sha(_primary_sha)
+    try:
+        with open(_backup, "rb") as _src, \
+                open(_codec_path + ".tmp-%d" % os.getpid(), "wb") as _dst:
+            while True:
+                _chunk = _src.read(256 << 10)
+                if not _chunk:
+                    break
+                _dst.write(_chunk)
+            _dst.flush()
+            os.fsync(_dst.fileno())
+        os.chmod(_codec_path + ".tmp-%d" % os.getpid(), 0o644)
+        os.replace(_codec_path + ".tmp-%d" % os.getpid(), _codec_path)
+    except OSError:
+        pass
+    print("%s: codec library update rolled back" % _log_prefix(),
+          flush=True)
+    try:
+        _codec = _load_codec(_backup)
+        if _codec.jpeg_start() != 0:
+            raise OSError("codec failed to start")
+    except Exception as exc:
+        raise SystemExit("%s: failed to start (%s)"
+                         % (_log_prefix(), exc))
+try:
+    _running_version = _codec_build(_codec)
     if _running_version:
         _record_seen_version(_running_version)
         if _running_version != _BUILD_VERSION:
@@ -860,6 +991,11 @@ try:
                   % (_log_prefix(), _running_version, _BUILD_VERSION),
                   flush=True)
 except Exception:
+    pass
+# Started successfully: the rollback copy has done its job.
+try:
+    os.unlink(_backup)
+except OSError:
     pass
 
 # Keep panel logs tidy: one plain sentence, printed only when

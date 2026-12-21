@@ -269,8 +269,8 @@ func TestJSONTunnelConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"protocol: http2", "hostname: fixed.example.com",
-		"service: http://127.0.0.1:18081", "tunnel: 11111111-2222-4333-8444-555555555555"} {
+	for _, want := range []string{"protocol: http2", `hostname: "fixed.example.com"`,
+		"service: http://127.0.0.1:18081", `tunnel: "11111111-2222-4333-8444-555555555555"`} {
 		if !strings.Contains(string(raw), want) {
 			t.Fatalf("tunnel.yml missing %q:\n%s", want, raw)
 		}

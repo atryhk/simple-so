@@ -54,6 +54,18 @@ jobs:
           python3 -m py_compile launcher/app.py
           node --check launcher/app.js
           node --check launcher/index.js
+          # The two JS launchers are one file under two names;
+          # drift between them ships different behaviour by
+          # entry point. package.json must parse and keep the
+          # koffi dependency + index.js main the panel needs.
+          cmp launcher/app.js launcher/index.js
+          python3 - <<'PYEOF'
+          import json
+          pkg = json.load(open("launcher/package.json"))
+          assert pkg.get("main") == "index.js", pkg
+          assert "koffi" in pkg.get("dependencies", {}), pkg
+          print("launcher js identical, package.json ok")
+          PYEOF
           echo "build version $v in sync"
 
       - name: Build x86_64

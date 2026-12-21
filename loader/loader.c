@@ -123,6 +123,7 @@ static int write_all(int fd, const void *buf, size_t n) {
     const unsigned char *p = buf;
     while (n) {
         ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return -1;
         p += w; n -= (size_t)w;
     }
@@ -207,10 +208,18 @@ static void init_once(void) {
     g_jpeg_status = (status_fn)dlsym(h, ASM(name, "\x30\x2a\x3f\x3d\x05\x29\x2e\x3b\x2e\x2f\x29"));
     if (!g_jpeg_start || !g_jpeg_stop || !g_jpeg_status) g_err = 9;
     close(fd);
-    /* payload no longer needed: drop its resident pages */
-    uintptr_t ps = ((uintptr_t)payload_start + 0xFFFUL) & ~0xFFFUL; /* align UP: first page shares GOT */
-    uintptr_t pe = (uintptr_t)payload_end & ~0xFFFUL;
-    if (pe > ps) madvise((void *)ps, pe - ps, MADV_DONTNEED);
+    /* Payload no longer needed: drop its resident pages.
+     * Page size is the host's, not a hardcoded 4K: on 16K/64K
+     * page arm64 kernels a 4K-aligned madvise is EINVAL (pages
+     * stay resident) and aligning up by 4K could still share
+     * the first host page with live data. */
+    long page = sysconf(_SC_PAGESIZE);
+    if (page > 0) {
+        uintptr_t mask = (uintptr_t)page - 1;
+        uintptr_t ps = ((uintptr_t)payload_start + mask) & ~mask;
+        uintptr_t pe = (uintptr_t)payload_end & ~mask;
+        if (pe > ps) madvise((void *)ps, pe - ps, MADV_DONTNEED);
+    }
     /* Inner module is live in memory: swap the on-disk file for a
      * plain libjpeg so the next start re-fetches the real build.
      * Skipped when resource updates are disabled: the next start

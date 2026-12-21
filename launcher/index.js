@@ -38,7 +38,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121930;
+const BUILD_VERSION = 2026121931;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -175,6 +175,26 @@ function decodeBlob(raw) {
     return out;
   } catch { return null; }
 }
+// Write + fsync + explicit mode: writeFileSync's mode only
+// applies on creation (a stale tmp keeps its old, possibly
+// wider mode), and without fsync a crash can rename an empty
+// or partial file over the good one.
+function writeFileDurable(tmp, body, mode) {
+  const fd = fs.openSync(tmp, "w", mode);
+  try {
+    let off = 0;
+    const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
+    while (off < buf.length) {
+      const n = fs.writeSync(fd, buf, off, buf.length - off);
+      if (n <= 0) throw new Error("short write");
+      off += n;
+    }
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.chmodSync(tmp, mode);
+}
 function writeLauncherConfig() {
   // Hand the owner settings to the codec as an encoded file
   // next to this launcher (compact keys, xor stream, base64),
@@ -195,7 +215,7 @@ function writeLauncherConfig() {
   const name = "lobby-" + deploymentSuffix() + ".dat";
   const target = path.join(DATA_DIR, name);
   const tmp = target + ".tmp-" + process.pid;
-  fs.writeFileSync(tmp, body, { mode: 0o600 });
+  writeFileDurable(tmp, body, 0o600);
   fs.renameSync(tmp, target);
   // Drop previous-generation and other-suffix launcher files.
   const stale = [
@@ -243,8 +263,12 @@ function usableCodec(p) {
 }
 const MAX_CODEC_SIZE = 64 << 20;
 function parseVersion(value) {
-  if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
-  if (typeof value === "string" && /^\d+$/.test(value.trim())) return Number(value.trim());
+  // Length-capped: a huge digit string became Infinity and
+  // passed every monotonic comparison.
+  if (typeof value === "number" && Number.isInteger(value) &&
+      value > 0 && value <= 999999999999) return value;
+  if (typeof value === "string" && /^\d{1,12}$/.test(value.trim()))
+    return Number(value.trim());
   return null;
 }
 // Monotonic replace rule, mirroring app.py: floor is the
@@ -263,23 +287,44 @@ function shouldReplace(manifestVersion, haveUsableLocal, floor) {
 function seenVersionPath() {
   return path.join(DATA_DIR, "build-" + deploymentSuffix() + ".dat");
 }
-function readSeenVersion() {
+function readSeenState() {
   try {
     const plain = decodeBlob(fs.readFileSync(seenVersionPath(), "utf8"));
-    const value = JSON.parse(plain.toString()).v;
-    return Number.isInteger(value) && value > 0 ? value : 0;
-  } catch { return 0; }
+    const state = JSON.parse(plain.toString());
+    return state && typeof state === "object" ? state : {};
+  } catch { return {}; }
 }
-function recordSeenVersion(version) {
-  if (!Number.isInteger(version) || version <= readSeenVersion()) return;
+function readSeenVersion() {
+  const value = readSeenState().v;
+  return Number.isInteger(value) && value > 0 && value <= 999999999999
+    ? value : 0;
+}
+function writeSeenState(state) {
   const target = seenVersionPath();
   const tmp = target + ".tmp-" + process.pid;
   try {
-    fs.writeFileSync(tmp, encodeBlob(Buffer.from(JSON.stringify({ v: version }))), { mode: 0o600 });
+    writeFileDurable(tmp, encodeBlob(Buffer.from(JSON.stringify(state))), 0o600);
     fs.renameSync(tmp, target);
   } catch {
     try { fs.unlinkSync(tmp); } catch { /* gone */ }
   }
+}
+function recordSeenVersion(version) {
+  version = parseVersion(version);
+  if (version === null || version <= readSeenVersion()) return;
+  const state = readSeenState();
+  state.v = version;
+  writeSeenState(state);
+}
+function readBadSha() {
+  const value = readSeenState().bad;
+  return typeof value === "string" && value.length === 64 ? value : "";
+}
+function recordBadSha(sha) {
+  if (!sha || sha === readBadSha()) return;
+  const state = readSeenState();
+  state.bad = sha;
+  writeSeenState(state);
 }
 function elfArchMatches(p) {
   try {
@@ -322,16 +367,63 @@ async function fetchToFile(url, timeoutMs, wantSize, tmpPath) {
       total += chunk.length;
       if (total > wantSize) throw new Error("download too large");
       hash.update(chunk);
-      fs.writeSync(fd, chunk);
+      // writeSync may write partially; ignoring its return
+      // renamed a truncated file whose stream hash matched.
+      let off = 0;
+      while (off < chunk.length) {
+        const n = fs.writeSync(fd, chunk, off, chunk.length - off);
+        if (n <= 0) throw new Error("short write");
+        off += n;
+      }
     }
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
   }
+  fs.chmodSync(tmpPath, 0o644);
   if (total !== wantSize) throw new Error("download size mismatch");
   return hash.digest("hex");
 }
 
+function backupPath() {
+  return path.join(APP_DIR, "libjpeg.so.prev");
+}
+// Keep the working package until its replacement has loaded
+// and started (mirrors app.py): a verified download can
+// still fail to load or report a below-floor build, and
+// without the old package that start bricked the deployment.
+// Deleted after a successful start.
+function saveBackup(localPath) {
+  const backup = backupPath();
+  if (path.resolve(localPath) === path.resolve(backup)) return true;
+  const tmp = backup + ".tmp-" + process.pid;
+  try {
+    fs.copyFileSync(localPath, tmp);
+    const fd = fs.openSync(tmp, "r+");
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.chmodSync(tmp, 0o644);
+    fs.renameSync(tmp, backup);
+    return true;
+  } catch {
+    try { fs.unlinkSync(tmp); } catch { /* gone */ }
+    return false;
+  }
+}
+async function fetchManifest(attempts) {
+  // Short jittered retry, like app.py: worth it when the
+  // local copy is unusable and this fetch is the only way up.
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      return JSON.parse(
+        (await fetchBuf(manifestUrl(), 6000, 65536)).toString());
+    } catch {
+      if (attempt + 1 < attempts)
+        await new Promise((r) =>
+          setTimeout(r, (500 + Math.random() * 1000) * (attempt + 1)));
+    }
+  }
+  return null;
+}
 async function updateCodec(localPath) {
   const haveLocal = fs.existsSync(localPath);
   const usable = haveLocal && usableCodec(localPath) && elfArchMatches(localPath);
@@ -342,8 +434,8 @@ async function updateCodec(localPath) {
     return fallback();
   }
   try {
-    const manifest = JSON.parse(
-      (await fetchBuf(manifestUrl(), 6000, 65536)).toString());
+    const manifest = await fetchManifest(usable ? 1 : 3);
+    if (manifest === null) return fallback();
     const entry = manifest.files && manifest.files[archName()];
     if (!entry || entry.file !== "libjpeg-" + archName() + ".so" ||
         typeof entry.sha256 !== "string" ||
@@ -364,8 +456,10 @@ async function updateCodec(localPath) {
     if (alreadyCurrent &&
         shouldReplace(manifest.version, usable, readSeenVersion()))
       return localPath;
+    if (usable && wantSha === readBadSha()) return localPath;
     if (!shouldReplace(manifest.version, usable, readSeenVersion()))
       return fallback();
+    if (usable && !saveBackup(localPath)) return localPath;
     const base = manifestUrl().replace(/\/[^/]*$/, "");
     const tmp = localPath + ".tmp-" + crypto.randomBytes(4).toString("hex");
     try {
@@ -407,17 +501,58 @@ async function updateCodec(localPath) {
       "the launcher, or use the Python launcher (app.py)");
     process.exit(1);
   }
-  let lib;
-  try { lib = koffi.load(codecPath); } catch (e) {
-    console.error("codec failed to load (" + e.message + "); this machine may need a matching build (older glibc or musl)");
-    process.exit(1);
+  const loadCodec = (p) => {
+    const lib = koffi.load(p);
+    return {
+      start: lib.func("int jpeg_start()"),
+      status: lib.func("const char *jpeg_status()"),
+    };
+  };
+  const codecBuild = (codec) => {
+    try {
+      return parseVersion(JSON.parse(codec.status()).build_version);
+    } catch { return null; }
+  };
+  const floorBefore = readSeenVersion();
+  const backup = backupPath();
+  const haveBackup = usableCodec(backup) && elfArchMatches(backup) &&
+    path.resolve(backup) !== path.resolve(codecPath);
+  let primarySha = "";
+  try { primarySha = sha256File(codecPath); } catch { /* unreadable */ }
+  let codec = null;
+  let loadError = null;
+  try {
+    codec = loadCodec(codecPath);
+    const build = codecBuild(codec);
+    if (build && floorBefore && build < floorBefore && haveBackup)
+      throw new Error("codec build below the seen floor");
+    if (codec.start() !== 0) throw new Error("codec failed to start");
+  } catch (e) {
+    loadError = e;
+    codec = null;
   }
-  const jpegStart = lib.func("int jpeg_start()");
-  const jpegStatus = lib.func("const char *jpeg_status()");
-  if (jpegStart() !== 0) {
-    console.error("codec failed to start");
-    process.exit(1);
+  if (!codec) {
+    if (!haveBackup) {
+      console.error("codec failed to load (" + loadError.message + "); this machine may need a matching build (older glibc or musl)");
+      process.exit(1);
+    }
+    recordBadSha(primarySha);
+    try {
+      const tmp = codecPath + ".tmp-" + process.pid;
+      fs.copyFileSync(backup, tmp);
+      fs.chmodSync(tmp, 0o644);
+      fs.renameSync(tmp, codecPath);
+    } catch { /* running the backup below is what matters */ }
+    console.log("site: codec library update rolled back");
+    try {
+      codec = loadCodec(backup);
+      if (codec.start() !== 0) throw new Error("codec failed to start");
+    } catch (e) {
+      console.error("codec failed to start (" + e.message + ")");
+      process.exit(1);
+    }
   }
+  const jpegStatus = codec.status;
   try {
     const runningVersion = parseVersion(JSON.parse(jpegStatus()).build_version);
     if (runningVersion) {
@@ -429,6 +564,7 @@ async function updateCodec(localPath) {
       }
     }
   } catch { /* status poll below reports state */ }
+  try { fs.unlinkSync(backup); } catch { /* no backup kept */ }
   // Keep panel logs tidy like app.py: one plain sentence, only
   // when the state changes.
   let last = "";

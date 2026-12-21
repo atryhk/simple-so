@@ -64,6 +64,7 @@ static int file_has_marker(const char *path, const char *marker) {
     int found = 0;
     for (;;) {
         ssize_t n = read(fd, buf + keep, 65536);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         size_t total = keep + (size_t)n;
         if (find_bytes(buf, total, marker, mlen) != NULL) {
@@ -82,7 +83,13 @@ static int elf_ident(const char *path, int *cls, unsigned *machine) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     unsigned char h[64];
-    ssize_t n = read(fd, h, sizeof h);
+    ssize_t n = 0;
+    while (n < (ssize_t)sizeof h) {
+        ssize_t r = read(fd, h + n, sizeof h - (size_t)n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        n += r;
+    }
     close(fd);
     if (n < 20 || memcmp(h, "\x7f""ELF", 4) != 0) return -1;
     *cls = h[4];
@@ -146,9 +153,18 @@ static int copy_replace(const char *src, const char *dst) {
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return -1;
     char tmp[PATH_MAX];
-    int n = snprintf(tmp, sizeof tmp, "%s.tmp-%d", dst, (int)getpid());
-    if (n <= 0 || (size_t)n >= sizeof tmp) { close(in); return -1; }
-    int out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int out = -1;
+    /* O_EXCL with a retrying suffix: the predictable
+     * pid-only name with O_TRUNC followed a pre-planted
+     * symlink and wrote the library through it, and two
+     * same-pid namespaces could collide on one temp. */
+    for (int attempt = 0; attempt < 16 && out < 0; attempt++) {
+        int n = snprintf(tmp, sizeof tmp, "%s.tmp-%d-%d", dst,
+                         (int)getpid(), attempt);
+        if (n <= 0 || (size_t)n >= sizeof tmp) { close(in); return -1; }
+        out = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (out < 0 && errno != EEXIST) break;
+    }
     if (out < 0) { close(in); return -1; }
     char buf[65536];
     int ok = 0;

@@ -278,7 +278,7 @@ func loadSettingsFile(name string) settings {
 		// Unknown selector: treat it as a literal file name,
 		// the pre-variant behaviour.
 		path := filepath.Join(stateDir(), name)
-		raw, err := os.ReadFile(path)
+		raw, err := readFileCapped(path, stateFileCap)
 		if err != nil {
 			return settings{}
 		}
@@ -305,7 +305,7 @@ func loadSettingsFile(name string) settings {
 			path: filepath.Join(stateDir(), legacy), legacy: true})
 	}
 	for _, cand := range cands {
-		raw, err := os.ReadFile(cand.path)
+		raw, err := readFileCapped(cand.path, stateFileCap)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				logf("%s: saved settings could not be read, trying other copies", currentLogPrefix())
@@ -502,24 +502,45 @@ func cfgDefault(key string) string {
 	return ""
 }
 
-// validArgoAuthValue: a bare token (no whitespace) or a JSON
-// credentials object, whose formatting spaces are legitimate
-// (pasted pretty-printed JSON must not be rejected).
-func validArgoAuthValue(v string) bool {
+// argoCred is the JSON credentials form of the fixed-tunnel
+// secret. parseArgoAuth is the ONE judgement of which form a
+// value is -- console validation, layer fallthrough and the
+// connector runner all go through it. (The runner used to
+// substring-match "TunnelSecret", so a bare token containing
+// that text was misrouted into the JSON form and the fixed
+// tunnel degraded; validation accepted compact JSON as a
+// "bare token" while the runner treated it as JSON.)
+type argoCred struct {
+	AccountTag   string `json:"AccountTag"`
+	TunnelSecret string `json:"TunnelSecret"`
+	TunnelID     string `json:"TunnelID"`
+}
+
+// parseArgoAuth returns (cred, isJSON, ok). A value starting
+// with "{" is JSON credentials or nothing; anything else is a
+// bare token (no whitespace). TunnelID must be UUID-shaped:
+// it is interpolated into tunnel.yml, so a crafted value with
+// newlines was a YAML injection into the connector config.
+func parseArgoAuth(v string) (argoCred, bool, bool) {
 	v = strings.TrimSpace(v)
 	if v == "" {
-		return false
+		return argoCred{}, false, false
 	}
-	if !strings.ContainsAny(v, " \t\r\n") {
-		return true
+	if !strings.HasPrefix(v, "{") {
+		return argoCred{}, false, !strings.ContainsAny(v, " \t\r\n")
 	}
-	var cred struct {
-		AccountTag   string `json:"AccountTag"`
-		TunnelSecret string `json:"TunnelSecret"`
-		TunnelID     string `json:"TunnelID"`
+	var cred argoCred
+	if json.Unmarshal([]byte(v), &cred) != nil ||
+		cred.AccountTag == "" || cred.TunnelSecret == "" ||
+		!validUUID(cred.TunnelID) {
+		return argoCred{}, true, false
 	}
-	return json.Unmarshal([]byte(v), &cred) == nil &&
-		cred.AccountTag != "" && cred.TunnelSecret != "" && cred.TunnelID != ""
+	return cred, true, true
+}
+
+func validArgoAuthValue(v string) bool {
+	_, _, ok := parseArgoAuth(v)
+	return ok
 }
 
 // cfgValidValue is the per-key validity rule for layer
@@ -557,7 +578,7 @@ func cfgValidValue(key, v string) bool {
 		if !strings.HasPrefix(s, "/") {
 			s = "/" + s
 		}
-		return validSubPath(strings.TrimSuffix(s, "/"))
+		return validSubPath(strings.TrimRight(s, "/"))
 	case "tunnel_protocol":
 		return strings.EqualFold(v, "http2") || strings.EqualFold(v, "quic")
 	case "chat_id":
@@ -798,7 +819,7 @@ func (e *engine) subPrefixCfg() string {
 		if !strings.HasPrefix(v, "/") {
 			v = "/" + v
 		}
-		v = strings.TrimSuffix(v, "/")
+		v = strings.TrimRight(v, "/")
 		if validSubPath(v) && !e.reservedSubPath(v) {
 			return v
 		}
@@ -1107,7 +1128,7 @@ func cgroupAncestors(root, dir string) []string {
 }
 
 func readCgroupInt(path string) (int64, bool) {
-	raw, err := os.ReadFile(path)
+	raw, err := readFileCapped(path, 4096)
 	if err != nil {
 		return 0, false
 	}
@@ -1396,7 +1417,7 @@ func loadCountryCache() (cc string, fresh bool) {
 	if !found {
 		return "", false
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readFileCapped(path, stateFileCap)
 	if err != nil {
 		return "", false
 	}
@@ -1487,11 +1508,25 @@ func (e *engine) waitCountryDelay(d time.Duration) bool {
 // republishes. Publishing happens outside the lock.
 func (e *engine) settleCountry(cc string) {
 	e.mu.Lock()
+	gen := e.countryGen
+	e.mu.Unlock()
+	e.settleCountryGen(cc, gen)
+}
+
+// settleCountryGen records a result for one re-arm
+// generation. A stale generation (a lookup that was in
+// flight when the owner cleared the prefix and re-armed the
+// gate) may still update the country value, but must not
+// close the fresh gate: that was the lost wakeup -- the
+// re-armed wait settled on the old lookup's outcome, or
+// never settled at all when the old loop exited early.
+func (e *engine) settleCountryGen(cc string, gen int64) {
+	e.mu.Lock()
 	changed := cc != "" && e.country != cc
 	if cc != "" {
 		e.country = cc
 	}
-	wasPending := !e.countrySettled
+	wasPending := !e.countrySettled && gen == e.countryGen
 	if wasPending {
 		e.countrySettled = true
 		if e.countryDone != nil {
@@ -1519,10 +1554,35 @@ func (e *engine) resolveCountry() {
 		e.countryRunning = false
 		e.mu.Unlock()
 	}()
-	e.resolveCountryOnce()
+	// If the gate was re-armed while a round was in flight,
+	// that round's settle no longer closes it and the spawn
+	// from restartCountryResolve was turned away by the
+	// single-flight guard: loop here until the current
+	// generation settles (or the engine stops), so the
+	// wakeup is never lost. Every once() exit path either
+	// settles its generation, observes quit, or returns on a
+	// filled prefix (the next round then settles from cache),
+	// so this cannot spin.
+	for {
+		e.mu.Lock()
+		gen := e.countryGen
+		e.mu.Unlock()
+		e.resolveCountryOnce(gen)
+		e.mu.Lock()
+		settled := e.countrySettled
+		e.mu.Unlock()
+		if settled {
+			return
+		}
+		select {
+		case <-e.quit:
+			return
+		default:
+		}
+	}
 }
 
-func (e *engine) resolveCountryOnce() {
+func (e *engine) resolveCountryOnce(gen int64) {
 	e.mu.Lock()
 	if e.countryDone == nil {
 		e.countryDone = make(chan struct{})
@@ -1539,7 +1599,7 @@ func (e *engine) resolveCountryOnce() {
 	// re-runs resolution (see applySettings).
 	if e.cfg("prefix") != "" {
 		cc, _ := loadCountryCache()
-		e.settleCountry(cc)
+		e.settleCountryGen(cc, gen)
 		return
 	}
 	endpoints := e.rotateEndpoints(countryEndpoints(envGet))
@@ -1548,7 +1608,7 @@ func (e *engine) resolveCountryOnce() {
 		// subscription nor TG waits on the network after a
 		// restart. Fresh: no lookup at all. Stale: refresh
 		// in the background below.
-		e.settleCountry(cc)
+		e.settleCountryGen(cc, gen)
 		if fresh || len(endpoints) == 0 {
 			return
 		}
@@ -1562,7 +1622,7 @@ func (e *engine) resolveCountryOnce() {
 			}
 			if got := e.fetchCountry(client, endpoints); got != "" {
 				saveCountryCache(got)
-				e.settleCountry(got)
+				e.settleCountryGen(got, gen)
 				return
 			}
 			select {
@@ -1573,7 +1633,7 @@ func (e *engine) resolveCountryOnce() {
 		}
 	}
 	if len(endpoints) == 0 {
-		e.settleCountry("")
+		e.settleCountryGen("", gen)
 		return
 	}
 	// Variant jitter before the first knock, quit-interruptible
@@ -1586,14 +1646,14 @@ func (e *engine) resolveCountryOnce() {
 	for {
 		if cc := e.fetchCountry(client, endpoints); cc != "" {
 			saveCountryCache(cc)
-			e.settleCountry(cc)
+			e.settleCountryGen(cc, gen)
 			return
 		}
 		now := time.Now()
 		if !now.Before(deadline) {
 			// Bounded wait over: publish without a prefix,
 			// keep retrying slowly in the background.
-			e.settleCountry("")
+			e.settleCountryGen("", gen)
 			for {
 				select {
 				case <-e.quit:
@@ -1605,7 +1665,7 @@ func (e *engine) resolveCountryOnce() {
 				}
 				if cc := e.fetchCountry(client, endpoints); cc != "" {
 					saveCountryCache(cc)
-					e.settleCountry(cc)
+					e.settleCountryGen(cc, gen)
 					return
 				}
 			}
@@ -1670,6 +1730,7 @@ func (e *engine) restartCountryResolve() {
 		return
 	}
 	e.countrySettled = false
+	e.countryGen++
 	e.countryDone = make(chan struct{})
 	e.countryDeadline = time.Now().Add(countryWaitBound)
 	e.mu.Unlock()
@@ -1814,8 +1875,10 @@ func tgChunks(text string) []string {
 			if j := strings.LastIndex(line, "</pre>"); j > i {
 				head, body, tail := line[:i], line[i+5:j], line[j+6:]
 				if head != "" {
-					add(head)
-					flush()
+					// Head/tail can themselves exceed the limit;
+					// chunk them instead of emitting an
+					// over-limit piece the API rejects.
+					chunks = append(chunks, tgChunks(head)...)
 				}
 				runes := []rune(body)
 				for len(runes) > 0 {
@@ -1827,7 +1890,7 @@ func tgChunks(text string) []string {
 					runes = runes[n:]
 				}
 				if tail != "" {
-					add(tail)
+					chunks = append(chunks, tgChunks(tail)...)
 				}
 				continue
 			}
@@ -1835,13 +1898,21 @@ func tgChunks(text string) []string {
 		runes := []rune(line)
 		for len(runes) > tgChunkLimit {
 			n := tgChunkLimit
-			// Do not cut inside a tag or entity.
-			if lt := strings.LastIndex(string(runes[:n]), "<"); lt > n-64 &&
-				!strings.Contains(string(runes[lt:n]), ">") {
-				n = lt
-			} else if amp := strings.LastIndex(string(runes[:n]), "&"); amp > n-16 &&
-				!strings.Contains(string(runes[amp:n]), ";") {
-				n = amp
+			// Do not cut inside a tag or entity. LastIndex
+			// returns a BYTE offset; using it as a rune index
+			// panicked (slice out of range) on multibyte text
+			// before the cut point, so convert explicitly.
+			window := string(runes[:n])
+			if lt := strings.LastIndex(window, "<"); lt >= 0 &&
+				!strings.Contains(window[lt:], ">") {
+				if ri := len([]rune(window[:lt])); ri > n-64 && ri > 0 {
+					n = ri
+				}
+			} else if amp := strings.LastIndex(window, "&"); amp >= 0 &&
+				!strings.Contains(window[amp:], ";") {
+				if ri := len([]rune(window[:amp])); ri > n-16 && ri > 0 {
+					n = ri
+				}
 			}
 			chunks = append(chunks, string(runes[:n]))
 			runes = runes[n:]
@@ -2018,9 +2089,21 @@ func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string)
 	e.tgSending = true
 	e.mu.Unlock()
 
-	text := tgReadyText(s, links)
 	spawn("notice-send", func() {
-		err := e.tgSend(text)
+		// A panic building or sending the notice must not
+		// wedge tgSending=true forever (the spawn guard
+		// recovers, but every later notice would queue as
+		// pending behind a sender that no longer exists).
+		// It is treated as a transient delivery failure.
+		err := func() (err error) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					recordDiagLine(fmt.Sprintf("recovered panic in notice send: %v", rec))
+					err = &tgError{msg: "send failed"}
+				}
+			}()
+			return e.tgSend(tgReadyText(s, links))
+		}()
 		var te *tgError
 		permanent := err != nil && errors.As(err, &te) && te.permanent
 		e.mu.Lock()
@@ -2061,12 +2144,18 @@ func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string)
 			logf("%s: notice delivery failed", currentLogPrefix())
 			recordConsoleDiag("notice delivery permanent failure: " + te.msg)
 		}
-		if pending && err == nil {
+		if pending && (err == nil || permanent) {
+			// Permanent failure used to swallow the pending
+			// request whole: it may carry newer content or a
+			// forced test send, neither of which the failed
+			// key suppresses. Re-evaluate it now; identical
+			// content still short-circuits on the key.
 			e.tgNotifyReady(pendingForce)
 		}
-		// On failure the retry timer above re-evaluates the
-		// latest snapshot; an immediate pending re-send would
-		// hammer the API at network RTT speed.
+		// On transient failure the retry timer above
+		// re-evaluates the latest snapshot; an immediate
+		// pending re-send would hammer the API at network
+		// RTT speed.
 	})
 	return true, ""
 }
@@ -2794,7 +2883,7 @@ func validateSettings(s, old settings, e *engine) string {
 		if !strings.HasPrefix(v, "/") {
 			v = "/" + v
 		}
-		v = strings.TrimSuffix(v, "/")
+		v = strings.TrimRight(v, "/")
 		if !validSubPath(v) || e.reservedSubPath(v) {
 			return "订阅路径格式不对或与保留路径冲突"
 		}
@@ -2929,11 +3018,23 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 	e.lifecycleMu.Lock()
 	defer e.lifecycleMu.Unlock()
 	defer func() {
+		// A panic mid-apply is a failed apply, never "ok":
+		// the console polls this status and a false ok sends
+		// the owner away believing the new settings live.
+		rec := recover()
 		e.mu.Lock()
 		if e.applySeq == seq && e.applyStatus == "applying" {
-			e.applyStatus, e.applyMsg = "ok", ""
+			if rec != nil {
+				e.applyStatus = "failed"
+				e.applyMsg = "保存已落盘但生效时出错，请重启后检查配置。"
+			} else {
+				e.applyStatus, e.applyMsg = "ok", ""
+			}
 		}
 		e.mu.Unlock()
+		if rec != nil {
+			panic(rec)
+		}
 	}()
 	// Snapshot the published direct endpoint so a failed core
 	// rebuild rolls it back too, not just the saved settings.
