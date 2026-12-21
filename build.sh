@@ -246,25 +246,35 @@ EOF
 # file-face tell, a missing one breaks the disguise.
 echo "== export surface (expect 130 names + 2 version nodes)"
 python3 - "$OUT" <<'EOF2'
-import re, shutil, subprocess, sys
+import re, struct, sys
 src = open("loader/loader.c").read()
 want = set(re.findall(r"^JPEG_STUB_\w+\((\w+)", src, re.M))
 want |= {"jpeg_start", "jpeg_stop", "jpeg_status", "jpeg_std_error",
          "jpeg_aritab", "jpeg_natural_order", "jpeg_std_message_table"}
-readelf = shutil.which("readelf")
-if not readelf:
-    sys.exit("build.sh: readelf missing, cannot verify export surface")
-out = subprocess.run([readelf, "--dyn-syms", "-W", sys.argv[1]],
-                     capture_output=True, text=True)
-if out.returncode != 0:
-    sys.exit("build.sh: readelf failed on %s" % sys.argv[1])
+# Parse .dynsym directly (ELF64, either endian): readelf
+# output shape varies with the linking toolchain, ELF does not.
+data = open(sys.argv[1], "rb").read()
+if data[:4] != b"\x7fELF" or data[4] != 2:
+    sys.exit("build.sh: %s is not ELF64" % sys.argv[1])
+en = "<" if data[5] == 1 else ">"
+shoff, = struct.unpack_from(en + "Q", data, 0x28)
+shentsize, shnum, shstrndx = struct.unpack_from(en + "HHH", data, 0x3A)
+secs = [struct.unpack_from(en + "IIQQQQIIQQ", data, shoff + i * shentsize)
+        for i in range(shnum)]
+def sec_name(sec):
+    start = secs[shstrndx][4] + sec[0]
+    return data[start:data.index(b"\0", start)].decode()
 got = set()
-for line in out.stdout.splitlines():
-    parts = line.split()
-    # Num Value Size Type Bind Vis Ndx Name
-    if len(parts) >= 8 and parts[6] not in ("UND", "Ndx") and parts[0].endswith(":"):
-        got.add(parts[7].split("@")[0])
-got.discard("")
+for sec in secs:
+    if sec_name(sec) != ".dynsym":
+        continue
+    strsec = secs[sec[6]]
+    for off in range(sec[4], sec[4] + sec[5], sec[9] or 24):
+        st_name, st_shndx = struct.unpack_from(en + "IxxH", data, off)
+        if st_shndx == 0 or st_name == 0:
+            continue
+        start = strsec[4] + st_name
+        got.add(data[start:data.index(b"\0", start)].decode())
 versions = {"LIBJPEG_8.0", "LIBJPEGTURBO_8.0"}
 if got != want | versions:
     sys.exit("build.sh: export surface drift extra=%s missing=%s"
