@@ -1341,25 +1341,37 @@ func cpuQuotaAt(procCgroup, sysRoot string) float64 {
 }
 
 // memBudgetFor tiers the Go soft limit + GC target by panel
-// size. At or below 160MB survival wins: soft limit 3/4 of
-// the cap and GCPercent 50 keep RSS off the OOM edge. Above
-// 160MB that same squeeze is pure performance loss -- a
-// 256MB panel got a 192MB soft limit (96MB when the cap was
-// unreadable and the 128MB floor was assumed), RSS sat on
-// the limit and GC spun constantly, stealing the little CPU
-// QUIC encryption needs. Larger panels therefore keep only
-// a fixed 32MB of headroom for non-heap memory (stacks,
-// code, loader, buffers) and restore the runtime-default
-// GCPercent 100.
+// size. The old uniform squeeze (soft limit 3/4 of cap,
+// GCPercent 50) put a 256MB panel on a 192MB soft limit --
+// 96MB when the cap was unreadable and the 128MB floor was
+// assumed -- so RSS sat on the limit and GC spun constantly,
+// stealing the little CPU QUIC encryption needs. Measured
+// on device (2026-12-22): unrestricted, this process peaks
+// at ~110MB RSS full-speed and ~90MB running video, so a
+// soft limit is a burst ceiling above the natural peak, not
+// a target it fills. Headroom therefore only needs to cover
+// non-heap memory (stacks, code, loader, buffers): cap/8,
+// clamped to [18,32]MB. That gives 128MB -> 110MB soft with
+// an 18MB margin to the hard cap, and 256MB -> 224MB.
+// GCPercent restores the runtime default 100 at 128MB and
+// up; below that the natural peak exceeds the cap, survival
+// wins, and GC stays at 50.
 func memBudgetFor(limitMB int) (softMB, gcPercent int) {
-	if limitMB > 160 {
-		return limitMB - 32, 100
+	headroom := limitMB / 8
+	if headroom < 18 {
+		headroom = 18
 	}
-	softMB = limitMB * 3 / 4
+	if headroom > 32 {
+		headroom = 32
+	}
+	softMB = limitMB - headroom
 	if softMB < 16 {
 		// A nonsense tiny cap must not become a zero soft
 		// limit: the runtime GCs nearly continuously at 0.
 		softMB = 16
+	}
+	if limitMB >= 128 {
+		return softMB, 100
 	}
 	return softMB, 50
 }

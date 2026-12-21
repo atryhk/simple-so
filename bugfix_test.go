@@ -3054,19 +3054,24 @@ func TestSettleCountryGenNilEngine(t *testing.T) {
 
 // ---------- 2026121933 batch ----------
 
-// Memory budget tiers: <=160MB stays frugal (3/4 soft,
-// GC 50), >160MB keeps only 32MB headroom and restores
-// GC 100. Regression for the 256MB panel squeezed to a
-// 192MB (or floor-assumed 96MB) soft limit, GC spinning
-// on the limit and starving QUIC encryption.
+// Memory budget tiers: headroom cap/8 clamped [18,32]MB,
+// GC 100 from 128MB up, GC 50 below. Regression for the
+// 256MB panel squeezed to a 192MB (or floor-assumed 96MB)
+// soft limit, GC spinning on the limit and starving QUIC
+// encryption; and for the 128MB tier, where device
+// measurement (peak ~110MB RSS unrestricted, ~90MB video)
+// shows a 110MB soft ceiling + GC 100 is safe with an
+// 18MB margin instead of sticking at 96MB/GC50.
 func TestMemBudgetTiers(t *testing.T) {
 	for _, tc := range []struct{ limit, soft, gc int }{
 		{16, 16, 50}, // tiny-cap floor, never a zero soft limit
-		{64, 48, 50},
-		{128, 96, 50},
-		{160, 120, 50},
-		{161, 129, 100},
-		{192, 160, 100},
+		{64, 46, 50},
+		{96, 78, 50},
+		{127, 109, 50},
+		{128, 110, 100},
+		{160, 140, 100},
+		{161, 141, 100},
+		{192, 168, 100},
 		{256, 224, 100},
 		{512, 480, 100},
 		{1024, 992, 100},
@@ -3076,6 +3081,15 @@ func TestMemBudgetTiers(t *testing.T) {
 			t.Fatalf("memBudgetFor(%d) = %dMB/gc%d, want %dMB/gc%d",
 				tc.limit, soft, gc, tc.soft, tc.gc)
 		}
+	}
+	// Soft limit must never shrink as the panel grows.
+	prev := 0
+	for limit := 16; limit <= 1024; limit++ {
+		soft, _ := memBudgetFor(limit)
+		if soft < prev {
+			t.Fatalf("memBudgetFor(%d) soft %d < previous %d", limit, soft, prev)
+		}
+		prev = soft
 	}
 	// End to end: an explicit 256MB allocation must land
 	// on the 224MB soft limit in the runtime, not 192MB.
