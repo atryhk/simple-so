@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -3048,5 +3049,108 @@ func TestStateMACGenCoveredAndStripRejected(t *testing.T) {
 func TestSettleCountryGenNilEngine(t *testing.T) {
 	var e *engine
 	e.settleCountryGen("HK", 1) // must not panic
-	e.publishNodes()             // must not panic
+	e.publishNodes()            // must not panic
+}
+
+// ---------- 2026121933 batch ----------
+
+// Memory budget tiers: <=160MB stays frugal (3/4 soft,
+// GC 50), >160MB keeps only 32MB headroom and restores
+// GC 100. Regression for the 256MB panel squeezed to a
+// 192MB (or floor-assumed 96MB) soft limit, GC spinning
+// on the limit and starving QUIC encryption.
+func TestMemBudgetTiers(t *testing.T) {
+	for _, tc := range []struct{ limit, soft, gc int }{
+		{16, 16, 50}, // tiny-cap floor, never a zero soft limit
+		{64, 48, 50},
+		{128, 96, 50},
+		{160, 120, 50},
+		{161, 129, 100},
+		{192, 160, 100},
+		{256, 224, 100},
+		{512, 480, 100},
+		{1024, 992, 100},
+	} {
+		soft, gc := memBudgetFor(tc.limit)
+		if soft != tc.soft || gc != tc.gc {
+			t.Fatalf("memBudgetFor(%d) = %dMB/gc%d, want %dMB/gc%d",
+				tc.limit, soft, gc, tc.soft, tc.gc)
+		}
+	}
+	// End to end: an explicit 256MB allocation must land
+	// on the 224MB soft limit in the runtime, not 192MB.
+	t.Setenv("MEM_LIMIT_MB", "256")
+	defer debug.SetMemoryLimit(1 << 62)
+	defer debug.SetGCPercent(100)
+	limit, note := applyMemoryBudget()
+	if limit != 256 || note != "" {
+		t.Fatalf("applyMemoryBudget = %d/%q, want 256/no note", limit, note)
+	}
+	if got := debug.SetMemoryLimit(-1) >> 20; got != 224 {
+		t.Fatalf("runtime soft limit = %dMB, want 224MB", got)
+	}
+}
+
+// /proc/meminfo probing: panel-scale MemTotal is a usable
+// cap (container view / small host); host-scale totals are
+// the shared machine and must be ignored, not budgeted.
+func TestMeminfoLimitMB(t *testing.T) {
+	for _, tc := range []struct {
+		content string
+		want    int
+	}{
+		{"MemTotal:       262144 kB\nMemFree: 1 kB\n", 256},
+		{"MemTotal:      1048576 kB\n", 1024},
+		{"MemTotal:      1049600 kB\n", 0}, // just over panel scale
+		{"MemTotal:      8189764 kB\n", 0}, // host-scale, ignore
+		{"MemTotal:      67108864 kB\n", 0},
+		{"MemFree:       262144 kB\n", 0},
+		{"MemTotal:       bogus kB\n", 0},
+		{"", 0},
+	} {
+		if got := meminfoLimitMB(tc.content); got != tc.want {
+			t.Fatalf("meminfoLimitMB(%q) = %d, want %d", tc.content, got, tc.want)
+		}
+	}
+}
+
+// Cgroup soft cap fallback: memory.high / soft_limit count
+// only when no hard cap exists anywhere; a hard cap always
+// wins over a lower soft cap.
+func TestCgroupSoftLimitFallback(t *testing.T) {
+	root := t.TempDir()
+	mk := func(rel, content string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	proc := "0::/docker/panel\n"
+	mk("memory.max", "max")
+	mk("memory.high", "max")
+	mk("docker/panel/memory.max", "max")
+	mk("docker/panel/memory.high", "268435456") // 256MB soft only
+	if got := cgroupLimitMBAt(proc, root); got != 256 {
+		t.Fatalf("soft-only limit = %d, want 256", got)
+	}
+	mk("docker/panel/memory.max", "134217728") // 128MB hard
+	mk("docker/panel/memory.high", "67108864") // 64MB soft, must not shrink
+	if got := cgroupLimitMBAt(proc, root); got != 128 {
+		t.Fatalf("hard+soft limit = %d, want 128 (hard wins)", got)
+	}
+	// v1 soft_limit_in_bytes, no hard limit file.
+	root1 := t.TempDir()
+	p := filepath.Join(root1, "memory/docker/panel/memory.soft_limit_in_bytes")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("536870912"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := cgroupLimitMBAt("5:memory:/docker/panel\n", root1); got != 512 {
+		t.Fatalf("v1 soft-only limit = %d, want 512", got)
+	}
 }

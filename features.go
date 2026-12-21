@@ -1253,6 +1253,26 @@ func cgroupLimitMBAt(procCgroup, sysRoot string) int {
 		consider(readCgroupInt(sysRoot + "/memory/memory.limit_in_bytes"))
 	}
 	if best == 0 {
+		// No hard cap anywhere: a soft cap (v2 memory.high,
+		// v1 memory.soft_limit_in_bytes) is still a real
+		// allocation signal -- budgeting to it beats guessing
+		// the 128MB floor on a larger panel. Only consulted
+		// when no hard cap exists, so a high set below a real
+		// max never shrinks the budget.
+		if dir, ok := paths[""]; ok {
+			for _, anc := range cgroupAncestors(sysRoot, dir) {
+				consider(readCgroupInt(anc + "/memory.high"))
+			}
+		}
+		if dir, ok := paths["memory"]; ok {
+			for _, anc := range cgroupAncestors(sysRoot+"/memory", dir) {
+				consider(readCgroupInt(anc + "/memory.soft_limit_in_bytes"))
+			}
+		}
+		consider(readCgroupInt(sysRoot + "/memory.high"))
+		consider(readCgroupInt(sysRoot + "/memory/memory.soft_limit_in_bytes"))
+	}
+	if best == 0 {
 		return 0
 	}
 	return int(best >> 20)
@@ -1320,27 +1340,101 @@ func cpuQuotaAt(procCgroup, sysRoot string) float64 {
 	return best
 }
 
+// memBudgetFor tiers the Go soft limit + GC target by panel
+// size. At or below 160MB survival wins: soft limit 3/4 of
+// the cap and GCPercent 50 keep RSS off the OOM edge. Above
+// 160MB that same squeeze is pure performance loss -- a
+// 256MB panel got a 192MB soft limit (96MB when the cap was
+// unreadable and the 128MB floor was assumed), RSS sat on
+// the limit and GC spun constantly, stealing the little CPU
+// QUIC encryption needs. Larger panels therefore keep only
+// a fixed 32MB of headroom for non-heap memory (stacks,
+// code, loader, buffers) and restore the runtime-default
+// GCPercent 100.
+func memBudgetFor(limitMB int) (softMB, gcPercent int) {
+	if limitMB > 160 {
+		return limitMB - 32, 100
+	}
+	softMB = limitMB * 3 / 4
+	if softMB < 16 {
+		// A nonsense tiny cap must not become a zero soft
+		// limit: the runtime GCs nearly continuously at 0.
+		softMB = 16
+	}
+	return softMB, 50
+}
+
+// meminfoLimitMB parses /proc/meminfo content for a usable
+// memory cap. MemTotal only counts when it is panel-scale
+// (<=1024MB): then it is either a container view of the
+// allocation (lxcfs-style) or a genuinely small host, and
+// either way it bounds this process. A host-scale total is
+// the shared machine behind the panel, not our allocation,
+// and trusting it would budget gigabytes into a 256MB
+// cgroup -- ignored, and the caller falls through loudly.
+func meminfoLimitMB(content string) int {
+	for _, line := range strings.Split(content, "\n") {
+		rest, ok := strings.CutPrefix(line, "MemTotal:")
+		if !ok {
+			continue
+		}
+		f := strings.Fields(rest)
+		if len(f) == 0 {
+			return 0
+		}
+		kb, err := strconv.ParseInt(f[0], 10, 64)
+		if err != nil || kb <= 0 {
+			return 0
+		}
+		mb := int(kb >> 10)
+		if mb <= 0 || mb > 1024 {
+			return 0
+		}
+		return mb
+	}
+	return 0
+}
+
 // applyMemoryBudget sets the Go memory limit from the real
-// cgroup limit. Returns the limit used and a console note
-// when it had to guess: an unreadable limit degrades loudly
-// (console + diag), never silently.
+// allocation, probing in order: explicit MEM_LIMIT_MB,
+// cgroup hard/soft cap, panel-reported SERVER_MEMORY, then
+// a panel-scale /proc/meminfo total. Returns the limit used
+// and a console note when it had to guess: an unreadable
+// limit degrades loudly (console + diag), never silently,
+// and the 128MB floor stays the last resort. The applied
+// tier is always recorded in the console diag ring so the
+// budget in force is checkable on the device.
 func applyMemoryBudget() (int, string) {
 	limit := cgroupLimitMB()
 	note := ""
+	source := "cgroup"
 	if v := envInt("MEM_LIMIT_MB", 0); v > 0 {
 		limit = v
+		source = "env"
 	} else if limit <= 0 {
 		if n, err := strconv.Atoi(strings.TrimSpace(envGet("SERVER_MEMORY"))); err == nil && n > 0 {
 			limit = n
+			source = "panel"
 			note = "内存上限未从系统读到，已按面板上报的 " + strconv.Itoa(n) + " MB 做预算。"
+		} else if raw, err := readFileCapped("/proc/meminfo", 64<<10); err == nil {
+			if n := meminfoLimitMB(string(raw)); n > 0 {
+				limit = n
+				source = "meminfo"
+				note = "内存上限未从系统读到，已按系统报告的内存总量 " + strconv.Itoa(n) + " MB 做预算；不对可用 MEM_LIMIT_MB 指定。"
+			}
 		}
 	}
 	if limit <= 0 {
 		limit = 128 // unknown: assume the floor, stay frugal
+		source = "fallback"
 		note = "内存上限未探测到，已按 128 MB 保守预算；面板规格更大时性能会受限，可用 MEM_LIMIT_MB 指定。"
 	}
-	debug.SetMemoryLimit(int64(limit) * 3 / 4 << 20)
-	debug.SetGCPercent(50)
+	softMB, gcPercent := memBudgetFor(limit)
+	debug.SetMemoryLimit(int64(softMB) << 20)
+	debug.SetGCPercent(gcPercent)
+	recordConsoleDiag(fmt.Sprintf(
+		"memory budget limit=%dMB soft=%dMB gc=%d source=%s",
+		limit, softMB, gcPercent, source))
 	return limit, note
 }
 
