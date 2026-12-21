@@ -3316,3 +3316,63 @@ func TestManualMemLimitAndDisplay(t *testing.T) {
 		}
 	}
 }
+
+// Console tools: monitor card, file manager confined to the
+// working directory, owner terminal. Unauthenticated access
+// is gated by the mux before serveConsole (ordinary 404).
+func TestConsoleTools(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(outside, filepath.Join(dir, "escape"))
+	// Traversal and symlink escape are refused.
+	for _, p := range []string{"../secret.txt", "sub/../../secret.txt", "escape/secret.txt", "escape"} {
+		if full, _, err := resolveConsolePath(p); err == nil {
+			if _, err := os.Stat(full); err == nil && p != "escape" {
+				t.Fatalf("escape path %q resolved to %q", p, full)
+			}
+			if p == "escape" {
+				t.Fatalf("symlink dir escape resolved to %q", full)
+			}
+		}
+	}
+	// List + read + write round-trip inside the root.
+	full, rel, err := resolveConsolePath("a.txt")
+	if err != nil || rel != "a.txt" {
+		t.Fatalf("resolve a.txt = %q %q %v", full, rel, err)
+	}
+	if err := consoleFileWrite(full, "world"); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(full); string(raw) != "world" {
+		t.Fatalf("write round-trip = %q", raw)
+	}
+	if res, err := consoleFileList(dir, ""); err != nil || res["dir"] != true {
+		t.Fatalf("list = %v %v", res, err)
+	}
+	// Terminal runs, reports cwd and exit code.
+	term := runConsoleTerm("echo hi; exit 3", "")
+	if term["rc"] != 3 || !strings.Contains(term["out"].(string), "hi") {
+		t.Fatalf("terminal = %v", term)
+	}
+	// Monitor + page carry the three cards.
+	te := testEngine()
+	if _, ok := te.consoleState()["monitor"].(map[string]any); !ok {
+		t.Fatal("console state missing monitor")
+	}
+	page := te.consolePage()
+	for _, want := range []string{"监控", "文件", "终端", `id="flist"`, `id="termIn"`, `id="spark"`} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("console page missing %q", want)
+		}
+	}
+}

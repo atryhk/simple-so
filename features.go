@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -30,7 +32,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 // ===== merged from features.go =====
@@ -2873,6 +2877,404 @@ func finishLoginSpecs(specs []loginKeySpec, success bool) {
 	}
 }
 
+// ---------- console tools: monitor, files, terminal ----------
+// All behind the authenticated console mux (unauthenticated
+// requests never reach here: the mux answers the ordinary
+// 404 first). File access is confined to the working/state
+// directory; the terminal is the owner's own shell, by
+// request, with a timeout and bounded output.
+
+var (
+	monMu                     sync.Mutex
+	monPrevCPU                [2]uint64 // total, idle jiffies
+	monPrevNet                [2]uint64 // rx, tx bytes
+	monPrevAt                 time.Time
+	monCPU, monRxRate, monTxRate float64
+	termSem                   = make(chan struct{}, 2)
+)
+
+func procCPU() (total, idle uint64) {
+	raw, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0, 0
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, "cpu ") {
+			continue
+		}
+		for i, f := range strings.Fields(line)[1:] {
+			n, _ := strconv.ParseUint(f, 10, 64)
+			total += n
+			if i == 3 || i == 4 { // idle + iowait
+				idle += n
+			}
+		}
+		return total, idle
+	}
+	return 0, 0
+}
+
+func procNet() (rx, tx uint64) {
+	raw, err := os.ReadFile("/proc/net/dev")
+	if err != nil {
+		return 0, 0
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		name, rest, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(name) == "lo" {
+			continue
+		}
+		f := strings.Fields(rest)
+		if len(f) < 16 {
+			continue
+		}
+		r, _ := strconv.ParseUint(f[0], 10, 64)
+		t, _ := strconv.ParseUint(f[8], 10, 64)
+		rx, tx = rx+r, tx+t
+	}
+	return rx, tx
+}
+
+func (e *engine) monitorState() map[string]any {
+	now := time.Now()
+	ct, ci := procCPU()
+	rx, tx := procNet()
+	monMu.Lock()
+	if !monPrevAt.IsZero() {
+		if dt := now.Sub(monPrevAt).Seconds(); dt > 0.2 {
+			if ct > monPrevCPU[0] {
+				busy := float64((ct-monPrevCPU[0])-(ci-monPrevCPU[1])) / float64(ct-monPrevCPU[0])
+				monCPU = busy * 100
+			}
+			if rx >= monPrevNet[0] {
+				monRxRate = float64(rx-monPrevNet[0]) / dt
+			}
+			if tx >= monPrevNet[1] {
+				monTxRate = float64(tx-monPrevNet[1]) / dt
+			}
+		}
+	}
+	monPrevCPU, monPrevNet, monPrevAt = [2]uint64{ct, ci}, [2]uint64{rx, tx}, now
+	cpu, rxr, txr := monCPU, monRxRate, monTxRate
+	monMu.Unlock()
+	load := ""
+	if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
+		if f := strings.Fields(string(raw)); len(f) >= 3 {
+			load = strings.Join(f[:3], " ")
+		}
+	}
+	var diskUsed, diskTotal uint64
+	var st syscall.Statfs_t
+	if syscall.Statfs(consoleFileRoot(), &st) == nil && st.Blocks > 0 {
+		diskTotal = st.Blocks * uint64(st.Bsize)
+		diskUsed = diskTotal - st.Bavail*uint64(st.Bsize)
+	}
+	conns := 0
+	if e.connGov != nil {
+		e.connGov.mu.Lock()
+		conns = e.connGov.total
+		e.connGov.mu.Unlock()
+	}
+	return map[string]any{
+		"cpu_pct": int(cpu + 0.5), "load": load,
+		"rx_bps": int64(rxr), "tx_bps": int64(txr),
+		"rx_total": rx, "tx_total": tx,
+		"disk_used": diskUsed, "disk_total": diskTotal,
+		"conns": conns, "goroutines": runtime.NumGoroutine(),
+	}
+}
+
+func consoleFileRoot() string {
+	root, err := filepath.Abs(stateDir())
+	if err != nil {
+		root = "."
+	}
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	return root
+}
+
+// resolveConsolePath maps a console-supplied relative path
+// into the file root, refusing traversal and symlink escape:
+// the deepest existing ancestor is resolved and must stay
+// inside the root, the non-existing tail is appended after.
+func resolveConsolePath(rel string) (string, string, error) {
+	root := consoleFileRoot()
+	clean := filepath.Clean("/" + strings.TrimSpace(rel))
+	full := filepath.Join(root, clean)
+	anc, tail := full, ""
+	for {
+		if _, err := os.Lstat(anc); err == nil {
+			break
+		}
+		parent := filepath.Dir(anc)
+		if parent == anc {
+			return "", "", errors.New("路径不对")
+		}
+		tail = filepath.Join(filepath.Base(anc), tail)
+		anc = parent
+	}
+	real, err := filepath.EvalSymlinks(anc)
+	if err != nil {
+		return "", "", errors.New("路径不对")
+	}
+	if real != root && !strings.HasPrefix(real, root+string(filepath.Separator)) {
+		return "", "", errors.New("路径超出工作目录")
+	}
+	out := filepath.Join(real, tail)
+	relOut, err := filepath.Rel(root, out)
+	if err != nil || strings.HasPrefix(relOut, "..") {
+		return "", "", errors.New("路径超出工作目录")
+	}
+	if relOut == "." {
+		relOut = ""
+	}
+	return out, filepath.ToSlash(relOut), nil
+}
+
+const consoleFileCap = 512 << 10
+
+func consoleFileList(full, rel string) (map[string]any, error) {
+	entries, err := os.ReadDir(full)
+	if err != nil {
+		return nil, err
+	}
+	type item struct {
+		Name  string `json:"name"`
+		Dir   bool   `json:"dir"`
+		Size  int64  `json:"size"`
+		Mtime int64  `json:"mtime"`
+	}
+	items := []item{}
+	for _, en := range entries {
+		if len(items) >= 500 {
+			break
+		}
+		it := item{Name: en.Name(), Dir: en.IsDir()}
+		if info, err := en.Info(); err == nil {
+			it.Size, it.Mtime = info.Size(), info.ModTime().Unix()
+			it.Dir = info.IsDir()
+		}
+		items = append(items, it)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Dir != items[j].Dir {
+			return items[i].Dir
+		}
+		return items[i].Name < items[j].Name
+	})
+	parent := ""
+	if rel != "" {
+		parent = filepath.ToSlash(filepath.Dir(rel))
+		if parent == "." {
+			parent = ""
+		}
+	}
+	return map[string]any{"path": rel, "parent": parent, "dir": true, "items": items}, nil
+}
+
+func consoleFileWrite(full, content string) error {
+	if len(content) > consoleFileCap {
+		return errors.New("文件太大，最多 512KB")
+	}
+	perm := os.FileMode(0o644)
+	if info, err := os.Stat(full); err == nil {
+		if info.IsDir() {
+			return errors.New("这是目录，不能保存为文件")
+		}
+		perm = info.Mode().Perm()
+	}
+	dir := filepath.Dir(full)
+	var tmp string
+	var f *os.File
+	for attempt := 0; attempt < 8; attempt++ {
+		tmp = filepath.Join(dir, ".tmp-"+randomHex(6))
+		var err error
+		f, err = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			break
+		}
+		if attempt == 7 {
+			return err
+		}
+	}
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = os.Chmod(tmp, perm)
+	if err := os.Rename(tmp, full); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	cap int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := c.cap - c.buf.Len(); room > 0 {
+		if len(p) > room {
+			c.buf.Write(p[:room])
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func runConsoleTerm(cmd, cwd string) map[string]any {
+	select {
+	case termSem <- struct{}{}:
+		defer func() { <-termSem }()
+	default:
+		return map[string]any{"error": "终端忙，稍等一下"}
+	}
+	dir := consoleFileRoot()
+	if cwd != "" {
+		if info, err := os.Stat(cwd); err == nil && info.IsDir() {
+			dir = cwd
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	script := cmd + "\n__rc=$?; printf '\\n\\036CWD:%s:%s' \"$PWD\" \"$__rc\""
+	c := exec.CommandContext(ctx, "sh", "-c", script)
+	c.Dir = dir
+	c.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=" + consoleFileRoot(), "TERM=xterm", "LANG=C.UTF-8"}
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	c.Cancel = func() error {
+		if c.Process != nil {
+			return syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	c.WaitDelay = 2 * time.Second
+	out := &cappedBuffer{cap: 64 << 10}
+	c.Stdout, c.Stderr = out, out
+	err := c.Run()
+	text := out.buf.String()
+	rc, newCwd := 0, dir
+	if i := strings.LastIndex(text, "\x1eCWD:"); i >= 0 {
+		tail := text[i+5:]
+		text = strings.TrimSuffix(text[:i], "\n")
+		if j := strings.LastIndex(tail, ":"); j > 0 {
+			newCwd = tail[:j]
+			rc, _ = strconv.Atoi(strings.TrimSpace(tail[j+1:]))
+		}
+	} else if err != nil {
+		rc = -1
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		text += "\n[超时 20 秒，已终止]"
+		rc = -1
+	}
+	return map[string]any{"out": text, "cwd": newCwd, "rc": rc}
+}
+
+// serveConsoleTools handles the file/terminal APIs. Returns
+// false when the path is not one of them.
+func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp string, enc *json.Encoder) bool {
+	path := r.URL.Path
+	switch {
+	case path == cp+consoleAPIFiles && r.Method == http.MethodGet:
+		full, rel, err := resolveConsolePath(r.URL.Query().Get("path"))
+		if err != nil {
+			_ = enc.Encode(map[string]string{"error": err.Error()})
+			return true
+		}
+		info, err := os.Stat(full)
+		if err != nil {
+			_ = enc.Encode(map[string]string{"error": "不存在"})
+			return true
+		}
+		if info.IsDir() {
+			res, err := consoleFileList(full, rel)
+			if err != nil {
+				_ = enc.Encode(map[string]string{"error": "读目录失败"})
+				return true
+			}
+			_ = enc.Encode(res)
+			return true
+		}
+		if info.Size() > consoleFileCap {
+			_ = enc.Encode(map[string]string{"error": "文件太大，最多打开 512KB"})
+			return true
+		}
+		raw, err := os.ReadFile(full)
+		if err != nil || !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+			_ = enc.Encode(map[string]string{"error": "二进制文件，不能在线编辑"})
+			return true
+		}
+		_ = enc.Encode(map[string]any{"path": rel, "dir": false, "content": string(raw)})
+	case path == cp+consoleAPIFile && r.Method == http.MethodPost:
+		var body struct {
+			Op      string `json:"op"`
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, consoleFileCap+64<<10)).Decode(&body); err != nil {
+			_ = enc.Encode(map[string]string{"error": "请求格式不对"})
+			return true
+		}
+		full, rel, err := resolveConsolePath(body.Path)
+		if err != nil || rel == "" {
+			_ = enc.Encode(map[string]string{"error": "路径不对"})
+			return true
+		}
+		switch body.Op {
+		case "save":
+			if err := consoleFileWrite(full, body.Content); err != nil {
+				_ = enc.Encode(map[string]string{"error": err.Error()})
+				return true
+			}
+			_ = enc.Encode(map[string]string{"ok": "已保存 " + rel})
+		case "mkdir":
+			if err := os.Mkdir(full, 0o755); err != nil {
+				_ = enc.Encode(map[string]string{"error": "建目录失败（可能已存在）"})
+				return true
+			}
+			_ = enc.Encode(map[string]string{"ok": "已建目录 " + rel})
+		case "delete":
+			if err := os.Remove(full); err != nil {
+				_ = enc.Encode(map[string]string{"error": "删除失败（目录须为空）"})
+				return true
+			}
+			_ = enc.Encode(map[string]string{"ok": "已删除 " + rel})
+		default:
+			_ = enc.Encode(map[string]string{"error": "操作不对"})
+		}
+	case path == cp+consoleAPITerm && r.Method == http.MethodPost:
+		var body struct {
+			Cmd string `json:"cmd"`
+			Cwd string `json:"cwd"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil || strings.TrimSpace(body.Cmd) == "" {
+			_ = enc.Encode(map[string]string{"error": "命令为空"})
+			return true
+		}
+		_ = enc.Encode(runConsoleTerm(body.Cmd, body.Cwd))
+	default:
+		return false
+	}
+	return true
+}
+
 const consoleCSS = `*{box-sizing:border-box}body{margin:0;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;background:#f7f7f5;color:#222}
 .wrap{max-width:560px;margin:0 auto;padding:16px 14px 84px}h1{font-size:17px;margin:2px 0}.sub{font-size:12px;color:#888;margin-bottom:14px}
 .card{background:#fff;border:1px solid #e5e5e0;border-radius:12px;padding:14px;margin-bottom:12px}
@@ -2887,7 +3289,16 @@ input{width:100%;font:inherit;font-size:14px;padding:10px;border:1px solid #ddd;
 .bar{position:fixed;left:0;right:0;bottom:0;padding:10px 14px;background:#fff;border-top:1px solid #e5e5e0}
 .bar .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:1fr 1fr;gap:10px}
 #msg{max-width:560px;margin:0 auto 8px;font-size:12px;color:#c0392b;display:none}
-select{font:inherit;font-size:14px;padding:8px;border:1px solid #ddd;border-radius:9px;background:#fff}`
+select{font:inherit;font-size:14px;padding:8px;border:1px solid #ddd;border-radius:9px;background:#fff}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.metric{background:#fafaf8;border:1px solid #eee;border-radius:10px;padding:10px 6px;text-align:center}
+.metric b{display:block;font-size:16px;font-weight:600}.metric span{font-size:11px;color:#999}
+#spark{width:100%;height:38px;display:block;margin-top:10px}
+.frow{display:flex;justify-content:space-between;align-items:center;padding:8px 2px;font-size:14px;cursor:pointer}.frow+.frow{border-top:1px solid #f0f0ec}
+.frow small{color:#aaa;font-size:11px}.crumb{font-size:12px;color:#888;word-break:break-all;margin-bottom:6px}
+textarea{width:100%;font-family:ui-monospace,monospace;font-size:12.5px;line-height:1.6;padding:10px;border:1px solid #ddd;border-radius:9px;min-height:220px;resize:vertical}
+.term{background:#222;color:#e8e8e3;border-radius:10px;padding:12px;font-family:ui-monospace,monospace;font-size:12px;line-height:1.65;white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:auto;min-height:90px}
+.trow{display:flex;gap:8px;margin-top:10px}.trow input{flex:1;font-family:ui-monospace,monospace}.trow button{padding:10px 16px}
+.mini{padding:7px 12px;font-size:13px}`
 
 func (e *engine) consolePage() string {
 	return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
@@ -2899,8 +3310,24 @@ func (e *engine) consolePage() string {
 <button onclick="copyText(state.sub_clash_direct,'Clash 订阅（直连）')">复制 Clash 订阅（直连）</button>
 <button onclick="copyText(state.sub_clash_tunnel,'Clash 订阅（隧道）')">复制 Clash 订阅（隧道）</button></div>
 <div class="hint" style="margin-bottom:12px">NekoBox 导入 HY2 带宽要用 Clash 订阅：把上面任一 Clash 订阅链接填进 NekoBox 的订阅地址更新，最大上行/下行才会填上；普通订阅和节点链接导入 HY2 带宽会被它丢掉。</div>
+<div class="card"><h2>监控</h2><div class="grid">
+<div class="metric"><b id="mCpu">-</b><span>CPU</span></div>
+<div class="metric"><b id="mMem">-</b><span>内存 MB</span></div>
+<div class="metric"><b id="mConn">-</b><span>连接</span></div>
+<div class="metric"><b id="mRx">-</b><span>下行</span></div>
+<div class="metric"><b id="mTx">-</b><span>上行</span></div>
+<div class="metric"><b id="mDisk">-</b><span>磁盘</span></div></div>
+<canvas id="spark"></canvas><div class="hint" id="mExtra">本地监控，不上报 · 每 5 秒刷新 · 曲线 CPU / 内存</div></div>
 <div class="card"><div class="hint" id="warn" style="color:#c0392b"></div><h2>节点</h2><div id="nodes"></div>
 <div class="row"><span>隧道域名</span><span class="badge" id="thost">-</span></div></div>
+<div class="card"><h2>文件</h2><div class="crumb" id="crumb">/</div><div id="flist"></div>
+<div id="editor" style="display:none"><label id="edName"></label><textarea id="edText" spellcheck="false"></textarea>
+<div class="btns" style="margin-top:10px"><button class="primary" onclick="saveFile()">保存文件</button><button onclick="closeEditor()">关闭</button></div></div>
+<div class="btns" style="margin-top:10px"><button class="mini" onclick="newFile()">新建文件</button><button class="mini" onclick="newDir()">新建目录</button></div>
+<div class="hint">工作目录内文件，文本可在线编辑（512KB 内）；点目录进入，点文件打开。</div></div>
+<div class="card"><h2>终端</h2><div class="term" id="termOut">就绪。命令在服务器上执行，单条最长 20 秒。</div>
+<div class="trow"><input id="termIn" placeholder="输入命令，回车执行" autocomplete="off"><button class="primary" onclick="runTerm()">执行</button></div>
+<div class="hint" id="termCwd"></div></div>
 <div class="card"><h2>常用设置</h2>
 <div class="row"><span>隧道</span><select id="tunnel_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
 <label>隧道端口 <code>ARGO_PORT</code></label><input id="argo_port" inputmode="numeric" placeholder="没填默认 8001">
@@ -2976,7 +3403,7 @@ document.getElementById('warn').textContent=(state.warnings||[]).join(' ');
 document.getElementById('argoHint').textContent='固定隧道时，后台源站填 http://localhost:'+state.argo_port_now+' 或 http://127.0.0.1:'+state.argo_port_now+' 都可以，端口和这里一致。';
 document.getElementById('log').textContent=(state.logs||[]).join('\n');
 F.forEach(k=>{if(state.values[k]!==undefined)document.getElementById(k).value=state.values[k]});
-S.forEach(k=>{document.getElementById(k).value=state.values[k]||''});}
+S.forEach(k=>{document.getElementById(k).value=state.values[k]||''});renderMonitor(state);}
 async function save(){const btn=document.getElementById('saveBtn');btn.disabled=true;btn.textContent='保存中…';msg('');
 const body={};F.forEach(k=>body[k]=document.getElementById(k).value.trim());S.forEach(k=>body[k]=document.getElementById(k).value);
 try{const r=await fetch(location.pathname+'/api/'+'sa'+'ve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});
@@ -2988,9 +3415,49 @@ async function act(a){msg('处理中…');try{const r=await fetch(location.pathn
 if(j.chat_id){document.getElementById('chat_id').value=j.chat_id;msg('Chat ID 已填入，记得保存')}else{msg(j.error||j.ok||'完成');if(a==='refresh')setTimeout(load,4000)}}
 catch(e){msg('请求失败')}}
 function memText(s){return '内存 RSS '+(s.mem_rss_mb||0)+' / 软上限 '+(s.mem_soft_mb||'-')+' / 上限 '+(s.mem_limit_mb||'-')+' MB（'+(s.mem_mode_label||'自动')+' · '+(s.mem_source_label||'')+' · GC '+(s.mem_gc||'-')+'）'}
-async function refreshMem(){try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)});if(!r.ok)return;const s=await r.json();const el=document.getElementById('memInfo');if(el)el.textContent='当前 '+memText(s)+'（每 5 秒刷新）'}catch(e){}}
+async function refreshMem(){try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)});if(!r.ok)return;const s=await r.json();const el=document.getElementById('memInfo');if(el)el.textContent='当前 '+memText(s)+'（每 5 秒刷新）';renderMonitor(s)}catch(e){}}
+let hist=[];function fmtRate(b){if(!b)return '0';if(b<1024)return b+' B/s';if(b<1048576)return (b/1024).toFixed(1)+' KB/s';return (b/1048576).toFixed(2)+' MB/s'}
+function fmtSize(b){if(!b)return '-';if(b<1073741824)return (b/1048576).toFixed(0)+' MB';return (b/1073741824).toFixed(1)+' GB'}
+function renderMonitor(s){const m=s.monitor;if(!m)return;document.getElementById('mCpu').textContent=m.cpu_pct+'%';
+document.getElementById('mMem').textContent=(s.mem_rss_mb||0)+'/'+(s.mem_limit_mb||'-');
+document.getElementById('mConn').textContent=m.conns;document.getElementById('mRx').textContent=fmtRate(m.rx_bps);
+document.getElementById('mTx').textContent=fmtRate(m.tx_bps);
+document.getElementById('mDisk').textContent=m.disk_total?Math.round(m.disk_used*100/m.disk_total)+'%':'-';
+document.getElementById('mExtra').textContent='负载 '+(m.load||'-')+' · 磁盘 '+fmtSize(m.disk_used)+' / '+fmtSize(m.disk_total)+' · 累计 ↓'+fmtSize(m.rx_total)+' ↑'+fmtSize(m.tx_total)+' · 本地监控不上报';
+hist.push([m.cpu_pct,s.mem_limit_mb?Math.min(100,(s.mem_rss_mb||0)*100/s.mem_limit_mb):0]);if(hist.length>60)hist.shift();drawSpark()}
+function drawSpark(){const c=document.getElementById('spark');if(!c||hist.length<2)return;const dpr=window.devicePixelRatio||1;
+c.width=c.clientWidth*dpr;c.height=38*dpr;const x=c.getContext('2d');x.scale(dpr,dpr);const W=c.clientWidth,H=38;
+[[0,'#222'],[1,'#1a9e54']].forEach(function(cfg){x.beginPath();x.strokeStyle=cfg[1];x.lineWidth=1.6;
+hist.forEach(function(p,i){const px=i*W/59,py=H-3-p[cfg[0]]*(H-6)/100;i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()})}
+let curDir='',curFile='';
+async function loadFiles(p){try{const r=await fetch(location.pathname+'/api/'+'fi'+'les?path='+encodeURIComponent(p||''));const j=await r.json();
+if(j.error){msg(j.error);return}if(!j.dir){curFile=j.path;document.getElementById('editor').style.display='block';
+document.getElementById('edName').textContent=j.path;document.getElementById('edText').value=j.content;return}
+curDir=j.path;document.getElementById('crumb').textContent='/'+curDir;
+let h='';if(curDir)h+='<div class="frow" onclick="loadFiles(\''+esc(j.parent).replace(/'/g,"\\'")+'\')"><span>↩ 上级</span></div>';
+h+=j.items.map(function(it){const full=(curDir?curDir+'/':'')+it.name;const q=esc(full).replace(/'/g,"\\'");
+return '<div class="frow" onclick="loadFiles(\''+q+'\')"><span>'+(it.dir?'▸ ':'')+esc(it.name)+'</span><small>'+(it.dir?'目录':fmtSize(it.size))+' <a href="#" onclick="event.stopPropagation();delFile(\''+q+'\');return false" style="color:#c0392b">删</a></small></div>'}).join('');
+document.getElementById('flist').innerHTML=h||'<div class="hint">空目录</div>'}catch(e){msg('文件列表获取失败')}}
+function closeEditor(){document.getElementById('editor').style.display='none';curFile=''}
+async function fileOp(op,path,content){const r=await fetch(location.pathname+'/api/'+'fi'+'le',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:op,path:path,content:content||''})});return await r.json()}
+async function saveFile(){if(!curFile)return;const j=await fileOp('save',curFile,document.getElementById('edText').value);msg(j.error||j.ok);if(!j.error)loadFiles(curDir)}
+async function newFile(){const n=prompt('新文件名');if(!n)return;const p=(curDir?curDir+'/':'')+n;const j=await fileOp('save',p,'');msg(j.error||j.ok);if(!j.error){loadFiles(curDir);loadFiles(p)}}
+async function newDir(){const n=prompt('新目录名');if(!n)return;const j=await fileOp('mkdir',(curDir?curDir+'/':'')+n);msg(j.error||j.ok);if(!j.error)loadFiles(curDir)}
+async function delFile(p){if(!confirm('删除 '+p+' ？'))return;const j=await fileOp('delete',p);msg(j.error||j.ok);if(!j.error){closeEditor();loadFiles(curDir)}}
+let termCwd='',termHist=[],termIdx=0;
+async function runTerm(){const inp=document.getElementById('termIn');const cmd=inp.value.trim();if(!cmd)return;
+termHist.push(cmd);termIdx=termHist.length;inp.value='';const out=document.getElementById('termOut');
+out.textContent+='\n$ '+cmd+'\n';out.scrollTop=out.scrollHeight;
+try{const r=await fetch(location.pathname+'/api/'+'te'+'rm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd,cwd:termCwd}),signal:AbortSignal.timeout(30000)});
+const j=await r.json();if(j.error){out.textContent+=j.error+'\n'}else{termCwd=j.cwd||termCwd;
+out.textContent+=(j.out?j.out+'\n':'')+(j.rc?'[退出码 '+j.rc+']\n':'');
+document.getElementById('termCwd').textContent='当前目录 '+termCwd}}catch(e){out.textContent+='请求失败\n'}
+out.scrollTop=out.scrollHeight}
+document.getElementById('termIn').addEventListener('keydown',function(e){if(e.key==='Enter')runTerm();
+else if(e.key==='ArrowUp'&&termIdx>0){termIdx--;this.value=termHist[termIdx]}
+else if(e.key==='ArrowDown'&&termIdx<termHist.length){termIdx++;this.value=termHist[termIdx]||''}});
 setInterval(refreshMem,5000);
-load();
+load();loadFiles('');
 </script></body></html>`
 }
 
@@ -3139,6 +3606,7 @@ func (e *engine) consoleState() map[string]any {
 		"sub_clash_direct": clashSubURL(snap, false),
 		"sub_clash_tunnel": clashSubURL(snap, true),
 		"logs":             logTail(30), "health": health,
+		"monitor": e.monitorState(),
 	}
 }
 

@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121933"
+var buildVersion = "2026121934"
 
 // ---------- state ----------
 
@@ -426,6 +426,9 @@ var (
 	consoleAPIChatID  = strings.Join([]string{"/api/", "cha", "tid"}, "")
 	consoleAPITGTest  = strings.Join([]string{"/api/", "tg", "test"}, "")
 	consoleAPIRestart = strings.Join([]string{"/api/", "res", "tart"}, "")
+	consoleAPIFiles   = strings.Join([]string{"/api/", "fi", "les"}, "")
+	consoleAPIFile    = strings.Join([]string{"/api/", "fi", "le"}, "")
+	consoleAPITerm    = strings.Join([]string{"/api/", "te", "rm"}, "")
 )
 var (
 	envTunnelToken   = strings.Join([]string{"TUN", "NEL", "_TO", "KEN"}, "")
@@ -3754,7 +3757,9 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		}
 		_ = enc.Encode(map[string]string{"ok": "测试通知已排发"})
 	default:
-		e.notFound(w)
+		if !e.serveConsoleTools(w, r, cp, enc) {
+			e.notFound(w)
+		}
 	}
 }
 
