@@ -256,7 +256,7 @@ func TestPreferredListMulti(t *testing.T) {
 		}
 	}
 	y := e.clashFrom(e.snapshot())
-	if n := strings.Count(y, "\n  - name:"); n != 8 {
+	if n := strings.Count(y, "type: vless") + strings.Count(y, "type: hysteria2") + strings.Count(y, "type: vmess") + strings.Count(y, "type: trojan"); n != 8 {
 		t.Fatalf("clash proxies = %d, want 8:\n%s", n, y)
 	}
 	// Validation points at the bad entry and caps the count.
