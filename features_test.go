@@ -720,7 +720,7 @@ func TestClashSubscription(t *testing.T) {
 			t.Fatalf("clash yaml missing %q:\n%s", want, y)
 		}
 	}
-	if n := strings.Count(y, "\n    type: "); n != 5 {
+	if n := strings.Count(y, "type: vless") + strings.Count(y, "type: hysteria2") + strings.Count(y, "type: vmess") + strings.Count(y, "type: trojan"); n != 5 {
 		t.Fatalf("clash yaml must carry 5 proxies, got %d:\n%s", n, y)
 	}
 	// WS paths carry the same early-data suffix as the links.
@@ -731,7 +731,7 @@ func TestClashSubscription(t *testing.T) {
 	// cheap structural guard against broken indentation.
 	for _, ln := range strings.Split(strings.TrimRight(y, "\n"), "\n") {
 		trim := strings.TrimLeft(ln, " -")
-		if trim == "" || (!strings.Contains(trim, ":") && trim != "MATCH,Proxy" && !strings.HasPrefix(trim, "\"")) {
+		if trim == "" || (!strings.Contains(trim, ":") && trim != "MATCH,Proxy" && trim != "DIRECT" && !strings.HasPrefix(trim, "\"")) {
 			t.Fatalf("suspicious yaml line %q in:\n%s", ln, y)
 		}
 	}
