@@ -2488,6 +2488,8 @@ func (e *engine) consolePage() string {
 <div class="hint">Argo 节点入口，可填域名、IP 或域名:端口；端口任意 1-65535，不填端口默认 443。多条入口用逗号分隔（最多 8 条），每条生成一组 Argo 节点。</div>
 <label>订阅路径</label><input id="sub_path" placeholder="没填用默认">
 <div class="row" style="margin-top:10px"><span>重启隧道</span><button style="padding:7px 14px" onclick="act('refresh')">重启</button></div>
+<div class="row"><span>强制重启服务器</span><button id="restartBtn" style="padding:7px 14px" onclick="forceRestart(this)">强制重启</button></div>
+<div class="hint">整个进程退出由面板重新拉起，会顺带拉最新版；点一次变确认、5 秒内再点一次才执行。</div>
 <div class="row"><span>TG 通知</span><select id="tg_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
 <label>TG 机器人 <code>BOT_TOKEN</code></label><input id="bot_token" type="password" placeholder="没填用默认机器人">
 <label>TG 接收 <code>CHAT_ID</code></label><input id="chat_id" placeholder="没填用默认">
@@ -2547,6 +2549,7 @@ try{const r=await fetch(location.pathname+'/api/'+'sa'+'ve',{method:'POST',heade
 const j=await r.json();if(!r.ok||j.error){msg(j.error||'保存失败')}else{btn.textContent='已保存，生效中…';await pollApply(j.apply_seq);btn.textContent='保存并生效';load()}}
 catch(e){msg('保存请求失败，配置未改动')}btn.disabled=false;if(btn.textContent==='保存中…')btn.textContent='保存并生效';}
 async function pollApply(seq){for(let i=0;i<40;i++){await new Promise(r=>setTimeout(r,1500));try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)});if(!r.ok)continue;const s=await r.json();if(s.apply_seq!==seq)continue;if(s.apply_status==='ok'){msg('已保存并生效 ✓');return}if(s.apply_status==='failed'){msg(s.apply_msg||'生效失败，已回滚');return}}catch(e){}}msg('已保存，生效结果请刷新状态确认')}
+let restartArm=0;function forceRestart(b){const now=Date.now();if(now-restartArm>5000){restartArm=now;b.textContent='再点一次确认重启';setTimeout(()=>{if(Date.now()-restartArm>=5000)b.textContent='强制重启'},5100);return}restartArm=0;b.disabled=true;b.textContent='重启中…';act('restart')}
 async function act(a){msg('处理中…');try{const r=await fetch(location.pathname+'/api/'+a,{method:'POST',signal:AbortSignal.timeout(15000)});const j=await r.json();
 if(j.chat_id){document.getElementById('chat_id').value=j.chat_id;msg('Chat ID 已填入，记得保存')}else{msg(j.error||j.ok||'完成');if(a==='refresh')setTimeout(load,4000)}}
 catch(e){msg('请求失败')}}

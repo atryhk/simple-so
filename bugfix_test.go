@@ -2439,3 +2439,44 @@ func TestTunnelMetricsReregisterAcrossRounds(t *testing.T) {
 		v3.NewMetrics(prometheus.DefaultRegisterer)
 	}
 }
+
+// Console force-restart (king request): authenticated POST
+// answers first, then exits the host process for panel
+// relaunch; unauthenticated gets the ordinary 404 and no exit.
+func TestConsoleForceRestart(t *testing.T) {
+	e := testEngine()
+	h := e.handler()
+	exited := make(chan int, 1)
+	old := processExit
+	processExit = func(code int) { exited <- code }
+	defer func() { processExit = old }()
+	req := httptest.NewRequest("POST", consoleBase+"/api/restart", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 404 {
+		t.Fatalf("unauth restart -> %d, want 404", rec.Code)
+	}
+	select {
+	case c := <-exited:
+		t.Fatalf("unauth restart exited %d", c)
+	case <-time.After(100 * time.Millisecond):
+	}
+	req = httptest.NewRequest("POST", consoleBase+"/api/restart", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: newSession()})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), "正在重启") {
+		t.Fatalf("auth restart body: %s", rec.Body)
+	}
+	select {
+	case c := <-exited:
+		if c == 0 {
+			t.Fatal("restart exit code 0 reads as clean stop to panels")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("auth restart never exited")
+	}
+	if page := e.consolePage(); !strings.Contains(page, "强制重启服务器") || !strings.Contains(page, "再点一次确认重启") {
+		t.Fatal("console page missing force-restart double-confirm button")
+	}
+}

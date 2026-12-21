@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121928"
+var buildVersion = "2026121929"
 
 // ---------- state ----------
 
@@ -394,6 +394,7 @@ var (
 	consoleAPIRefresh = strings.Join([]string{"/api/", "ref", "resh"}, "")
 	consoleAPIChatID  = strings.Join([]string{"/api/", "cha", "tid"}, "")
 	consoleAPITGTest  = strings.Join([]string{"/api/", "tg", "test"}, "")
+	consoleAPIRestart = strings.Join([]string{"/api/", "res", "tart"}, "")
 )
 var (
 	envTunnelToken   = strings.Join([]string{"TUN", "NEL", "_TO", "KEN"}, "")
@@ -3343,6 +3344,23 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		e.mu.Unlock()
 		_ = enc.Encode(map[string]any{"ok": "已保存，正在生效", "apply_seq": seq})
 		spawn("settings-apply", func() { e.applySettings(old, next, seq) })
+	case path == cp+consoleAPIRestart && r.Method == http.MethodPost:
+		// Owner-requested full restart: answer first, then exit
+		// the whole host process so the panel relaunches it
+		// (fresh pull, fresh registry, fresh everything). The
+		// console is already authenticated at this point; the
+		// UI double-click confirm is the only guard, by owner
+		// request. Non-zero exit reads as a crash to panels
+		// that only auto-restart on abnormal exit.
+		_ = enc.Encode(map[string]string{"ok": "正在重启，稍等半分钟刷新"})
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		spawn("owner-restart", func() {
+			time.Sleep(800 * time.Millisecond)
+			logf("site: restarting at owner request")
+			processExit(1)
+		})
 	case path == cp+consoleAPIRefresh && r.Method == http.MethodPost:
 		e.restartTunnelManual()
 		_ = enc.Encode(map[string]string{"ok": "隧道重启中，稍后刷新状态看注册节点"})
@@ -6165,6 +6183,9 @@ func statusJSONFor(e *engine) string {
 // TG notices never fire from the bare form unless explicitly
 // allowed, so a local trial run cannot message the owner.
 var bareBinary bool
+
+// processExit is a seam for tests; production exits the host.
+var processExit = os.Exit
 
 func main() {
 	bareBinary = true
