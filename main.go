@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121937"
+var buildVersion = "2026121938"
 
 // ---------- state ----------
 
@@ -6589,20 +6589,29 @@ func (e *engine) clashFromParams(p nodeParams) string {
 	return b.String()
 }
 
-// clashSubURL is the console copy target for the Clash
-// subscription: direct (panel port) or tunnel entrance, empty
-// while that entrance is not publishable yet.
-func clashSubURL(s publishSnapshot, tunnel bool) string {
+// subURL is the console copy target for the subscription:
+// the full link (direct panel host:port or tunnel entrance),
+// never the base64 payload itself — clients import by URL and
+// refresh from it. Empty while that entrance is not publishable.
+func subURL(s publishSnapshot, tunnel bool) string {
 	if tunnel {
 		if s.tunnelHost == "" || !s.tunnelUp {
 			return ""
 		}
-		return "https://" + s.tunnelHost + s.subPath + "?format=clash"
+		return "https://" + s.tunnelHost + s.subPath
 	}
 	if !s.nodeReady {
 		return ""
 	}
-	return "http://" + hostPort(s.nodeHost, s.publishPort) + s.subPath + "?format=clash"
+	return "http://" + hostPort(s.nodeHost, s.publishPort) + s.subPath
+}
+
+// clashSubURL is subURL with the Clash format selector.
+func clashSubURL(s publishSnapshot, tunnel bool) string {
+	if u := subURL(s, tunnel); u != "" {
+		return u + "?format=clash"
+	}
+	return ""
 }
 
 // notesPath is the owner-notes file for this deployment:

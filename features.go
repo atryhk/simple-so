@@ -3628,7 +3628,8 @@ func (e *engine) consolePage() string {
 <button data-page="log" onclick="showPage('log',this)">日志</button>
 </nav></aside><main class="wrap">
 <section class="page on" id="page-dash">
-<div class="btns" style="margin-bottom:10px"><button class="primary" onclick="copyText(state.sub,'订阅')">复制订阅</button>
+<div class="btns" style="margin-bottom:10px"><button class="primary" onclick="copyText(state.sub_direct,'订阅链接（直连）')">复制订阅（直连）</button>
+<button onclick="copyText(state.sub_tunnel,'订阅链接（隧道）')">复制订阅（隧道）</button>
 <button onclick="copyText(state.nodes,'全部节点')">复制全部节点</button>
 <button onclick="copyText(state.sub_clash_direct,'Clash 订阅（直连）')">复制 Clash 订阅（直连）</button>
 <button onclick="copyText(state.sub_clash_tunnel,'Clash 订阅（隧道）')">复制 Clash 订阅（隧道）</button></div>
@@ -3950,7 +3951,8 @@ func (e *engine) consoleState() map[string]any {
 		"pass_source": passSource, "country": snap.country, "warnings": warnings,
 		"prefix_note":   prefixNote,
 		"argo_port_now": e.currentArgoPort(), "values": vals,
-		"sub": subscriptionFrom(links), "nodes": strings.Join(links, "\n"),
+		"sub_direct": subURL(snap, false), "sub_tunnel": subURL(snap, true),
+		"nodes": strings.Join(links, "\n"),
 		"sub_clash_direct": clashSubURL(snap, false),
 		"sub_clash_tunnel": clashSubURL(snap, true),
 		"logs":             logTail(30), "health": health,

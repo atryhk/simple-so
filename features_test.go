@@ -775,8 +775,15 @@ func TestClashEndpointFormat(t *testing.T) {
 	if _, _, bogus := get("/zhkarc?format=bogus"); bogus != plain {
 		t.Fatal("unknown format must fall back to the default subscription")
 	}
-	// Console copy targets: both entrances, clash format.
+	// Console copy targets: full subscription URLs (never the
+	// base64 payload), both entrances; clash adds the selector.
 	snap := e.snapshot()
+	if got := subURL(snap, false); !strings.HasPrefix(got, "http://203.0.113.7:") || !strings.HasSuffix(got, snap.subPath) || strings.Contains(got, "?") {
+		t.Fatalf("direct sub url wrong: %q", got)
+	}
+	if got := subURL(snap, true); !strings.HasPrefix(got, "https://") || !strings.HasSuffix(got, snap.subPath) {
+		t.Fatalf("tunnel sub url wrong: %q", got)
+	}
 	if got := clashSubURL(snap, false); !strings.HasSuffix(got, "?format=clash") || !strings.HasPrefix(got, "http://203.0.113.7:") {
 		t.Fatalf("direct clash url wrong: %q", got)
 	}
@@ -787,5 +794,8 @@ func TestClashEndpointFormat(t *testing.T) {
 	down.tunnelUp = false
 	if got := clashSubURL(down, true); got != "" {
 		t.Fatalf("tunnel down must give empty clash url, got %q", got)
+	}
+	if got := subURL(down, true); got != "" {
+		t.Fatalf("tunnel down must give empty sub url, got %q", got)
 	}
 }
