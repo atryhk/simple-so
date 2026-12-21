@@ -1979,7 +1979,7 @@ func TestValidateChangedOnlyAndJSONAuth(t *testing.T) {
 	}
 	// Pretty-printed JSON credentials are legitimate.
 	next = old
-	next.ArgoAuth = "{\n  \"AccountTag\": \"a\",\n  \"TunnelSecret\": \"s\",\n  \"TunnelID\": \"i\"\n}"
+	next.ArgoAuth = "{\n  \"AccountTag\": \"a\",\n  \"TunnelSecret\": \"s\",\n  \"TunnelID\": \"11111111-2222-4333-8444-555555555555\"\n}"
 	next.DNS = "8.8.8.8"
 	if msg := validateSettings(next, old, e); msg != "" {
 		t.Fatalf("JSON auth with spaces rejected: %s", msg)
@@ -2849,8 +2849,9 @@ func TestSubPathTrailingSlashes(t *testing.T) {
 }
 
 func TestCountryStaleSettleDoesNotCloseFreshGate(t *testing.T) {
-	e := &engine{countryDone: make(chan struct{}), countryGen: 2,
-		quit: make(chan struct{})}
+	e := testEngine()
+	e.countryDone = make(chan struct{})
+	e.countryGen = 2
 	e.settleCountryGen("HK", 1) // stale generation
 	if e.countrySettled {
 		t.Fatal("stale settle closed the re-armed gate")
