@@ -312,7 +312,11 @@ for i in range(count):
     start = strtab + st_name
     got.add(data[start:data.index(b"\0", start)].decode())
 versions = {"LIBJPEG_8.0", "LIBJPEGTURBO_8.0"}
-if got != want | versions:
+print("export gate: dynsym count=%d defined=%d tags=%s"
+      % (count, len(got), sorted(tags)))
+# Version nodes are dynsym entries under GNU ld but not
+# under lld; either form is the same export surface.
+if not (want <= got <= want | versions):
     sys.exit("build.sh: export surface drift extra=%s missing=%s"
              % (sorted(got - want - versions), sorted(want | versions - got)))
 print("export surface ok (%d names + %d version nodes)" % (len(want), len(versions)))
