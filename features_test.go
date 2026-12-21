@@ -703,12 +703,13 @@ func TestClashSubscription(t *testing.T) {
 	e.earlyData = true
 	y := e.clashFrom(e.snapshot())
 	for _, want := range []string{
-		"proxies:\n",
+		"mode: rule\nproxies:\n", "proxy-groups:\n", "type: select",
+		"rules:\n  - MATCH,Proxy\n",
 		`name: "REALITY"`, "type: vless", "flow: xtls-rprx-vision",
 		"reality-opts:", `public-key: "pubkey"`, `short-id: "abcd1234"`,
 		`servername: "www.iij.ad.jp"`, `client-fingerprint: "chrome"`,
 		`name: "Hysteria2"`, "type: hysteria2", "skip-cert-verify: true",
-		"up: 50", "down: 100",
+		`up: "50 Mbps"`, `down: "100 Mbps"`,
 		`name: "Argo-VMess"`, "type: vmess", "alterId: 0", "cipher: auto",
 		`name: "Argo-VLESS"`, `name: "Argo-Trojan"`, "type: trojan",
 		`server: "198.51.100.9"`, "port: 55014",
@@ -719,7 +720,7 @@ func TestClashSubscription(t *testing.T) {
 			t.Fatalf("clash yaml missing %q:\n%s", want, y)
 		}
 	}
-	if n := strings.Count(y, "\n  - name:"); n != 5 {
+	if n := strings.Count(y, "\n    type: "); n != 5 {
 		t.Fatalf("clash yaml must carry 5 proxies, got %d:\n%s", n, y)
 	}
 	// WS paths carry the same early-data suffix as the links.
@@ -730,7 +731,7 @@ func TestClashSubscription(t *testing.T) {
 	// cheap structural guard against broken indentation.
 	for _, ln := range strings.Split(strings.TrimRight(y, "\n"), "\n") {
 		trim := strings.TrimLeft(ln, " -")
-		if trim == "" || !strings.Contains(trim, ":") {
+		if trim == "" || (!strings.Contains(trim, ":") && trim != "MATCH,Proxy" && !strings.HasPrefix(trim, "\"")) {
 			t.Fatalf("suspicious yaml line %q in:\n%s", ln, y)
 		}
 	}
@@ -742,7 +743,7 @@ func TestClashHY2BandwidthOmit(t *testing.T) {
 	e := testEngine()
 	e.saved.HY2Down = "0"
 	y := e.clashFrom(e.snapshot())
-	if !strings.Contains(y, "up: 50") || strings.Contains(y, "down:") {
+	if !strings.Contains(y, `up: "50 Mbps"`) || strings.Contains(y, "down:") {
 		t.Fatalf("down=0 must omit only down:\n%s", y)
 	}
 	e.saved.HY2Up = "0"
@@ -765,7 +766,7 @@ func TestClashEndpointFormat(t *testing.T) {
 		return rec.Code, rec.Header().Get("Content-Type"), rec.Body.String()
 	}
 	code, ct, body := get("/zhkarc?format=clash")
-	if code != 200 || !strings.Contains(ct, "yaml") || !strings.HasPrefix(body, "proxies:\n") {
+	if code != 200 || !strings.Contains(ct, "yaml") || !strings.HasPrefix(body, "mode: rule\nproxies:\n") {
 		t.Fatalf("format=clash -> %d %q %.80q", code, ct, body)
 	}
 	_, _, plain := get("/zhkarc")

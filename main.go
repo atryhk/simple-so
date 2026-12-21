@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121938"
+var buildVersion = "2026121939"
 
 // ---------- state ----------
 
@@ -6474,8 +6474,18 @@ func (e *engine) clashFromParams(p nodeParams) string {
 	s := p.snap
 	st := e.st
 	var b strings.Builder
-	b.WriteString("proxies:\n")
+	// Full mihomo/Clash Meta profile, not a bare proxy-provider
+	// list: without proxy-groups+rules Clash Meta imports the
+	// nodes but has nothing selectable/routed. NekoBox's Clash
+	// parser reads only proxies: and ignores the rest.
+	b.WriteString("mode: rule\nproxies:\n")
+	var names []string
 	proxy := func(lines ...string) {
+		if len(lines) > 0 && strings.HasPrefix(lines[0], "name: ") {
+			if n, err := strconv.Unquote(strings.TrimPrefix(lines[0], "name: ")); err == nil {
+				names = append(names, n)
+			}
+		}
 		for i, ln := range lines {
 			if i == 0 {
 				b.WriteString("  - " + ln + "\n")
@@ -6524,10 +6534,10 @@ func (e *engine) clashFromParams(p nodeParams) string {
 		// the link params. A side that is off (0) is omitted,
 		// which importers read as BBR for that side.
 		if p.hy2Up > 0 {
-			hy2 = append(hy2, fmt.Sprintf("up: %d", p.hy2Up))
+			hy2 = append(hy2, fmt.Sprintf("up: %q", fmt.Sprintf("%d Mbps", p.hy2Up)))
 		}
 		if p.hy2Down > 0 {
-			hy2 = append(hy2, fmt.Sprintf("down: %d", p.hy2Down))
+			hy2 = append(hy2, fmt.Sprintf("down: %q", fmt.Sprintf("%d Mbps", p.hy2Down)))
 		}
 		if p.hy2Pin != "" {
 			hy2 = append(hy2, "fingerprint: "+yamlStr(p.hy2Pin))
@@ -6585,6 +6595,13 @@ func (e *engine) clashFromParams(p nodeParams) string {
 			}
 			proxy(append(trojan, wsOpts(e.wsPath(2), host)...)...)
 		}
+	}
+	if len(names) > 0 {
+		b.WriteString("proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n")
+		for _, n := range names {
+			b.WriteString("      - " + yamlStr(n) + "\n")
+		}
+		b.WriteString("      - DIRECT\nrules:\n  - MATCH,Proxy\n")
 	}
 	return b.String()
 }

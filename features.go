@@ -3219,7 +3219,7 @@ func runShell(cmd, cwd string, timeout time.Duration, sem chan struct{}) map[str
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
 	default:
-		return map[string]any{"error": "终端忙，稍等一下"}
+		return map[string]any{"error": "终端忙，稍等一下", "out": "忙，稍等一下", "rc": -1, "cwd": cwd}
 	}
 	dir := consoleFileRoot()
 	if cwd != "" {
@@ -3350,12 +3350,19 @@ func cronDue(expr string, t time.Time) bool {
 	if len(f) != 5 {
 		return false
 	}
+	dom := cronFieldMatch(f[2], t.Day(), 1, 31)
+	dow := cronFieldMatch(f[4], int(t.Weekday()), 0, 7) ||
+		(t.Weekday() == time.Sunday && cronFieldMatch(f[4], 7, 0, 7))
+	// Standard cron: when both day fields are restricted,
+	// either matching fires; otherwise both must match.
+	dayOK := dom && dow
+	if f[2] != "*" && f[4] != "*" {
+		dayOK = dom || dow
+	}
 	return cronFieldMatch(f[0], t.Minute(), 0, 59) &&
 		cronFieldMatch(f[1], t.Hour(), 0, 23) &&
-		cronFieldMatch(f[2], t.Day(), 1, 31) &&
-		cronFieldMatch(f[3], int(t.Month()), 1, 12) &&
-		(cronFieldMatch(f[4], int(t.Weekday()), 0, 7) ||
-			(t.Weekday() == time.Sunday && cronFieldMatch(f[4], 7, 0, 7)))
+		dayOK &&
+		cronFieldMatch(f[3], int(t.Month()), 1, 12)
 }
 
 func (e *engine) cronJobs() []cronJob {
@@ -3642,7 +3649,7 @@ func (e *engine) consolePage() string {
 <div class="metric"><b id="mRx">-</b><span>下行</span></div>
 <div class="metric"><b id="mTx">-</b><span>上行</span></div>
 <div class="metric"><b id="mDisk">-</b><span>磁盘</span></div></div>
-<canvas id="spark"></canvas><div class="hint" id="mExtra">本地监控，不上报 · 每 5 秒刷新 · 曲线 CPU / 内存（服务端保存，刷新续上）</div></div>
+<canvas id="spark"></canvas><div class="hint" id="mExtra">本地监控，不上报（CPU/磁盘为宿主机口径）· 每 5 秒刷新 · 曲线 CPU / 内存（服务端保存，刷新续上）</div></div>
 <div class="card"><div class="hint" id="warn" style="color:#c0392b"></div><h2>节点</h2><div id="nodes"></div>
 <div class="row"><span>隧道域名</span><span class="badge" id="thost">-</span></div></div>
 </section><section class="page" id="page-files"><div class="card"><h2>文件管理</h2><div class="crumb" id="crumb">/</div><div id="flist"></div>
