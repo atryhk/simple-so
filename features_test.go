@@ -1518,3 +1518,37 @@ func TestEnvNearMissDiag(t *testing.T) {
 		t.Fatal("edit distance bounds wrong")
 	}
 }
+
+// 1962: binary frame stream -- decoded JPEG cache, newest
+// frame wakeup, console stream client + fps readout.
+func TestBrowserStream1962(t *testing.T) {
+	browserState.mu.Lock()
+	oldFrame, oldJPEG, oldSeq := browserState.frame, browserState.frameJPEG, browserState.frameSeq
+	browserState.frame, browserState.frameJPEG, browserState.frameSeq = "", nil, 20
+	browserState.mu.Unlock()
+	defer func() {
+		browserState.mu.Lock()
+		browserState.frame, browserState.frameJPEG, browserState.frameSeq = oldFrame, oldJPEG, oldSeq
+		browserState.mu.Unlock()
+	}()
+	if _, _, changed := waitFrameJPEG(20, 50*time.Millisecond); changed {
+		t.Fatal("waitFrameJPEG reported change on timeout")
+	}
+	raw := []byte{0xff, 0xd8, 0xff, 0xe0, 1, 2, 3}
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		browserState.mu.Lock()
+		browserState.setFrameLocked(base64.StdEncoding.EncodeToString(raw))
+		browserState.mu.Unlock()
+	}()
+	jpeg, seq, changed := waitFrameJPEG(20, 5*time.Second)
+	if !changed || seq != 21 || !bytes.Equal(jpeg, raw) {
+		t.Fatalf("jpeg=%v seq=%d changed=%v", jpeg, seq, changed)
+	}
+	page := (&engine{}).consolePage()
+	for _, want := range []string{"bwStream", "op:'stream'", "bwFps", "createObjectURL", "bwPollLoop"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("console page missing %q", want)
+		}
+	}
+}

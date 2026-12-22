@@ -4343,11 +4343,12 @@ type browserMgr struct {
 	// frames on damage and we ack each one server-side, so
 	// the browser keeps running/rendering with no console
 	// open; shot just serves the newest frame.
-	frame    string
-	frameSeq uint64
-	frameAt  time.Time
-	frameCh  chan struct{} // closed+replaced on each new frame (long-poll wakeup)
-	lastURL  string
+	frame     string
+	frameJPEG []byte // decoded once server-side for the binary stream
+	frameSeq  uint64
+	frameAt   time.Time
+	frameCh   chan struct{} // closed+replaced on each new frame (long-poll wakeup)
+	lastURL   string
 }
 
 var browserState browserMgr
@@ -4356,6 +4357,9 @@ var browserState browserMgr
 // Caller holds browserState.mu.
 func (m *browserMgr) setFrameLocked(data string) {
 	m.frame, m.frameAt = data, time.Now()
+	if raw, err := base64.StdEncoding.DecodeString(data); err == nil {
+		m.frameJPEG = raw
+	}
 	m.frameSeq++
 	if m.frameCh != nil {
 		close(m.frameCh)
@@ -4391,6 +4395,39 @@ func waitFrame(seq uint64, timeout time.Duration) (frame string, newSeq uint64, 
 			return frame, newSeq, at, href, false
 		}
 	}
+}
+
+// waitFrameJPEG is waitFrame for the binary stream: newest
+// decoded JPEG newer than seq, changed=false on timeout.
+func waitFrameJPEG(seq uint64, timeout time.Duration) (jpeg []byte, newSeq uint64, changed bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		browserState.mu.Lock()
+		jpeg, newSeq = browserState.frameJPEG, browserState.frameSeq
+		if browserState.frameCh == nil {
+			browserState.frameCh = make(chan struct{})
+		}
+		ch := browserState.frameCh
+		browserState.mu.Unlock()
+		if newSeq != seq && len(jpeg) > 0 {
+			return jpeg, newSeq, true
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return jpeg, newSeq, false
+		}
+		select {
+		case <-ch:
+		case <-time.After(left):
+			return jpeg, newSeq, false
+		}
+	}
+}
+
+func (m *browserMgr) frameSeqSnapshot() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.frameSeq
 }
 
 func findBrowserIn(dirs []string) string {
@@ -5805,7 +5842,7 @@ func (m *browserMgr) stopLocked() {
 		go func() { _ = x.Wait() }()
 	}
 	m.cmd, m.xvfb, m.mode, m.scriptID, m.logTail = nil, nil, "", "", nil
-	m.frame, m.frameAt = "", time.Time{}
+	m.frame, m.frameJPEG, m.frameAt = "", nil, time.Time{}
 	m.frameSeq++
 	if m.frameCh != nil {
 		close(m.frameCh)
@@ -5895,12 +5932,14 @@ func browserOnEvent(cdp *cdpClient) func(string, json.RawMessage) {
 }
 
 // startScreencast: full viewport resolution, every damaged
-// frame (king 1957: 800px/q42 was suppressing the machine --
-// his servers have the memory/CPU, use them). Failure is
-// non-fatal: shot falls back to captureScreenshot.
+// frame. q60 (1962, king wants 60fps): q70 frames were
+// ~1/3 larger and bandwidth, not Chrome, is the fps ceiling
+// on a phone link -- smaller frames buy more fps than the
+// last bit of JPEG quality. Failure is non-fatal: shot
+// falls back to captureScreenshot.
 func startScreencast(cdp *cdpClient) {
 	_, _ = cdp.call("Page.startScreencast", map[string]any{
-		"format": "jpeg", "quality": 70,
+		"format": "jpeg", "quality": 60,
 		"maxWidth": browserW, "maxHeight": browserH, "everyNthFrame": 1})
 }
 
@@ -6227,7 +6266,11 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		args = append(args[:len(args)-1],
 			"--enable-gpu-rasterization", "--enable-zero-copy",
 			"--ignore-gpu-blocklist", "--enable-features=CanvasOopRasterization",
-			"--num-raster-threads=4", args[len(args)-1])
+			"--num-raster-threads=4",
+			// 1962: no vsync/BeginFrame cap on the screencast
+			// (Xvfb/headless fake vsync throttles damage frames).
+			"--disable-frame-rate-limit", "--disable-gpu-vsync",
+			args[len(args)-1])
 	} else {
 		// Compat: force compositor stages so captureScreenshot
 		// gets a real frame, not a black surface (1949).
@@ -6407,7 +6450,7 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 	return nil
 }
 
-func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
+func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc *json.Encoder) {
 	var body struct {
 		Op     string  `json:"op"`
 		Mode   string  `json:"mode"`
@@ -6608,6 +6651,52 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 	}
 	var err error
 	switch body.Op {
+	case "stream":
+		// Binary push stream (1962, king wants 60fps): the
+		// old per-frame POST+base64 JSON cost one RTT plus
+		// 33% size per frame, sequentially -- fps was capped
+		// by link latency no matter how fast Chrome rendered.
+		// One long-lived response, length-prefixed raw JPEG,
+		// always the newest frame (slow viewer drops frames,
+		// never queues lag). 0-length = heartbeat.
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Accel-Buffering", "no")
+		fl, _ := w.(http.Flusher)
+		rc := http.NewResponseController(w)
+		seq := browserState.frameSeqSnapshot()
+		if seq > 0 {
+			seq-- // send the current frame at once, then push
+		}
+		var hdr [4]byte
+		for {
+			jpeg, newSeq, changed := waitFrameJPEG(seq, 15*time.Second)
+			seq = newSeq
+			browserState.mu.Lock()
+			running := browserState.cdp == cdp && browserState.runningLocked()
+			browserState.mu.Unlock()
+			if !running || r.Context().Err() != nil {
+				return
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			if !changed {
+				binary.BigEndian.PutUint32(hdr[:], 0)
+				if _, err := w.Write(hdr[:]); err != nil {
+					return
+				}
+			} else {
+				binary.BigEndian.PutUint32(hdr[:], uint32(len(jpeg)))
+				if _, err := w.Write(hdr[:]); err != nil {
+					return
+				}
+				if _, err := w.Write(jpeg); err != nil {
+					return
+				}
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+		}
 	case "shot":
 		// Fast path: newest screencast frame, no CDP round
 		// trips (old shot did bringToFront+capture+2 evals
@@ -6858,7 +6947,7 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 	case path == cp+consoleAPICron:
 		e.serveConsoleCron(w, r, enc)
 	case path == cp+consoleAPIBrowser && r.Method == http.MethodPost:
-		e.serveConsoleBrowser(r, enc)
+		e.serveConsoleBrowser(w, r, enc)
 	default:
 		return false
 	}
@@ -6971,7 +7060,7 @@ func (e *engine) consolePage() string {
 <div class="btns" style="margin-top:8px;grid-template-columns:1fr 1fr 1fr"><button class="mini" onclick="bwOp({op:'back'})">后退</button><button class="mini" onclick="bwOp({op:'reload'})">刷新页面</button><button class="mini primary" onclick="bwFull()">全屏</button></div>
 <div id="bwWrap"><img id="bwImg" onclick="bwClick(event)" draggable="false">
 <div id="bwBar"><button onclick="bwOp({op:'back'})">后退</button><button onclick="bwOp({op:'scroll',dy:-500})">上滑</button><button onclick="bwOp({op:'scroll',dy:500})">下滑</button><button onclick="bwOp({op:'reload'})">刷新</button><button onclick="bwFull()">退出全屏</button></div></div>
-<div class="hint">点画面就是点网页，手指在画面上滑就是滚网页；全屏后横屏看更爽。画面推帧刷新（有变化立刻到），关掉控制台浏览器也在后台继续跑。</div>
+<div class="hint" id="bwFps"></div><div class="hint">点画面就是点网页，手指在画面上滑就是滚网页；全屏后横屏看更爽。画面二进制推流刷新（有变化立刻到，帧率看画面下方），关掉控制台浏览器也在后台继续跑。</div>
 <div class="btns"><button class="mini" onclick="bwOp({op:'scroll',dy:-500})">上滑</button><button class="mini" onclick="bwOp({op:'scroll',dy:500})">下滑</button></div>
 <div class="trow"><input id="bwText" placeholder="输入文字发送到网页（粘贴也填这里）" autocomplete="off"><button class="primary" onclick="bwType()">发送</button></div>
 <div class="btns" style="margin-top:8px"><button class="mini" onclick="bwOp({op:'key',text:'Enter'})">回车</button><button class="mini" onclick="bwOp({op:'key',text:'Backspace'})">退格</button>
@@ -7173,10 +7262,23 @@ async function bwInstall(kind){const headful=kind==='headful';if(!confirm(headfu
 async function bwUninstall(){if(!confirm('删除已下载的浏览器本体（约 270MB）？浏览数据 cache-profile 不动。'))return;try{const j=await bwApi({op:'uninstall'});bwNote(j.error||'已删除')}catch(e){bwNote('删除请求失败，看上面状态行')}bwStatus()}
 async function bwStart(){const md=document.getElementById('bwMode').value;try{const j=await bwApi({op:'start',mode:md,force:document.getElementById('bwForce').checked});bwNote(j.error||('启动中（'+(md==='headful'?'有头':'无头')+'），进度看上面状态行'))}catch(e){bwNote('启动请求失败，看上面状态行')}bwStatus()}
 function bwResync(){const now=Date.now();if(now-bwSyncAt>3000){bwSyncAt=now;bwStatus()}}
-async function bwOp(body){if(body.op==='stop'){bwRunning=false;if(bwTimer){clearTimeout(bwTimer);bwTimer=null}bwNote('已停止')}try{const j=await bwApi(body);bwNote(j.error||j.ok||'');if(j.url)document.getElementById('bwUrl').value=j.url;if(body.op==='stop'||(j.error&&j.error.indexOf('没启动')>=0))bwStatus();else if(bwRunning){bwDelay=120;setTimeout(bwShot,150)}}catch(e){bwNote('浏览器操作失败：'+e.message);bwResync()}}
+async function bwOp(body){if(body.op==='stop'){bwRunning=false;if(bwAbort)bwAbort.abort();if(bwTimer){clearTimeout(bwTimer);bwTimer=null}bwNote('已停止')}try{const j=await bwApi(body);bwNote(j.error||j.ok||'');if(j.url)document.getElementById('bwUrl').value=j.url;if(body.op==='stop'||(j.error&&j.error.indexOf('没启动')>=0))bwStatus();else if(bwRunning&&!bwStreaming){bwDelay=120;setTimeout(bwShot,150)}}catch(e){bwNote('浏览器操作失败：'+e.message);bwResync()}}
 async function bwNav(){let u=document.getElementById('bwUrl').value.trim();if(!u)u='https://www.google.com/';if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u=(/^(localhost|127\.|192\.168\.|10\.)/.test(u)?'http://':'https://')+u;document.getElementById('bwUrl').value=u;bwNote('打开中 '+u+' …');await bwOp({op:'nav',url:u})}
-function bwLoop(){if(bwTimer||!bwRunning)return;const tick=async function(){bwTimer=null;if(!bwRunning)return;const t0=Date.now();const got=await bwShot();const dt=Date.now()-t0;bwDelay=document.hidden?2000:!document.getElementById('page-browser').classList.contains('on')?1000:got?0:dt<60?150:0;if(bwRunning)bwTimer=setTimeout(tick,bwDelay)};bwTimer=setTimeout(tick,0)}
-document.addEventListener('visibilitychange',function(){if(!document.hidden&&bwRunning){bwStatus()}});
+let bwAbort=null,bwStreaming=false,bwFpsN=0,bwFpsT=0,bwObjUrl=null,bwPending=null,bwDecoding=false;
+function bwShow(blob){bwPending=blob;if(bwDecoding)return;bwDecoding=true;const step=function(){const b=bwPending;bwPending=null;if(!b){bwDecoding=false;return}const img=document.getElementById('bwImg');const u=URL.createObjectURL(b);const old=bwObjUrl;bwObjUrl=u;img.onload=function(){if(old)URL.revokeObjectURL(old);bwFpsN++;const now=Date.now();if(now-bwFpsT>=1000){const el=document.getElementById('bwFps');if(el)el.textContent='画面约 '+Math.round(bwFpsN*1000/(now-bwFpsT))+' 帧/秒（静止页面不推帧，帧率低是正常的）';bwFpsN=0;bwFpsT=now}step()};img.onerror=function(){URL.revokeObjectURL(u);step()};img.src=u};step()}
+async function bwStream(){if(bwStreaming)return;bwStreaming=true;let fails=0;
+while(bwRunning&&fails<3){if(document.hidden||!document.getElementById('page-browser').classList.contains('on')){await new Promise(r=>setTimeout(r,800));continue}
+try{bwAbort=new AbortController();const r=await fetch(location.pathname+'/api/'+'bro'+'wser',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'stream'}),signal:bwAbort.signal});
+if(!r.ok||!r.body||(r.headers.get('content-type')||'').indexOf('octet-stream')<0)throw new Error('stream unavailable');
+fails=0;const rd=r.body.getReader();let buf=new Uint8Array(0);
+for(;;){const res=await rd.read();if(res.done)break;if(document.hidden||!document.getElementById('page-browser').classList.contains('on')){try{await rd.cancel()}catch(e){}break}const chunk=res.value;const nb=new Uint8Array(buf.length+chunk.length);nb.set(buf);nb.set(chunk,buf.length);buf=nb;
+for(;;){if(buf.length<4)break;const len=(buf[0]<<24)|(buf[1]<<16)|(buf[2]<<8)|buf[3];if(len<0||len>8388608)throw new Error('bad frame');if(buf.length<4+len)break;
+if(len>0)bwShow(new Blob([buf.slice(4,4+len)],{type:'image/jpeg'}));buf=buf.slice(4+len)}}
+}catch(e){if(!bwRunning)break;fails++;await new Promise(r=>setTimeout(r,600))}}
+bwStreaming=false;if(bwRunning&&fails>=3)bwPollLoop()}
+function bwPollLoop(){if(bwTimer||!bwRunning)return;const tick=async function(){bwTimer=null;if(!bwRunning)return;const t0=Date.now();const got=await bwShot();const dt=Date.now()-t0;bwDelay=document.hidden?2000:!document.getElementById('page-browser').classList.contains('on')?1000:got?0:dt<60?150:0;if(bwRunning)bwTimer=setTimeout(tick,bwDelay)};bwTimer=setTimeout(tick,0)}
+function bwLoop(){if(!bwRunning)return;if(window.ReadableStream&&window.fetch)bwStream();else bwPollLoop()}
+document.addEventListener('visibilitychange',function(){if(document.hidden){if(bwAbort)bwAbort.abort()}else if(bwRunning){bwStatus()}});
 window.addEventListener('pageshow',function(e){if(e.persisted){load()}});
 async function bwShot(){if(bwShotBusy||document.hidden||!document.getElementById('page-browser').classList.contains('on'))return false;bwShotBusy=true;let got=false;
 try{const j=await bwApi({op:'shot',seq:bwSeq<0?undefined:bwSeq});if(j.img){if(j.seq===undefined||j.seq!==bwSeq){bwSeq=j.seq;got=true;document.getElementById('bwImg').src='data:image/jpeg;base64,'+j.img}
