@@ -3787,9 +3787,10 @@ type browserMgr struct {
 	xvfb   *exec.Cmd
 	cdp    *cdpClient
 	mode   string
-	dlBusy bool
-	dlPct  int
-	dlMsg  string
+	dlBusy   bool
+	starting bool // dlBusy held by a start (lib-fill + launch), not a download
+	dlPct    int
+	dlMsg    string
 }
 
 var browserState browserMgr
@@ -3938,6 +3939,34 @@ func dirSizeMB(root string) int {
 func (m *browserMgr) setDl(pct int, msg string) {
 	m.mu.Lock()
 	m.dlPct, m.dlMsg = pct, msg
+	m.mu.Unlock()
+}
+
+// claimBusy atomically takes the one browser busy slot shared
+// by install/start/uninstall: a second click while a download,
+// lib-fill or launch is running is refused instead of racing
+// ensureBrowserLibs/installPkgs against itself. starting marks
+// a start-held slot so stop/wipe can refuse (they may still run
+// during a plain download). Returns false when already busy.
+func (m *browserMgr) claimBusy(starting bool, msg string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.dlBusy {
+		return false
+	}
+	m.dlBusy, m.starting, m.dlPct, m.dlMsg = true, starting, 0, msg
+	return true
+}
+
+// finishBusy releases the busy slot. A non-empty msg replaces
+// the progress line (error text / started); empty keeps the
+// last setDl message (install's ready line).
+func (m *browserMgr) finishBusy(msg string) {
+	m.mu.Lock()
+	m.dlBusy, m.starting, m.dlPct = false, false, 0
+	if msg != "" {
+		m.dlMsg = msg
+	}
 	m.mu.Unlock()
 }
 
@@ -4708,47 +4737,71 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		_ = enc.Encode(status())
 		return
 	case "start":
-		if err := e.browserStart(body.Mode, body.Force); err != nil {
-			_ = enc.Encode(map[string]string{"error": err.Error()})
+		// Async like install: lib-fill can take minutes, far
+		// past the console fetch timeout. Claim the busy slot,
+		// answer at once, progress rides the status line the
+		// console already polls while dl_busy.
+		if !browserState.claimBusy(true, "启动中（缺系统库会自动补齐）…") {
+			_ = enc.Encode(map[string]string{"error": "正在下载/补库/启动，别重复点"})
 			return
 		}
-		// Remember the chosen mode (never auto-started on boot).
-		e.mu.Lock()
-		next := e.saved
-		next.BrowserMode = map[bool]string{true: "headful", false: "headless"}[body.Mode == "headful"]
-		e.mu.Unlock()
-		if savePrefs(next) == nil {
+		mode, force := body.Mode, body.Force
+		spawn("browser-start", func() {
+			done := false
+			defer func() {
+				if !done { // panic: never leave the slot wedged
+					browserState.finishBusy("浏览器启动中断，请重试")
+				}
+			}()
+			if err := e.browserStart(mode, force); err != nil {
+				done = true
+				browserState.finishBusy(err.Error())
+				return
+			}
+			// Remember the chosen mode (never auto-started on
+			// boot), only after a successful start. Merge the
+			// one field back so a concurrent console save made
+			// during the launch is not clobbered in memory.
 			e.mu.Lock()
-			e.saved = next
+			next := e.saved
+			next.BrowserMode = map[bool]string{true: "headful", false: "headless"}[mode == "headful"]
 			e.mu.Unlock()
-		}
+			if savePrefs(next) == nil {
+				e.mu.Lock()
+				e.saved.BrowserMode = next.BrowserMode
+				e.mu.Unlock()
+			}
+			done = true
+			browserState.finishBusy("浏览器已启动")
+		})
 		_ = enc.Encode(status())
 		return
 	case "install":
-		browserState.mu.Lock()
-		if browserState.dlBusy {
-			browserState.mu.Unlock()
-			_ = enc.Encode(map[string]string{"error": "正在下载，别重复点"})
+		if !browserState.claimBusy(false, "准备下载…") {
+			_ = enc.Encode(map[string]string{"error": "正在下载/补库/启动，别重复点"})
 			return
 		}
-		browserState.dlBusy, browserState.dlPct, browserState.dlMsg = true, 0, "准备下载…"
-		browserState.mu.Unlock()
-		go func() {
-			err := downloadHeadlessBrowser()
-			browserState.mu.Lock()
-			browserState.dlBusy = false
-			if err != nil {
-				browserState.dlMsg = err.Error()
+		spawn("browser-install", func() {
+			done := false
+			defer func() {
+				if !done {
+					browserState.finishBusy("下载中断，请重试")
+				}
+			}()
+			msg := ""
+			if err := downloadHeadlessBrowser(); err != nil {
+				msg = err.Error()
 			}
-			browserState.mu.Unlock()
-		}()
+			done = true
+			browserState.finishBusy(msg)
+		})
 		_ = enc.Encode(status())
 		return
 	case "uninstall":
 		browserState.mu.Lock()
 		if browserState.dlBusy {
 			browserState.mu.Unlock()
-			_ = enc.Encode(map[string]string{"error": "正在下载，等它完或失败再删"})
+			_ = enc.Encode(map[string]string{"error": "正在下载/补库/启动，等它完或失败再删"})
 			return
 		}
 		browserState.stopLocked()
@@ -4759,12 +4812,22 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		return
 	case "stop":
 		browserState.mu.Lock()
+		if browserState.starting {
+			browserState.mu.Unlock()
+			_ = enc.Encode(map[string]string{"error": "正在启动/补库，等它完再停"})
+			return
+		}
 		browserState.stopLocked()
 		browserState.mu.Unlock()
 		_ = enc.Encode(status())
 		return
 	case "wipe":
 		browserState.mu.Lock()
+		if browserState.starting {
+			browserState.mu.Unlock()
+			_ = enc.Encode(map[string]string{"error": "正在启动/补库，等它完再清"})
+			return
+		}
 		browserState.stopLocked()
 		browserState.mu.Unlock()
 		_ = os.RemoveAll(filepath.Join(consoleFileRoot(), browserProfileDir))
@@ -4784,7 +4847,7 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 			return
 		}
 		e.mu.Lock()
-		e.saved = next
+		e.saved.BrowserScript = next.BrowserScript
 		e.mu.Unlock()
 		browserState.mu.Lock()
 		cdp := browserState.cdp
@@ -5201,19 +5264,19 @@ async function addCron(){const body={op:'add',name:document.getElementById('cron
 const r=await fetch(location.pathname+'/api/'+'cr'+'on',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 const j=await r.json();msg(j.error||j.ok);if(!j.error)loadCron()}
 
-let bwRunning=false,bwTimer=null;
+let bwRunning=false,bwTimer=null,bwPoll=false,bwRetry=0;
 async function bwApi(body){const r=await fetch(location.pathname+'/api/'+'bro'+'wser',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});return await r.json()}
 function bwNote(t){document.getElementById('bwMsg').textContent=t||''}
-async function bwStatus(){try{const j=await bwApi({op:'status'});bwRunning=!!j.running;
+async function bwStatus(){try{const j=await bwApi({op:'status'});bwRetry=0;bwRunning=!!j.running;
 if(j.saved_mode)document.getElementById('bwMode').value=j.saved_mode;
 if(document.getElementById('bwScript').value===''&&j.script)document.getElementById('bwScript').value=j.script;
-document.getElementById('bwInfo').textContent=(j.running?'运行中（'+(j.mode==='headful'?'有头':'无头')+'）':'未启动')+' · 内存上限 '+(j.mem_limit_mb||'?')+'MB · 浏览器本体 '+(j.binary||'没找到，点一键下载')+(j.dl_installed_mb?' · 已下载占盘 '+j.dl_installed_mb+'MB':'')+(j.dl_busy?' · 下载中 '+j.dl_pct+'%':'')+(j.dl_msg?' · '+j.dl_msg:'');
-if(j.dl_busy)setTimeout(bwStatus,2000);
+document.getElementById('bwInfo').textContent=(j.running?'运行中（'+(j.mode==='headful'?'有头':'无头')+'）':'未启动')+' · 内存上限 '+(j.mem_limit_mb||'?')+'MB · 浏览器本体 '+(j.binary||'没找到，点一键下载')+(j.dl_installed_mb?' · 已下载占盘 '+j.dl_installed_mb+'MB':'')+(j.dl_busy?' · 处理中'+(j.dl_pct>0?' '+j.dl_pct+'%':''):'')+(j.dl_msg?' · '+j.dl_msg:'');
+if(j.dl_busy&&!bwPoll){bwPoll=true;setTimeout(function(){bwPoll=false;bwStatus()},2000)}
 if(bwRunning&&!bwTimer)bwTimer=setInterval(bwShot,900);if(!bwRunning&&bwTimer){clearInterval(bwTimer);bwTimer=null}
-if(bwRunning)bwShot()}catch(e){bwNote('浏览器状态获取失败')}}
-async function bwInstall(){if(!confirm('从官方下载无头浏览器？下载约 132MB、占盘约 270MB，可一键删除。'))return;const j=await bwApi({op:'install'});bwNote(j.error||'开始下载，进度看上面状态行');bwStatus()}
-async function bwUninstall(){if(!confirm('删除已下载的浏览器本体（约 270MB）？浏览数据 cache-profile 不动。'))return;const j=await bwApi({op:'uninstall'});bwNote(j.error||'已删除');bwStatus()}
-async function bwStart(){bwNote('启动中…');const j=await bwApi({op:'start',mode:document.getElementById('bwMode').value,force:document.getElementById('bwForce').checked});bwNote(j.error||'已启动');bwStatus()}
+if(bwRunning)bwShot()}catch(e){bwNote('浏览器状态获取失败');if(bwRetry<20&&!bwPoll){bwRetry++;bwPoll=true;setTimeout(function(){bwPoll=false;bwStatus()},2000)}}}
+async function bwInstall(){if(!confirm('从官方下载无头浏览器？下载约 132MB、占盘约 270MB，可一键删除。'))return;try{const j=await bwApi({op:'install'});bwNote(j.error||'开始下载，进度看上面状态行')}catch(e){bwNote('下载请求失败，看上面状态行')}bwStatus()}
+async function bwUninstall(){if(!confirm('删除已下载的浏览器本体（约 270MB）？浏览数据 cache-profile 不动。'))return;try{const j=await bwApi({op:'uninstall'});bwNote(j.error||'已删除')}catch(e){bwNote('删除请求失败，看上面状态行')}bwStatus()}
+async function bwStart(){try{const j=await bwApi({op:'start',mode:document.getElementById('bwMode').value,force:document.getElementById('bwForce').checked});bwNote(j.error||'启动中，进度看上面状态行')}catch(e){bwNote('启动请求失败，看上面状态行')}bwStatus()}
 async function bwOp(body){const j=await bwApi(body);bwNote(j.error||'');if(body.op==='stop')bwStatus();else if(bwRunning)setTimeout(bwShot,400)}
 async function bwNav(){await bwOp({op:'nav',url:document.getElementById('bwUrl').value})}
 async function bwShot(){if(!document.getElementById('page-browser').classList.contains('on'))return;
@@ -5223,7 +5286,7 @@ function bwClick(ev){const r=ev.target.getBoundingClientRect();bwOp({op:'click',
 async function bwType(){const t=document.getElementById('bwText').value;await bwOp({op:'paste',text:t});document.getElementById('bwText').value=''}
 async function bwCopy(){const j=await bwApi({op:'copy'});if(j.text)copyText(j.text,'选中文字');else bwNote(j.error||'网页里没选中文字')}
 async function bwSaveScript(){const j=await bwApi({op:'script',script:document.getElementById('bwScript').value});bwNote(j.error||j.ok)}
-async function bwWipe(){if(!confirm('清除浏览器数据（登录状态全没）？'))return;const j=await bwApi({op:'wipe'});bwNote(j.error||j.ok);bwStatus()}
+async function bwWipe(){if(!confirm('清除浏览器数据（登录状态全没）？'))return;try{const j=await bwApi({op:'wipe'});bwNote(j.error||j.ok)}catch(e){bwNote('清除请求失败，看上面状态行')}bwStatus()}
 document.getElementById('bwUrl').addEventListener('keydown',function(e){if(e.key==='Enter')bwNav()});
 document.getElementById('bwText').addEventListener('keydown',function(e){if(e.key==='Enter')bwType()});
 setInterval(refreshMem,5000);

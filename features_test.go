@@ -855,6 +855,69 @@ func TestBrowserDownloadPick(t *testing.T) {
 	}
 }
 
+// 1944 regression: start went async behind the same busy slot
+// as install. A second claim (repeat click, or start during a
+// download) must be refused, release must free the slot, and
+// the starting flag must distinguish a launch (stop/wipe
+// refused) from a plain download (stop still allowed).
+func TestBrowserBusyClaim(t *testing.T) {
+	var m browserMgr
+	if !m.claimBusy(true, "启动中") {
+		t.Fatal("first claim must win")
+	}
+	if m.claimBusy(true, "again") || m.claimBusy(false, "install") {
+		t.Fatal("second claim while busy must be refused")
+	}
+	m.mu.Lock()
+	starting, msg := m.starting, m.dlMsg
+	m.mu.Unlock()
+	if !starting || msg != "启动中" {
+		t.Fatalf("refused claim must not disturb holder: starting=%v msg=%q", starting, msg)
+	}
+	m.setDl(93, "缺系统库，自动补齐中…")
+	m.finishBusy("浏览器已启动")
+	m.mu.Lock()
+	busy, starting, pct, msg := m.dlBusy, m.starting, m.dlPct, m.dlMsg
+	m.mu.Unlock()
+	if busy || starting || pct != 0 || msg != "浏览器已启动" {
+		t.Fatalf("finish must clear slot: busy=%v starting=%v pct=%d msg=%q", busy, starting, pct, msg)
+	}
+	// Released slot is claimable again, as a download this time.
+	if !m.claimBusy(false, "准备下载…") {
+		t.Fatal("claim after release must win")
+	}
+	m.mu.Lock()
+	starting = m.starting
+	m.mu.Unlock()
+	if starting {
+		t.Fatal("download claim must not set starting")
+	}
+	// Empty finish keeps the ready line install set via setDl.
+	m.setDl(100, "已就绪")
+	m.finishBusy("")
+	m.mu.Lock()
+	msg = m.dlMsg
+	m.mu.Unlock()
+	if msg != "已就绪" {
+		t.Fatalf("empty finish must keep msg, got %q", msg)
+	}
+	// Concurrent claims: exactly one winner.
+	var race browserMgr
+	wins := make(chan bool, 16)
+	for i := 0; i < 16; i++ {
+		go func() { wins <- race.claimBusy(true, "x") }()
+	}
+	n := 0
+	for i := 0; i < 16; i++ {
+		if <-wins {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("concurrent claims: %d winners, want 1", n)
+	}
+}
+
 func TestBrowserLibFill(t *testing.T) {
 	out := "/x/chrome-headless-shell: error while loading shared libraries: libnspr4.so: cannot open shared object file: No such file or directory"
 	if got := parseMissingLib(out); got != "libnspr4.so" {
