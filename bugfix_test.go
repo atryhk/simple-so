@@ -1703,7 +1703,8 @@ func TestTunnelPublishRequiresVerify(t *testing.T) {
 	probeOK := atomic.Bool{}
 	tunnelProbeFn = func(string, string) bool { return probeOK.Load() }
 	e := testEngine()
-	e.saved.TunnelProbe = nil // production default: probe on
+	on := true
+	e.saved.TunnelProbe = &on // strict guard explicitly on
 	e.tunnelUp, e.tunnelVerified, e.tunnelHost, e.tunnelDomain = false, false, "", ""
 	e.handleTunnelLogLine("INF |  https://" + testHost + "  |")
 	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=0")
@@ -2562,7 +2563,8 @@ func TestProbeOffPublishesRegisteredTunnel(t *testing.T) {
 	}
 	// Probe on: no publish shortcut.
 	e2 := testEngine()
-	e2.saved.TunnelProbe = nil
+	on := true
+	e2.saved.TunnelProbe = &on
 	e2.tunnelUp, e2.tunnelVerified, e2.tunnelHost = true, false, testHost
 	e2.verifyOnProbeOff()
 	if e2.tunnelVerified {
@@ -3757,5 +3759,104 @@ func TestQC1963(t *testing.T) {
 	if _, err := os.Stat("qc1963-ran"); !os.IsNotExist(err) {
 		os.Remove("qc1963-ran")
 		t.Fatal("deleted queued cron job executed")
+	}
+}
+
+// ---------- tunnel guard switch (default hands-off) ----------
+
+// Default off: registration publishes immediately, the probe
+// loop never withdraws or restarts, and every edge connection
+// dropping keeps the published trio (official reconnect heals
+// under the same hostname). Switching the guard on restores
+// strict withdraw; switching back off republishes at once.
+func TestTunnelGuardDefaultHandsOff(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	t.Setenv("ARGO_PROBE", "")
+	old := tunnelProbeFn
+	tunnelProbeFn = func(string, string) bool { return false }
+	defer func() { tunnelProbeFn = old }()
+	e := testEngine()
+	e.saved.TunnelProbe = nil // production default
+	if e.tunnelProbeOn() {
+		t.Fatal("guard must default off")
+	}
+	e.tunnelRestart = make(chan uint64, 1)
+	e.tunnelUp, e.tunnelVerified, e.tunnelHost, e.tunnelDomain = false, false, "", ""
+	e.handleTunnelLogLine("INF |  https://" + testHost + "  |")
+	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=0")
+	if snap := e.snapshot(); !snap.tunnelUp {
+		t.Fatal("guard off: registration did not publish immediately")
+	}
+	if n := len(e.nodes()); n != 5 {
+		t.Fatalf("guard off nodes = %d, want 5", n)
+	}
+	// Probe ticks in guard-off mode: no withdraw, no restart,
+	// even with the data plane answering dead.
+	ps := &tunnelProbeState{}
+	for i := 0; i < 5; i++ {
+		e.tunnelProbeStep(ps)
+	}
+	if snap := e.snapshot(); !snap.tunnelUp {
+		t.Fatal("guard off: probe tick withdrew tunnel nodes")
+	}
+	select {
+	case <-e.tunnelRestart:
+		t.Fatal("guard off: probe restarted the connector")
+	default:
+	}
+	// Every edge connection drops: published trio stays.
+	e.handleTunnelLogLine("ERR Connection terminated connIndex=0")
+	if snap := e.snapshot(); !snap.tunnelUp || snap.tunnelHost != testHost {
+		t.Fatalf("guard off: all-down withdrew publish up=%v host=%q", snap.tunnelUp, snap.tunnelHost)
+	}
+	if n := len(e.nodes()); n != 5 {
+		t.Fatalf("guard off after all-down nodes = %d, want 5", n)
+	}
+	// Switch guard on: strict mode resumes, two probe
+	// failures withdraw.
+	on := true
+	e.mu.Lock()
+	e.saved.TunnelProbe = &on
+	e.mu.Unlock()
+	if !e.tunnelProbeOn() {
+		t.Fatal("guard on did not take effect")
+	}
+	ps = &tunnelProbeState{}
+	e.tunnelProbeStep(ps)
+	e.tunnelProbeStep(ps)
+	if snap := e.snapshot(); snap.tunnelUp {
+		t.Fatal("guard on: two failures did not withdraw")
+	}
+	// Switch back off: republish immediately, no reconnect
+	// or restart needed.
+	off := false
+	e.mu.Lock()
+	e.saved.TunnelProbe = &off
+	e.mu.Unlock()
+	e.verifyOnProbeOff()
+	if snap := e.snapshot(); !snap.tunnelUp {
+		t.Fatal("guard back off: tunnel not republished")
+	}
+	select {
+	case <-e.tunnelRestart:
+		t.Fatal("guard switching restarted the connector")
+	default:
+	}
+}
+
+// Guard on keeps the strict all-down withdraw (existing
+// counting behaviour is unchanged in strict mode).
+func TestTunnelGuardOnAllDownWithdraws(t *testing.T) {
+	e := testEngine()
+	on := true
+	e.saved.TunnelProbe = &on
+	e.tunnelHost, e.tunnelDomain = testHost, testHost
+	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=0")
+	e.handleTunnelLogLine("ERR Connection terminated connIndex=0")
+	e.mu.Lock()
+	up := e.tunnelUp
+	e.mu.Unlock()
+	if up {
+		t.Fatal("guard on: all-down did not withdraw")
 	}
 }

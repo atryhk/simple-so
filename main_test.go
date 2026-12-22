@@ -46,10 +46,10 @@ func testEngine() *engine {
 		vmessPort: 18081,
 		health:    "ok", coreHealthy: true, startedAt: time.Now(), quit: make(chan struct{}),
 		tunnelHost: testHost, tunnelUp: true, tunnelVerified: true,
-		// Fixture default: data-plane probe off so registration
-		// publishes synchronously; production default-on is
-		// covered by TestHalfPairNoteAndProbeDefault, the
-		// verify gate by TestTunnelPublishRequiresVerify.
+		// Fixture default: tunnel guard off (also the
+		// production default) so registration publishes
+		// synchronously; the strict verify gate is covered
+		// by TestTunnelPublishRequiresVerify.
 		saved: settings{TunnelProbe: func() *bool { f := false; return &f }()},
 	}
 }
@@ -462,13 +462,25 @@ func TestTunnelLogLineUpDown(t *testing.T) {
 	if n := len(e.nodes()); n != 5 {
 		t.Fatalf("nodes after registration = %d, want 5", n)
 	}
-	// Drop: down again, third node no longer advertised.
+	// Drop with guard off (default hands-off): published
+	// trio stays while the official connector reconnects.
+	e.handleTunnelLogLine("ERR Connection terminated connIndex=0 error=\"connection closed\"")
+	if !e.tunnelUp {
+		t.Fatal("guard off: tunnelUp must stay published on connection terminated")
+	}
+	if n := len(e.nodes()); n != 5 {
+		t.Fatalf("guard off nodes after drop = %d, want 5", n)
+	}
+	// Same drop with guard on: strict withdraw.
+	on := true
+	e.saved.TunnelProbe = &on
+	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=0 location=SIN protocol=http2")
 	e.handleTunnelLogLine("ERR Connection terminated connIndex=0 error=\"connection closed\"")
 	if e.tunnelUp {
-		t.Fatal("tunnelUp must clear on connection terminated")
+		t.Fatal("guard on: tunnelUp must clear on connection terminated")
 	}
 	if n := len(e.nodes()); n != 2 {
-		t.Fatalf("nodes after drop = %d, want 2", n)
+		t.Fatalf("guard on nodes after drop = %d, want 2", n)
 	}
 	// 429 surfaces in tunnelErr for the supervisor long-backoff.
 	e.handleTunnelLogLine("ERR Failed to request quick Tunnel error=\"429 Too Many Requests\"")
@@ -3025,7 +3037,10 @@ func TestTunnelLocationsDedupAndClear(t *testing.T) {
 	if got := e.tunnelLocationsList(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("malformed location changed set: %v", got)
 	}
-	// Disconnect clears: no stale registration point shown.
+	// Disconnect clears in strict guard mode: no stale
+	// registration point shown, tunnel withdraws.
+	on := true
+	e.saved.TunnelProbe = &on
 	e.handleTunnelLogLine("ERR Connection terminated connIndex=0 error=\"connection closed\"")
 	if got := e.tunnelLocationsList(); len(got) != 0 {
 		t.Fatalf("locations after disconnect = %v, want empty", got)

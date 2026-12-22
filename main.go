@@ -105,7 +105,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121966"
+var buildVersion = "2026121967"
 
 // ---------- state ----------
 
@@ -974,6 +974,7 @@ func startGuardCover(flags int) error {
 	}
 	g = e
 	logf("site: listening on %d", e.port)
+	logf("site: remote guard %s", e.tunnelGuardMode())
 	return nil
 }
 
@@ -5410,11 +5411,16 @@ func (e *engine) verifyOnProbeOff() {
 		return
 	}
 	e.mu.Lock()
-	if !e.tunnelUp || e.tunnelHost == "" || e.tunnelVerified {
+	// tunnelHost is only ever set by a registration (or kept
+	// across a guard-off round), so a known host means the
+	// tunnel registered: publish it even if strict mode had
+	// withdrawn it or every edge connection is currently
+	// down and the official connector is reconnecting.
+	if e.tunnelHost == "" || (e.tunnelUp && e.tunnelVerified) {
 		e.mu.Unlock()
 		return
 	}
-	e.tunnelVerified = true
+	e.tunnelUp, e.tunnelVerified = true, true
 	e.tunnelVerifyKey = ""
 	e.mu.Unlock()
 	e.publishNodes()
@@ -5455,12 +5461,25 @@ func (e *engine) tunnelSupervisor() {
 		}
 		e.mu.Lock()
 		wasUp := e.tunnelUp
-		e.withdrawTunnelLocked()
-		e.tunnelCfgFP = ""
+		keepPublished := !e.tunnelProbeOnLocked() && e.tunnelHost != "" && e.tunnelEnabledLocked()
+		if keepPublished {
+			// Guard off: a connector round ending is
+			// registration supervision's to retry; the
+			// published hostname stays until a new
+			// registration promotes a different one, so
+			// the subscription does not flap per round.
+			// Config fingerprint is kept too, so the
+			// next round recognises the same config and
+			// preserves the host (see runTunnel).
+			e.tunnelUp, e.tunnelVerified = true, true
+		} else {
+			e.withdrawTunnelLocked()
+			e.tunnelCfgFP = ""
+		}
 		e.tunnelRestarts++
 		terr := e.tunnelErr
 		e.mu.Unlock()
-		if wasUp {
+		if wasUp && !keepPublished {
 			e.publishNodes()
 		}
 		if strings.Contains(terr, "429") || strings.Contains(strings.ToLower(terr), "too many") {
@@ -6089,6 +6108,20 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			e.mu.Unlock()
 			return false
 		}
+		if !probeOn && e.tunnelHost != "" {
+			// Guard off (hands-off default): every edge
+			// connection dropping is the official
+			// connector's to heal by reconnecting under
+			// the same hostname. Keep the published
+			// nodes instead of flapping the subscription
+			// and TG notice on each reconnect; only the
+			// error is recorded for the console.
+			e.tunnelUp, e.tunnelVerified = true, true
+			e.tunnelErr = redact(line)
+			e.clearTunnelLocationsLocked() // console must not show stale points
+			e.mu.Unlock()
+			return false
+		}
 		e.withdrawTunnelLocked()
 		e.tunnelErr = redact(line)
 		e.mu.Unlock()
@@ -6223,26 +6256,32 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 		}
 	}
 	hadLive := e.tunnelUp || e.tunnelHost != ""
-	e.withdrawTunnelLocked()
-	// Config-fingerprint adopt: same token/domain/protocol/port
-	// as last round keeps the adopted quick hostname, so a
-	// supervisor restart does not churn published nodes while
-	// the connector re-registers under the same configuration.
 	proto := protoQuick
 	if fixed {
 		proto = protoFixed
 	}
 	fp := tunnelCfgFingerprint(token, domain, proto, argoPort)
 	sameCfg := fp == e.tunnelCfgFP
-	e.tunnelCfgFP = fp
-	e.tunnelDomain = ""
-	e.tunnelHost = ""
-	if fixed {
-		e.tunnelDomain = domain // published only after registration
+	// Guard off + same config: keep the published hostname
+	// across this registration round until a new hostname
+	// is promoted, instead of withdrawing the trio while
+	// the official connector re-registers. A config change
+	// (settings save clears the host first) or strict mode
+	// keeps the old withdraw-first behaviour.
+	keepPublished := !e.tunnelProbeOnLocked() && sameCfg && e.tunnelHost != ""
+	if keepPublished {
+		e.tunnelUp, e.tunnelVerified = true, true
+	} else {
+		e.withdrawTunnelLocked()
+		e.tunnelDomain = ""
+		e.tunnelHost = ""
+		if fixed {
+			e.tunnelDomain = domain // published only after registration
+		}
 	}
-	_ = sameCfg // fingerprint recorded; adopt gate lives in applySettings
+	e.tunnelCfgFP = fp
 	e.mu.Unlock()
-	if hadLive {
+	if hadLive && !keepPublished {
 		// Withdraw the previous round's tunnel nodes promptly;
 		// the TG ready gate holds any notice until re-registered.
 		e.publishNodes()

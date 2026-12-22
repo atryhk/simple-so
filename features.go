@@ -96,8 +96,12 @@ type settings struct {
 	// TunnelProtocol: cloudflared edge protocol escape hatch
 	// ("http2" default, "quic" when 7844/TCP is blocked).
 	TunnelProtocol string `json:"x,omitempty"`
-	// TunnelProbe: low-frequency data-plane probe of our own
-	// tunnel hostname; nil = default on.
+	// TunnelProbe is the tunnel guard switch: on = strict
+	// data-plane probing (withdraw on two failures, restart
+	// the connector after the failure window); nil/off =
+	// hands-off default: publish on registration, never
+	// withdraw or restart over data-plane state, and let the
+	// official connector reconnect by itself.
 	TunnelProbe *bool `json:"y,omitempty"`
 	// HY2Obfs: Salamander obfuscation password; empty = off.
 	HY2Obfs string `json:"z,omitempty"`
@@ -1304,13 +1308,31 @@ func (e *engine) tunnelProtocolFor(fixed bool) string {
 	return e.tunnelProtocol()
 }
 
-// tunnelProbeOn: data-plane probe of our own tunnel hostname,
-// default on at low frequency; console/env can turn it off.
+// tunnelProbeOn is the tunnel guard switch. Default OFF
+// (hands-off): registration publishes, data-plane state never
+// withdraws nodes or restarts the connector, and the official
+// connector's own reconnect keeps the hostname. Console/env
+// (ARGO_PROBE=1) turn the strict guard on: low-frequency
+// probing, withdraw on two failures, restart after the
+// failure window.
 func (e *engine) tunnelProbeOn() bool {
 	e.mu.Lock()
-	s, l := e.saved.TunnelProbe, e.launcher.TunnelProbe
-	e.mu.Unlock()
-	return e.cfgBool(s, l, []string{"ARGO_PROBE"}, true)
+	defer e.mu.Unlock()
+	return e.tunnelProbeOnLocked()
+}
+
+// tunnelProbeOnLocked: caller holds e.mu.
+func (e *engine) tunnelProbeOnLocked() bool {
+	return e.cfgBool(e.saved.TunnelProbe, e.launcher.TunnelProbe, []string{"ARGO_PROBE"}, false)
+}
+
+// tunnelGuardMode is the one-line mode statement for logs and
+// the console, so the current behaviour is never a guess.
+func (e *engine) tunnelGuardMode() string {
+	if e.tunnelProbeOn() {
+		return "on (strict probe: withdraw on failure, restart after window)"
+	}
+	return "off (hands-off: publish on registration, no probe withdraw/restart)"
 }
 
 // halfPairNote says out loud (console only) when the fixed
@@ -7642,8 +7664,8 @@ func (e *engine) consolePage() string {
 <div class="hint">默认开，少一轮握手。个别客户端/网络不通时关掉。</div>
 <div class="row"><span>隧道协议</span><select id="tunnel_protocol"><option value="">默认 http2</option><option value="http2">http2</option><option value="quic">quic</option></select></div>
 <div class="hint">http2 被墙/被针对时切 quic（仅固定隧道生效，临时隧道强制 http2），保存后隧道自动重启。</div>
-<div class="row"><span>隧道探活</span><select id="tunnel_probe"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
-<div class="hint">低频探自己的隧道域名，假活自动重启连接器。</div>
+<div class="row"><span>隧道守护</span><select id="tunnel_probe"><option value="">默认关（撒手）</option><option value="1">开（严格探活）</option><option value="0">关（撒手）</option></select></div>
+<div class="hint">默认关：隧道注册成功即公布，之后不探活撤下、不主动重启连接器，靠官方自己重连、域名不变。开：低频探自己的隧道域名，2 连败撤下公布，失败跨约 9 分钟重启连接器。保存立即生效，不用重启。</div>
 <label>HY2 客户端上行带宽 Mbps（上传）</label><input id="hy2_up" inputmode="numeric" placeholder="没填默认 50，填 0 关">
 <label>HY2 客户端下行带宽 Mbps（下载）</label><input id="hy2_down" inputmode="numeric" placeholder="没填默认 100，填 0 关">
 <div class="hint">填了带宽走定速猛发，面板 CPU 小或断流时上下行双填 0 切 BBR 更稳。</div>
@@ -7935,6 +7957,11 @@ func (e *engine) consoleState() map[string]any {
 	}
 	if fixedDegraded {
 		warnings = append(warnings, "固定隧道上次未注册成功，已降级为临时隧道；改固定域名/密钥/协议后保存会自动重试固定。")
+	}
+	if e.tunnelProbeOn() {
+		warnings = append(warnings, "隧道守护开：严格探活，数据面 2 连败撤下 Argo 节点，失败跨约 9 分钟重启连接器（临时隧道会换域名）。")
+	} else {
+		warnings = append(warnings, "隧道守护关（默认撒手）：注册即公布，不探活撤下、不主动重启，靠官方自己重连；数据面真死时节点也会留在订阅里。")
 	}
 	memLimitMB, memSoftMB, memGC, memMode, memSource, memNote := e.memSnapshot()
 	if memNote != "" {
@@ -8387,9 +8414,15 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 		e.restartTunnel()
 		return
 	}
-	// Probe just switched off (or was already off) with a
-	// registered-but-unverified tunnel: publish now instead
-	// of leaving nodes held until a reconnect.
+	// Guard just switched: say the new mode out loud. Off
+	// publishes a registered tunnel now instead of leaving
+	// nodes held until a reconnect; on hands the tunnel to
+	// the probe loop, which withdraws/restarts only on its
+	// strict thresholds. Either way it applies immediately,
+	// no connector restart for the switch itself.
+	if boolStr(old.TunnelProbe) != boolStr(next.TunnelProbe) {
+		logf("site: remote guard %s", e.tunnelGuardMode())
+	}
 	e.verifyOnProbeOff()
 	e.publishNodes()
 }

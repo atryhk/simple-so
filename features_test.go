@@ -373,13 +373,18 @@ func TestHalfPairNoteAndProbeDefault(t *testing.T) {
 		t.Fatal("complete pair must not warn")
 	}
 	e.saved.TunnelProbe = nil // fixture defaults it off
+	if e.tunnelProbeOn() {
+		t.Fatal("tunnel guard must default off (hands-off)")
+	}
+	on := true
+	e.saved.TunnelProbe = &on
 	if !e.tunnelProbeOn() {
-		t.Fatal("probe must default on")
+		t.Fatal("saved guard on must win")
 	}
 	off := false
 	e.saved.TunnelProbe = &off
 	if e.tunnelProbeOn() {
-		t.Fatal("saved probe off must win")
+		t.Fatal("saved guard off must win")
 	}
 	// Console state carries warnings (half pair + default pass).
 	e.saved.ArgoDomain = ""
