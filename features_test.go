@@ -1180,6 +1180,19 @@ func TestBrowserDiagAndFiltered1953(t *testing.T) {
 	}
 }
 
+// 1954: pids info shape + chrome.log cap.
+func TestPidInfoAndCappedWriter1954(t *testing.T) {
+	if p := pidInfo(); !strings.HasPrefix(p, "pids=") || !strings.Contains(p, "/") {
+		t.Fatalf("pidInfo=%q", p)
+	}
+	var buf bytes.Buffer
+	cw := &cappedWriter{w: &buf, left: 5}
+	n, err := cw.Write([]byte("123456789"))
+	if err != nil || n != 9 || buf.String() != "12345" {
+		t.Fatalf("capped n=%d err=%v buf=%q", n, err, buf.String())
+	}
+}
+
 // 1949: whole-server NIC counters parse per interface, lo
 // excluded, totals are the sum (node traffic inside, labelled
 // as such in the console rather than faked apart).

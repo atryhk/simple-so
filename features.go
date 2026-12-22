@@ -4103,6 +4103,25 @@ func browserDiag(raw string) string {
 	return ""
 }
 
+// cappedWriter bounds the on-disk chrome.log: full stderr for
+// diagnosis, but a chatty browser must not fill the disk.
+type cappedWriter struct {
+	w    io.Writer
+	left int64
+}
+
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	if c.left > 0 {
+		n := int64(len(p))
+		if n > c.left {
+			n = c.left
+		}
+		_, _ = c.w.Write(p[:n])
+		c.left -= n
+	}
+	return len(p), nil
+}
+
 // browserCmdlineMatch reports whether a /proc cmdline belongs
 // to a Chromium using our profile dir (an orphan left by a
 // server restart, still holding the profile lock).
@@ -5563,7 +5582,11 @@ func (e *engine) browserStart(mode string, force bool) error {
 	}
 	safe := []string{"--no-zygote", "--disable-software-rasterizer",
 		"--disable-gpu-compositing", "--disable-features=Vulkan,Translate,MediaRouter",
-		"--noerrdialogs", "--disable-breakpad", "--disable-background-networking"}
+		"--noerrdialogs", "--disable-breakpad", "--disable-background-networking",
+		// Pterodactyl caps tasks (threads count) at pids.max
+		// 512 on some eggs; Chrome thread creation CHECK-aborts
+		// when it hits the cap. One renderer keeps threads down.
+		"--renderer-process-limit=1"}
 	type rung struct {
 		mode     string
 		extra    []string
@@ -5635,7 +5658,54 @@ func (e *engine) browserStart(mode string, force bool) error {
 		}
 		return nil
 	}
-	return errors.New(strings.Join(errs, "；"))
+	return errors.New(strings.Join(errs, "；") + "（" + pidInfo() + "；完整日志见 cache-browser/chrome.log）")
+}
+
+// pidInfo reports the container task usage/limit (threads
+// count too). Nested cgroup path from /proc/self/cgroup --
+// root-only paths miss Pterodactyl's per-server cgroup.
+func pidInfo() string {
+	read := func(paths ...string) string {
+		for _, p := range paths {
+			if raw, err := os.ReadFile(p); err == nil {
+				return strings.TrimSpace(string(raw))
+			}
+		}
+		return "?"
+	}
+	dirs := []string{"/sys/fs/cgroup", "/sys/fs/cgroup/pids"}
+	if raw, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			parts := strings.SplitN(line, ":", 3)
+			if len(parts) == 3 && parts[2] != "" && parts[2] != "/" {
+				dirs = append([]string{"/sys/fs/cgroup" + parts[2],
+					"/sys/fs/cgroup/pids" + parts[2]}, dirs...)
+			}
+		}
+	}
+	var cur, max []string
+	for _, d := range dirs {
+		cur = append(cur, d+"/pids.current")
+		max = append(max, d+"/pids.max")
+	}
+	return "pids=" + read(cur...) + "/" + read(max...)
+}
+
+// ensureBrowserFonts installs a font when none was downloaded:
+// installs filled before fonts joined the seed closure smoke
+// fine (--version needs no font) then abort in fontconfig on
+// first render. Marker is the .ttf itself; failure non-fatal.
+func ensureBrowserFonts(client *http.Client) {
+	found, _ := filepath.Glob(filepath.Join(consoleFileRoot(), browserDlDir, "fonts", "*.ttf"))
+	if len(found) > 0 {
+		return
+	}
+	browserState.setDl(93, "补齐字体…")
+	idx, err := fetchDebIndex(client)
+	if err != nil {
+		return
+	}
+	_ = idx.installPkgs(client, idx.closure([]string{"fonts-dejavu-core"}))
 }
 
 func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, filtered bool, binOverride string) error {
@@ -5663,6 +5733,7 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 			return err
 		}
 		_ = ensureBrowserCerts(browserHTTPClient())
+		ensureBrowserFonts(browserHTTPClient())
 	}
 	browserState.mu.Lock()
 	browserState.stopLocked()
@@ -5776,6 +5847,7 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		"--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
 		"--disable-extensions", "--no-first-run", "--mute-audio",
 		"--disable-crash-reporter", "--no-default-browser-check",
+		"--enable-logging=stderr",
 		"--disable-gpu-sandbox", "--disable-component-update",
 		// Headful under Xvfb: force compositor stages so
 		// captureScreenshot gets a real frame, not a black
@@ -5804,8 +5876,21 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 	cmd.Env = env
 	logTail := &tailBuffer{}
 	cmd.Stderr = logTail
+	// Full stderr to cache-browser/chrome.log (capped): the
+	// status line can only carry the diag extract, and king
+	// can read the whole death in the file manager.
+	var logFile *os.File
+	if f, err := os.OpenFile(filepath.Join(root, browserDlDir, "chrome.log"),
+		os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
+		logFile = f
+		fmt.Fprintf(f, "mode=%s filtered=%v %s\n", mode, filtered, pidInfo())
+		cmd.Stderr = io.MultiWriter(logTail, &cappedWriter{w: f, left: 256 << 10})
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		return fail(fmt.Errorf("浏览器启动失败: %v", err))
 	}
 	// Poll the CDP target list until the page target answers.
@@ -5831,6 +5916,9 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 	if wsURL == "" {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		if tail := logTail.tail(); tail != "" {
 			return fail(fmt.Errorf("浏览器没起来：%s", tail))
 		}
@@ -5840,6 +5928,9 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 	if err != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		return fail(err)
 	}
 	browserState.mu.Lock()
@@ -5852,6 +5943,9 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 	// claiming "running" with a zombie process.
 	spawn("browser-watch", func() {
 		werr := cmd.Wait()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		browserState.mu.Lock()
 		if browserState.cmd == cmd {
 			browserState.stopLocked()
