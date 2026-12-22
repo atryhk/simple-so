@@ -834,3 +834,21 @@ func TestBrowserGateAndURL(t *testing.T) {
 		t.Fatal("workdir chromium must be found")
 	}
 }
+
+func TestBrowserDownloadPick(t *testing.T) {
+	if browserDlPlatform("amd64") != "linux64" || browserDlPlatform("arm64") != "linux-arm64" || browserDlPlatform("386") != "" {
+		t.Fatal("platform mapping wrong")
+	}
+	index := []byte(`{"channels":{"Stable":{"version":"1.2.3","downloads":{"chrome-headless-shell":[{"platform":"linux64","url":"https://storage.googleapis.com/chrome-for-testing-public/1.2.3/linux64/chrome-headless-shell-linux64.zip"}]}}}}`)
+	u, v, err := pickBrowserDlURL(index, "linux64")
+	if err != nil || v != "1.2.3" || u == "" {
+		t.Fatalf("pick: %q %q %v", u, v, err)
+	}
+	if _, _, err := pickBrowserDlURL(index, "linux-arm64"); err == nil {
+		t.Fatal("missing platform must fail")
+	}
+	evil := []byte(`{"channels":{"Stable":{"version":"1","downloads":{"chrome-headless-shell":[{"platform":"linux64","url":"https://evil.example/x.zip"}]}}}}`)
+	if _, _, err := pickBrowserDlURL(evil, "linux64"); err == nil {
+		t.Fatal("non-official host must be rejected")
+	}
+}

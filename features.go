@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bufio"
 	"context"
 	"crypto/hmac"
@@ -3599,6 +3600,7 @@ func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *j
 const (
 	browserW, browserH = 1280, 800
 	browserProfileDir  = "cache-profile"
+	browserDlDir       = "cache-browser"
 )
 
 type cdpClient struct {
@@ -3776,11 +3778,14 @@ func (c *cdpClient) eval(expr string) (any, error) {
 }
 
 type browserMgr struct {
-	mu   sync.Mutex
-	cmd  *exec.Cmd
-	xvfb *exec.Cmd
-	cdp  *cdpClient
-	mode string
+	mu     sync.Mutex
+	cmd    *exec.Cmd
+	xvfb   *exec.Cmd
+	cdp    *cdpClient
+	mode   string
+	dlBusy bool
+	dlPct  int
+	dlMsg  string
 }
 
 var browserState browserMgr
@@ -3798,10 +3803,254 @@ func findBrowserIn(dirs []string) string {
 	return ""
 }
 
+func downloadedBrowserPath() string {
+	matches, _ := filepath.Glob(filepath.Join(consoleFileRoot(), browserDlDir, "*", "chrome-headless-shell"))
+	for _, m := range matches {
+		if info, err := os.Stat(m); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return m
+		}
+	}
+	return ""
+}
+
 func findBrowserBinary() string {
 	dirs := []string{consoleFileRoot(), filepath.Join(consoleFileRoot(), "browser")}
 	dirs = append(dirs, filepath.SplitList("/usr/local/bin:/usr/bin:/bin:/opt/google/chrome")...)
-	return findBrowserIn(dirs)
+	if p := findBrowserIn(dirs); p != "" {
+		return p
+	}
+	return downloadedBrowserPath()
+}
+
+// --- one-click headless browser download (default: nothing) ---
+// King decided: ship the button, not the binary. Nothing is
+// fetched until the owner clicks; the ~132MB zip (official
+// Chrome for Testing headless shell) unpacks to ~270MB under
+// cache-browser/ and one click deletes it again. Stealth cost
+// exists only after that explicit click, same ledger as start.
+
+func browserDlPlatform(arch string) string {
+	switch arch {
+	case "amd64":
+		return "linux64"
+	case "arm64":
+		return "linux-arm64"
+	}
+	return ""
+}
+
+func pickBrowserDlURL(index []byte, platform string) (string, string, error) {
+	var doc struct {
+		Channels map[string]struct {
+			Version   string `json:"version"`
+			Downloads map[string][]struct {
+				Platform string `json:"platform"`
+				URL      string `json:"url"`
+			} `json:"downloads"`
+		} `json:"channels"`
+	}
+	if err := json.Unmarshal(index, &doc); err != nil {
+		return "", "", err
+	}
+	stable, ok := doc.Channels["Stable"]
+	if !ok {
+		return "", "", errors.New("下载索引里没有 Stable 通道")
+	}
+	for _, d := range stable.Downloads["chrome-headless-shell"] {
+		if d.Platform != platform {
+			continue
+		}
+		u, err := url.Parse(d.URL)
+		if err != nil || u.Scheme != "https" || u.Host != "storage.googleapis.com" {
+			return "", "", errors.New("下载地址不合规，已拒绝")
+		}
+		return d.URL, stable.Version, nil
+	}
+	return "", "", fmt.Errorf("官方没有 %s 的无头浏览器包", platform)
+}
+
+func unzipBrowser(zipPath, dest string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	var total int64
+	for _, f := range zr.File {
+		clean := filepath.Clean(f.Name)
+		if clean == "." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+			return fmt.Errorf("压缩包路径不合规: %s", f.Name)
+		}
+		target := filepath.Join(dest, clean)
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		total += int64(f.UncompressedSize64)
+		if total > 800<<20 {
+			return errors.New("解压体积超限，已中止")
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		mode := f.Mode().Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+		if err != nil {
+			rc.Close()
+			return err
+		}
+		_, err = io.Copy(out, io.LimitReader(rc, 800<<20))
+		rc.Close()
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func dirSizeMB(root string) int {
+	var total int64
+	_ = filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return int(total >> 20)
+}
+
+func (m *browserMgr) setDl(pct int, msg string) {
+	m.mu.Lock()
+	m.dlPct, m.dlMsg = pct, msg
+	m.mu.Unlock()
+}
+
+func downloadHeadlessBrowser() error {
+	platform := browserDlPlatform(runtime.GOARCH)
+	if platform == "" {
+		return fmt.Errorf("这个架构（%s）没有官方无头浏览器包", runtime.GOARCH)
+	}
+	root := consoleFileRoot()
+	client := &http.Client{Timeout: 15 * time.Minute}
+	browserState.setDl(1, "查询官方最新稳定版…")
+	resp, err := client.Get("https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json")
+	if err != nil {
+		return fmt.Errorf("查询下载索引失败: %v", err)
+	}
+	index, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != 200 {
+		return errors.New("查询下载索引失败（网络或官方源异常）")
+	}
+	dlURL, version, err := pickBrowserDlURL(index, platform)
+	if err != nil {
+		return err
+	}
+	browserState.setDl(2, "下载无头浏览器 "+version+"（约 132MB）…")
+	resp, err = client.Get(dlURL)
+	if err != nil {
+		return fmt.Errorf("下载失败: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("下载失败，官方源返回 %d", resp.StatusCode)
+	}
+	tmpZip := filepath.Join(root, ".tmp-browser-dl.zip")
+	out, err := os.OpenFile(tmpZip, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	var done int64
+	buf := make([]byte, 256<<10)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				out.Close()
+				os.Remove(tmpZip)
+				return werr
+			}
+			done += int64(n)
+			if done > 400<<20 {
+				out.Close()
+				os.Remove(tmpZip)
+				return errors.New("下载体积超限，已中止")
+			}
+			if resp.ContentLength > 0 {
+				browserState.setDl(2+int(done*88/resp.ContentLength), "下载无头浏览器 "+version+"…")
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			out.Close()
+			os.Remove(tmpZip)
+			return fmt.Errorf("下载中断: %v", rerr)
+		}
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(tmpZip)
+		return err
+	}
+	defer os.Remove(tmpZip)
+	browserState.setDl(92, "解压中…")
+	tmpDir := filepath.Join(root, ".tmp-browser-new")
+	_ = os.RemoveAll(tmpDir)
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return err
+	}
+	if err := unzipBrowser(tmpZip, tmpDir); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return fmt.Errorf("解压失败: %v", err)
+	}
+	// Locate the binary inside the unpacked tree before swapping.
+	found := ""
+	_ = filepath.Walk(tmpDir, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() && info.Name() == "chrome-headless-shell" {
+			found = path
+		}
+		return nil
+	})
+	if found == "" {
+		_ = os.RemoveAll(tmpDir)
+		return errors.New("包里没找到浏览器本体，已放弃")
+	}
+	_ = os.Chmod(found, 0o755)
+	dest := filepath.Join(root, browserDlDir)
+	_ = os.RemoveAll(dest)
+	if err := os.Rename(tmpDir, dest); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return err
+	}
+	bin := downloadedBrowserPath()
+	if bin == "" {
+		return errors.New("装完却找不到本体（目录结构异常）")
+	}
+	// Smoke it: missing system libs are the usual failure on
+	// panel images; say so plainly instead of failing at start.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--version")
+	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=" + root}
+	outBytes, verr := cmd.CombinedOutput()
+	if verr != nil {
+		return fmt.Errorf("已下载但跑不起来，多半缺系统库：%s", strings.TrimSpace(string(outBytes)))
+	}
+	browserState.setDl(100, "无头浏览器 "+version+" 已就绪（"+strings.TrimSpace(string(outBytes))+"），点启动浏览器")
+	return nil
 }
 
 // browserGate is the memory floor king set: headless from
@@ -3855,7 +4104,10 @@ func (e *engine) browserStart(mode string, force bool) error {
 	}
 	bin := findBrowserBinary()
 	if bin == "" {
-		return errors.New("没找到 Chromium：面板镜像没装的话，把 chromium 可执行文件放进工作目录（文件管理/终端），或换带浏览器的镜像")
+		return errors.New("没找到浏览器本体：点上面「一键下载无头浏览器」，或把 chromium 可执行文件放进工作目录")
+	}
+	if mode == "headful" && strings.Contains(filepath.Base(bin), "headless-shell") {
+		return errors.New("下载的是无头版，只能无头模式；有头需要面板镜像自带完整 Chromium + Xvfb")
 	}
 	browserState.mu.Lock()
 	defer browserState.mu.Unlock()
@@ -3984,13 +4236,16 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		browserState.mu.Lock()
 		running := browserState.cdp != nil
 		mode := browserState.mode
+		dlBusy, dlPct, dlMsg := browserState.dlBusy, browserState.dlPct, browserState.dlMsg
 		browserState.mu.Unlock()
 		e.mu.Lock()
 		savedMode, script := e.saved.BrowserMode, e.saved.BrowserScript
 		e.mu.Unlock()
 		return map[string]any{"running": running, "mode": mode,
 			"saved_mode": savedMode, "script": script,
-			"binary": findBrowserBinary(), "mem_limit_mb": e.memLimitMB}
+			"binary": findBrowserBinary(), "mem_limit_mb": e.memLimitMB,
+			"dl_busy": dlBusy, "dl_pct": dlPct, "dl_msg": dlMsg,
+			"dl_installed_mb": dirSizeMB(filepath.Join(consoleFileRoot(), browserDlDir))}
 	}
 	switch body.Op {
 	case "status":
@@ -4011,6 +4266,39 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 			e.saved = next
 			e.mu.Unlock()
 		}
+		_ = enc.Encode(status())
+		return
+	case "install":
+		browserState.mu.Lock()
+		if browserState.dlBusy {
+			browserState.mu.Unlock()
+			_ = enc.Encode(map[string]string{"error": "正在下载，别重复点"})
+			return
+		}
+		browserState.dlBusy, browserState.dlPct, browserState.dlMsg = true, 0, "准备下载…"
+		browserState.mu.Unlock()
+		go func() {
+			err := downloadHeadlessBrowser()
+			browserState.mu.Lock()
+			browserState.dlBusy = false
+			if err != nil {
+				browserState.dlMsg = err.Error()
+			}
+			browserState.mu.Unlock()
+		}()
+		_ = enc.Encode(status())
+		return
+	case "uninstall":
+		browserState.mu.Lock()
+		if browserState.dlBusy {
+			browserState.mu.Unlock()
+			_ = enc.Encode(map[string]string{"error": "正在下载，等它完或失败再删"})
+			return
+		}
+		browserState.stopLocked()
+		browserState.dlMsg = ""
+		browserState.mu.Unlock()
+		_ = os.RemoveAll(filepath.Join(consoleFileRoot(), browserDlDir))
 		_ = enc.Encode(status())
 		return
 	case "stop":
@@ -4297,6 +4585,8 @@ func (e *engine) consolePage() string {
 </section><section class="page" id="page-browser"><div class="card"><h2>浏览器（可选，默认关）</h2>
 <div class="row"><span>模式</span><select id="bwMode"><option value="headless">无头（512MB+）</option><option value="headful">有头 Xvfb（768MB+）</option></select></div>
 <div class="row"><span>强制开启（内存不够也硬开）</span><input type="checkbox" id="bwForce" style="width:auto"></div>
+<div class="btns" style="margin-top:10px"><button class="primary" onclick="bwInstall()">一键下载无头浏览器</button><button onclick="bwUninstall()">删除已下载浏览器</button></div>
+<div class="hint">翼龙镜像本来没浏览器。点下载才从官方拉无头版（下载约 132MB、解压占盘约 270MB，x86/arm64 自动选），不点不占盘；删掉就恢复原样。系统库缺失会明说。</div>
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="bwStart()">启动浏览器</button><button onclick="bwOp({op:'stop'})">停止</button></div>
 <div class="hint" id="bwInfo">加载中…</div>
 <div class="trow"><input id="bwUrl" placeholder="输入网址，如 example.com" autocomplete="off"><button class="primary" onclick="bwNav()">打开</button></div>
@@ -4309,7 +4599,7 @@ func (e *engine) consolePage() string {
 <button class="mini" onclick="bwCopy()">复制网页选中文字</button><button class="mini" onclick="bwWipe()">清除浏览器数据</button></div>
 <label>油猴脚本（保存后注入，新页面自动生效）</label><textarea id="bwScript" spellcheck="false" placeholder="// ==UserScript== ..."></textarea>
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="bwSaveScript()">保存并注入脚本</button><button onclick="bwStatus()">刷新状态</button></div>
-<div class="hint">隐蔽性账：默认关、不自启，不开等于没这功能；开启后是真 Chromium 进程（ps/内存看得见）、工作目录留 cache-profile 数据、浏览流量正常出站。浏览器本体不打包（100MB+ 塞不进小面板），用面板镜像自带 Chromium，或把 chromium 可执行文件放进工作目录。</div>
+<div class="hint">隐蔽性账：默认关、不自启，不开等于没这功能；开启后是真 Chromium 进程（ps/内存看得见）、工作目录留 cache-profile 数据、浏览流量正常出站。本体不打包进程序（小面板形态保住）；一键下载的无头版占盘约 270MB 在 cache-browser，删除即清。有头模式仍需镜像自带完整 Chromium + Xvfb。</div>
 <div class="hint" id="bwMsg" style="color:#c0392b"></div></div>
 </section><section class="page" id="page-settings"><div class="card"><h2>常用设置</h2>
 <div class="row"><span>隧道</span><select id="tunnel_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
@@ -4464,9 +4754,12 @@ function bwNote(t){document.getElementById('bwMsg').textContent=t||''}
 async function bwStatus(){try{const j=await bwApi({op:'status'});bwRunning=!!j.running;
 if(j.saved_mode)document.getElementById('bwMode').value=j.saved_mode;
 if(document.getElementById('bwScript').value===''&&j.script)document.getElementById('bwScript').value=j.script;
-document.getElementById('bwInfo').textContent=(j.running?'运行中（'+(j.mode==='headful'?'有头':'无头')+'）':'未启动')+' · 内存上限 '+(j.mem_limit_mb||'?')+'MB · 浏览器本体 '+(j.binary||'没找到（放 chromium 到工作目录）');
+document.getElementById('bwInfo').textContent=(j.running?'运行中（'+(j.mode==='headful'?'有头':'无头')+'）':'未启动')+' · 内存上限 '+(j.mem_limit_mb||'?')+'MB · 浏览器本体 '+(j.binary||'没找到，点一键下载')+(j.dl_installed_mb?' · 已下载占盘 '+j.dl_installed_mb+'MB':'')+(j.dl_busy?' · 下载中 '+j.dl_pct+'%':'')+(j.dl_msg?' · '+j.dl_msg:'');
+if(j.dl_busy)setTimeout(bwStatus,2000);
 if(bwRunning&&!bwTimer)bwTimer=setInterval(bwShot,900);if(!bwRunning&&bwTimer){clearInterval(bwTimer);bwTimer=null}
 if(bwRunning)bwShot()}catch(e){bwNote('浏览器状态获取失败')}}
+async function bwInstall(){if(!confirm('从官方下载无头浏览器？下载约 132MB、占盘约 270MB，可一键删除。'))return;const j=await bwApi({op:'install'});bwNote(j.error||'开始下载，进度看上面状态行');bwStatus()}
+async function bwUninstall(){if(!confirm('删除已下载的浏览器本体（约 270MB）？浏览数据 cache-profile 不动。'))return;const j=await bwApi({op:'uninstall'});bwNote(j.error||'已删除');bwStatus()}
 async function bwStart(){bwNote('启动中…');const j=await bwApi({op:'start',mode:document.getElementById('bwMode').value,force:document.getElementById('bwForce').checked});bwNote(j.error||'已启动');bwStatus()}
 async function bwOp(body){const j=await bwApi(body);bwNote(j.error||'');if(body.op==='stop')bwStatus();else if(bwRunning)setTimeout(bwShot,400)}
 async function bwNav(){await bwOp({op:'nav',url:document.getElementById('bwUrl').value})}
