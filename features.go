@@ -4400,6 +4400,13 @@ func browserEnv(root string) []string {
 	if fc := filepath.Join(consoleFileRoot(), browserDlDir, "fonts.conf"); fileExists(fc) {
 		env = append(env, "FONTCONFIG_FILE="+fc)
 	}
+	// libxkbcommon (Chrome) looks up keymaps under the compiled
+	// /usr/share/X11/xkb, absent on panel images; point it at
+	// the downloaded xkb-data when present.
+	if xk := filepath.Join(consoleFileRoot(), browserDlDir, "xvfb-root",
+		"usr", "share", "X11", "xkb"); fileExists(filepath.Join(xk, "rules", "evdev")) {
+		env = append(env, "XKB_CONFIG_ROOT="+xk)
+	}
 	// CA bundle: downloaded one wins, else the system bundle.
 	// (Chrome/NSS also reads the p11-kit trust module wired by
 	// ensureBrowserCerts; SSL_CERT_FILE covers OpenSSL users.)
@@ -4954,7 +4961,7 @@ func ensureBrowserCerts(client *http.Client) error {
 				[]byte("module: "+trust+"\n"), 0o644)
 		}
 	}
-	if fileExists(marker) {
+	if fileExists(marker) && browserCertsReady(certDir, browserLibDir()) {
 		wireTrust()
 		return nil
 	}
@@ -4987,7 +4994,23 @@ func ensureBrowserCerts(client *http.Client) error {
 	}
 	wireTrust()
 	_ = os.MkdirAll(certDir, 0o755)
+	if !browserCertsReady(certDir, browserLibDir()) {
+		// Do not stamp .ready on a half-healed chain: the next
+		// start must retry instead of trusting the marker.
+		return errors.New("证书库补齐不完整（CA bundle 或 NSS .chk 缺失）")
+	}
 	return os.WriteFile(marker, []byte("ok\n"), 0o644)
+}
+
+// browserCertsReady is the heal verdict the .ready marker
+// alone used to fake: a real CA bundle on disk and the NSS
+// integrity sidecar next to libsoftokn3.
+func browserCertsReady(certDir, libDir string) bool {
+	info, err := os.Stat(filepath.Join(certDir, "ca-certificates.crt"))
+	if err != nil || info.Size() < 10000 {
+		return false
+	}
+	return fileExists(filepath.Join(libDir, "libsoftokn3.chk"))
 }
 
 // ensureLibs is the check-and-fill loop: smoke, parse the
@@ -5067,12 +5090,32 @@ func patchXvfbBytes(raw []byte) ([]byte, bool) {
 
 // ensureXvfb returns (binary, xkbdir, cwd). Empty xkbdir/cwd
 // means the system Xvfb is used as-is.
-func ensureXvfb(client *http.Client) (string, string, string, error) {
-	if xpath, err := exec.LookPath("Xvfb"); err == nil && fileExists("/usr/bin/xkbcomp") {
-		return xpath, "", "", nil
+// xkbcompWrapper is the shim Xvfb actually invokes (via the
+// patched ./xkbdir path). xkbcomp 1.4 ignores the -R<dir>
+// Xvfb passes for include lookup and searches only the
+// compiled /usr/share/X11/xkb -- absent on panel images, so
+// downloaded Xvfb died with "Failed to activate virtual core
+// keyboard" after its socket already appeared (king 1950
+// black screen; reproduced locally hiding /usr/share/X11).
+// -I<dir> is the include path xkbcomp does honour.
+func xkbcompWrapper(xkbcomp, xkbdir string) string {
+	q := func(v string) string {
+		return "'" + strings.ReplaceAll(v, "'", "'\\''") + "'"
 	}
-	if fileExists("/usr/bin/Xvfb") && fileExists("/usr/bin/xkbcomp") {
-		return "/usr/bin/Xvfb", "", "", nil
+	return "#!/bin/sh\nexec " + q(xkbcomp) + " -I" + q(xkbdir) + " \"$@\"\n"
+}
+
+func ensureXvfb(client *http.Client) (string, string, string, error) {
+	// System Xvfb only when its keymap data is really there:
+	// binary+xkbcomp without /usr/share/X11/xkb dies the same
+	// keyboard death as the downloaded one did.
+	if fileExists("/usr/share/X11/xkb/rules/evdev") {
+		if xpath, err := exec.LookPath("Xvfb"); err == nil && fileExists("/usr/bin/xkbcomp") {
+			return xpath, "", "", nil
+		}
+		if fileExists("/usr/bin/Xvfb") && fileExists("/usr/bin/xkbcomp") {
+			return "/usr/bin/Xvfb", "", "", nil
+		}
 	}
 	root := consoleFileRoot()
 	xroot := xvfbRoot()
@@ -5112,18 +5155,16 @@ func ensureXvfb(client *http.Client) (string, string, string, error) {
 		if err := os.WriteFile(bin, patched, 0o755); err != nil {
 			return "", "", "", err
 		}
-		_ = os.MkdirAll(filepath.Join(xroot, "xkbdir"), 0o755)
-		link := filepath.Join(xroot, "xkbdir", "xkbcomp")
-		_ = os.Remove(link)
-		if err := os.Symlink(xkbcomp, link); err != nil {
-			data, rerr := os.ReadFile(xkbcomp)
-			if rerr != nil {
-				return "", "", "", rerr
-			}
-			if err := os.WriteFile(link, data, 0o755); err != nil {
-				return "", "", "", err
-			}
-		}
+	}
+	// Always (re)write the xkbcomp wrapper, healing installs
+	// from <=1950 that have the old symlink. Remove first:
+	// writing through the symlink would overwrite the real
+	// xkbcomp binary with the shim and recurse forever.
+	_ = os.MkdirAll(filepath.Join(xroot, "xkbdir"), 0o755)
+	link := filepath.Join(xroot, "xkbdir", "xkbcomp")
+	_ = os.Remove(link)
+	if err := os.WriteFile(link, []byte(xkbcompWrapper(xkbcomp, xkbdir)), 0o755); err != nil {
+		return "", "", "", err
 	}
 	if _, err := ensureLibs(bin, root, client, xvfbSeeds, "-version"); err != nil {
 		return "", "", "", err
@@ -5374,6 +5415,29 @@ func (m *browserMgr) stopLocked() {
 	}
 }
 
+// captureScreenshot tries the surface capture first, then
+// the plain viewport capture: fromSurface can hang/error on
+// software-rendered headful surfaces while the plain path
+// still returns a frame.
+func captureScreenshot(cdp *cdpClient) (map[string]any, error) {
+	res, err := cdp.call("Page.captureScreenshot", map[string]any{
+		"format": "jpeg", "quality": 55, "captureBeyondViewport": false,
+		"fromSurface": true})
+	if err == nil && res["data"] != nil {
+		return res, nil
+	}
+	res2, err2 := cdp.call("Page.captureScreenshot", map[string]any{
+		"format": "jpeg", "quality": 55, "captureBeyondViewport": false,
+		"fromSurface": false})
+	if err2 == nil && res2["data"] != nil {
+		return res2, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, err2
+}
+
 func (e *engine) browserStart(mode string, force bool) error {
 	if mode != "headful" {
 		mode = "headless"
@@ -5477,14 +5541,20 @@ func (e *engine) browserStart(mode string, force bool) error {
 		env = append(env, "DISPLAY="+disp)
 		// Verify it actually came up; a dead Xvfb otherwise
 		// surfaces as a mute Chrome CDP timeout.
+		// Socket alone is not alive: downloaded Xvfb creates
+		// the listening socket, then dies compiling the
+		// keymap. Require socket + process still present
+		// after a settle window.
 		alive := false
 		for i := 0; i < 20; i++ {
 			time.Sleep(150 * time.Millisecond)
 			if _, err := os.Stat("/tmp/.X11-unix/X" + strings.TrimPrefix(disp, ":")); err == nil {
-				alive = true
-				break
-			}
-			if xc.ProcessState != nil && xc.ProcessState.Exited() {
+				time.Sleep(700 * time.Millisecond)
+				if syscall.Kill(xc.Process.Pid, 0) == nil {
+					if _, err := os.Stat("/tmp/.X11-unix/X" + strings.TrimPrefix(disp, ":")); err == nil {
+						alive = true
+					}
+				}
 				break
 			}
 		}
@@ -5503,6 +5573,7 @@ func (e *engine) browserStart(mode string, force bool) error {
 		"--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
 		"--disable-extensions", "--no-first-run", "--mute-audio",
 		"--disable-crash-reporter", "--no-default-browser-check",
+		"--disable-gpu-sandbox", "--disable-component-update",
 		// Headful under Xvfb: force compositor stages so
 		// captureScreenshot gets a real frame, not a black
 		// surface (king's 1949 black screen).
@@ -5517,6 +5588,12 @@ func (e *engine) browserStart(mode string, force bool) error {
 	}
 	if mode == "headless" {
 		args = append([]string{"--headless=new"}, args...)
+	} else {
+		// Headful under Xvfb has no real GPU and the panel has
+		// no mesa dri drivers at their compiled path; pin
+		// ANGLE to the bundled SwiftShader so the surface
+		// actually draws instead of staying black.
+		args = append(args, "--use-angle=swiftshader")
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = root
@@ -5594,9 +5671,7 @@ func (e *engine) browserStart(mode string, force bool) error {
 	var shotErr error
 	for i := 0; i < 6 && !shotOK; i++ {
 		var res map[string]any
-		res, shotErr = cdp.call("Page.captureScreenshot", map[string]any{
-			"format": "jpeg", "quality": 55, "captureBeyondViewport": false,
-			"fromSurface": true})
+		res, shotErr = captureScreenshot(cdp)
 		shotOK = shotErr == nil && res["data"] != nil
 		if !shotOK {
 			time.Sleep(500 * time.Millisecond)
@@ -5609,8 +5684,11 @@ func (e *engine) browserStart(mode string, force bool) error {
 			browserState.stopLocked()
 		}
 		browserState.mu.Unlock()
+		// Report the screenshot error itself first: the stderr
+		// tail alone misled 1950 diagnosis (an unrelated
+		// variations SSL line stood in for the real failure).
 		if tail := logTail.tail(); tail != "" {
-			return fail(fmt.Errorf("浏览器画面起不来：%s", tail))
+			return fail(fmt.Errorf("浏览器画面起不来：%v（浏览器日志：%s）", err, tail))
 		}
 		return fail(fmt.Errorf("浏览器画面起不来：%v", err))
 	}
@@ -5827,9 +5905,7 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 	switch body.Op {
 	case "shot":
 		_, _ = cdp.call("Page.bringToFront", nil)
-		res, e2 := cdp.call("Page.captureScreenshot", map[string]any{
-			"format": "jpeg", "quality": 55, "captureBeyondViewport": false,
-			"fromSurface": true})
+		res, e2 := captureScreenshot(cdp)
 		if e2 != nil {
 			err = e2
 			break

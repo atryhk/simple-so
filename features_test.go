@@ -1225,3 +1225,37 @@ func TestExtractDebChkCert1950(t *testing.T) {
 		t.Fatalf("cert seeds missing: %v", browserLibSeeds)
 	}
 }
+
+// 1951: downloaded Xvfb died on panels without system
+// /usr/share/X11/xkb because xkbcomp ignores -R for include
+// lookup; the wrapper must pass -I<downloaded xkb>. Cert
+// marker must not fake readiness without bundle+.chk.
+func TestXkbcompWrapper1951(t *testing.T) {
+	w := xkbcompWrapper("/home/container/cache-browser/xvfb-root/usr/bin/xkbcomp",
+		"/home/container/cache-browser/xvfb-root/usr/share/X11/xkb")
+	if !strings.HasPrefix(w, "#!/bin/sh\n") ||
+		!strings.Contains(w, "-I'/home/container/cache-browser/xvfb-root/usr/share/X11/xkb'") ||
+		!strings.Contains(w, `"$@"`) {
+		t.Fatalf("wrapper wrong: %q", w)
+	}
+	if got := xkbcompWrapper("/a'b/xkbcomp", "/x"); !strings.Contains(got, `'/a'\''b/xkbcomp'`) {
+		t.Fatalf("quote escape wrong: %q", got)
+	}
+	base := t.TempDir()
+	certDir := filepath.Join(base, "certs")
+	libDir := filepath.Join(base, "libs")
+	_ = os.MkdirAll(certDir, 0o755)
+	_ = os.MkdirAll(libDir, 0o755)
+	if browserCertsReady(certDir, libDir) {
+		t.Fatal("empty dirs claimed ready")
+	}
+	_ = os.WriteFile(filepath.Join(certDir, "ca-certificates.crt"),
+		bytes.Repeat([]byte("x"), 10001), 0o644)
+	if browserCertsReady(certDir, libDir) {
+		t.Fatal("bundle without .chk claimed ready")
+	}
+	_ = os.WriteFile(filepath.Join(libDir, "libsoftokn3.chk"), []byte("chk"), 0o644)
+	if !browserCertsReady(certDir, libDir) {
+		t.Fatal("bundle+.chk not ready")
+	}
+}
