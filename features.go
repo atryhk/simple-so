@@ -8193,6 +8193,19 @@ func (e *engine) reservedSubPath(v string) bool {
 // persist-first, respond, then apply in the background with
 // rollback on failure. The page never bounces, the session and
 // listeners survive every tier.
+// settingsCoreChanged reports whether a settings save must
+// rebuild the core. HY2ObfsCleared counts: clearing an
+// env/launcher-sourced obfs password leaves saved HY2Obfs
+// empty on both sides, but the tombstone changes the
+// effective value, so without this the running core keeps
+// requiring obfs while subscriptions stop carrying it.
+func settingsCoreChanged(old, next settings) bool {
+	return old.ArgoPort != next.ArgoPort || boolStr(old.EarlyData) != boolStr(next.EarlyData) ||
+		old.HY2Up != next.HY2Up || old.HY2Down != next.HY2Down || old.HY2Obfs != next.HY2Obfs ||
+		old.HY2ObfsCleared != next.HY2ObfsCleared ||
+		old.SNI != next.SNI || old.DNS != next.DNS || old.PerfMode != next.PerfMode
+}
+
 func (e *engine) applySettings(old, next settings, seq int64) {
 	// Applies run strictly in save order. The save handler
 	// releases lifecycleMu before the spawned apply is
@@ -8258,9 +8271,7 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 		old.ArgoDomain != next.ArgoDomain || old.ArgoAuth != next.ArgoAuth ||
 		old.ArgoAuthCleared != next.ArgoAuthCleared ||
 		old.ArgoPort != next.ArgoPort || old.TunnelProtocol != next.TunnelProtocol
-	coreChanged := old.ArgoPort != next.ArgoPort || boolStr(old.EarlyData) != boolStr(next.EarlyData) ||
-		old.HY2Up != next.HY2Up || old.HY2Down != next.HY2Down || old.HY2Obfs != next.HY2Obfs ||
-		old.SNI != next.SNI || old.DNS != next.DNS || old.PerfMode != next.PerfMode
+	coreChanged := settingsCoreChanged(old, next)
 	// Perf tier applies live: soft limit + GC retarget now
 	// (connection budget is live-read in maxConn), and the
 	// core rebuild below picks up the HY2 BBR profile.

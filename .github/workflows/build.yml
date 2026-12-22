@@ -208,6 +208,29 @@ jobs:
               echo "::error::release exists but manifest asset unreadable; refusing to publish blind"
               exit 1
             fi
+            # Launcher-only bumps publish through launcher-sync
+            # without moving the manifest, so the manifest check
+            # above cannot see a newer launcher. Compare the
+            # remote launcher build too: a rerun of this older
+            # build must not upload its stale launchers over it.
+            if gh release download latest --pattern app.py \
+                 --output /tmp/release-app.py --clobber 2>/dev/null; then
+              remote_launcher_v="$(grep -oE '^_BUILD_VERSION = [0-9]+' /tmp/release-app.py | grep -oE '[0-9]+' || true)"
+              case "$remote_launcher_v" in
+                ''|*[!0-9]*)
+                  echo "::error::release launcher version unreadable; refusing to publish blind"
+                  exit 1 ;;
+                *)
+                  if [ "$remote_launcher_v" -gt "$local_v" ]; then
+                    echo "::error::release launcher already at $remote_launcher_v, refusing to downgrade to $local_v (old run rerun?)"
+                    exit 1
+                  fi
+                  echo "release launcher at $remote_launcher_v, local $local_v: monotonic ok" ;;
+              esac
+            else
+              echo "::error::release exists but launcher asset unreadable; refusing to publish blind"
+              exit 1
+            fi
           elif printf '%s' "$release_err" | grep -qiE 'release not found|HTTP 404'; then
             echo "::warning::no release yet; bootstrap publish"
           else

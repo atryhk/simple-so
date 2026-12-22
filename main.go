@@ -105,7 +105,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121965"
+var buildVersion = "2026121966"
 
 // ---------- state ----------
 
@@ -5014,9 +5014,10 @@ func (e *engine) heal(tcpOK, udpOK, httpOK, vmessOK bool) {
 // living). Registration alone does not prove traffic flows:
 // a connector can stay registered while the data plane is
 // dead. Every jittered few minutes it fetches our own tunnel
-// hostname root like an ordinary visitor; three consecutive
-// failures withdraw tunnel nodes, the third restarts the connector
-// mechanism as the console button. No panel-log detail: at
+// hostname root like an ordinary visitor; two consecutive
+// failures withdraw tunnel nodes, and failures spanning
+// probeRestartWindow restart the connector mechanism as the
+// console button. No panel-log detail: at
 // most the neutral retrying line the supervisor already uses.
 func (e *engine) tunnelProbeLoop() {
 	ps := &tunnelProbeState{}
@@ -5052,14 +5053,27 @@ func (e *engine) tunnelProbeLoop() {
 }
 
 // maxUnverifiedRounds bounds registered-but-never-reachable:
-// about six minutes of 45s verify rounds, then the connector
-// restarts instead of holding unpublished nodes forever.
-const maxUnverifiedRounds = 8
+// about nine minutes of 45s verify rounds, then the connector
+// restarts instead of holding unpublished nodes forever. The
+// window is deliberately long: a quick-tunnel restart changes
+// the hostname, and a shorter window turned brief egress
+// trouble into a hostname rotation.
+const maxUnverifiedRounds = 12
+
+// probeRestartWindow is how long data-plane probe failures
+// must span before the connector restarts. Withdrawal stays
+// at two consecutive failures (publish honestly), but the
+// probe measures the whole server-egress -> edge -> origin
+// chain: egress DNS/routing trouble fails probes while the
+// connector is still alive, and restarting then kills a
+// working tunnel and rotates the quick hostname for nothing.
+const probeRestartWindow = 9 * time.Minute
 
 // tunnelProbeState is the probe loop's failure counting across
 // ticks, factored out so tests can drive ticks without waits.
 type tunnelProbeState struct {
 	fails      int
+	firstFail  time.Time // first failure of the current streak
 	epoch      uint64
 	host       string
 	withdrawn  bool // nodes withdrawn at fails==2, awaiting recovery/restart
@@ -5192,6 +5206,10 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 	}
 	if ps.epoch != epoch || ps.host != host {
 		ps.fails, ps.epoch, ps.host = 0, epoch, host
+		ps.firstFail = time.Time{}
+	}
+	if ps.fails == 0 {
+		ps.firstFail = time.Now()
 	}
 	ps.fails++
 	debugf("remote probe failed count=%d", ps.fails)
@@ -5208,7 +5226,7 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 		e.mu.Unlock()
 		e.publishNodes()
 	}
-	if ps.fails >= 3 {
+	if ps.fails >= 3 && time.Since(ps.firstFail) >= probeRestartWindow {
 		ps.reset()
 		e.noteTunnelDataDeath()
 		logf("site: remote connection unavailable, retrying")

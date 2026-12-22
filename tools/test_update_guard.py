@@ -28,7 +28,7 @@ WANT = {"_parse_version", "_should_replace", "_encode_blob",
         "_fetch_to_file", "_clamp_timeout", "_set_read_timeout",
         "_secure_url", "_set_trial", "_mark_trial_started",
         "_recover_crashed_update", "_fsync_parent",
-        "_atomic_write_bytes", "_atomic_copy_file"}
+        "_atomic_write_bytes", "_atomic_copy_file", "_update_codec"}
 
 
 def load(data_dir):
@@ -50,6 +50,15 @@ def load(data_dir):
         "_usable_codec": lambda p: os.path.isfile(p) and b"jpeg_status" in open(p, "rb").read(),
         "_sha256_file": lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest(),
         "_stable_pick": lambda domain, options: options[0],
+        "_asset_refresh_disabled": lambda: False,
+        "_sweep_codec_temps": lambda: None,
+        "_host_machine": lambda: "x86_64",
+        "_swapped_decoy": lambda p: os.path.isfile(p) and b"jpeg_status" not in open(p, "rb").read(),
+        "_manifest_url": lambda: "https://example.com/manifest.json",
+        "_fetch_manifest": lambda timeout, attempts: None,
+        "_arch_matches": lambda p: True,
+        "_is_our_codec": lambda p: b"jpeg_status" in open(p, "rb").read(),
+        "_MAX_CODEC_SIZE": 64 << 20,
         "_deployment_suffix": lambda: "abc123",
         "_outbound_ua": lambda: "test/1.0",
         "base64": base64, "hashlib": hashlib, "json": json,
@@ -137,6 +146,22 @@ def main():
         ns["_recover_crashed_update"]()
         assert ns["_read_bad_sha"]() == good_new
         assert open(target, "rb").read() == b"good jpeg_status"
+        # Probation window + offline: forgiven death leaves the
+        # placeholder on disk and the good package in .prev;
+        # a failed manifest fetch must restore .prev instead
+        # of bricking, without blacklisting the trial.
+        open(backup, "wb").write(b"good jpeg_status")
+        open(target, "wb").write(b"plain placeholder")
+        trial2 = "d" * 64
+        ns["_set_trial"](trial2)
+        ns["_mark_trial_started"]()
+        ns["_recover_crashed_update"]()  # forgiven, placeholder stays
+        assert open(target, "rb").read() == b"plain placeholder"
+        got = ns["_update_codec"](target)  # manifest fetch fails
+        assert got == target, got
+        assert open(target, "rb").read() == b"good jpeg_status"
+        assert ns["_read_bad_sha"]() == good_new, "trial blacklisted"
+        assert "trial" not in ns["_read_seen_state"]()
         # Update timeout is clamped to a sane window.
         clamp = ns["_clamp_timeout"]
         for raw, want in [("6", 6.0), ("0", 1.0), ("-5", 1.0),

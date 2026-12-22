@@ -2873,10 +2873,10 @@ func TestCountryStaleSettleDoesNotCloseFreshGate(t *testing.T) {
 
 // ---------- 2026121932 batch ----------
 
-// Probe counting: the third consecutive failure must restart
-// the connector. Regression for the withdrawn-at-2 state
-// taking the unverified/verify branch forever (fails stuck
-// at 2, restart threshold unreachable).
+// Probe counting: failures spanning the restart window must
+// restart the connector. Regression for the withdrawn-at-2
+// state taking the unverified/verify branch forever (fails
+// stuck at 2, restart threshold unreachable).
 func TestProbeThirdFailureRestartsConnector(t *testing.T) {
 	t.Setenv("STATE_DIR", t.TempDir())
 	e := testEngine()
@@ -2895,11 +2895,22 @@ func TestProbeThirdFailureRestartsConnector(t *testing.T) {
 	if ps.fails != 2 || e.tunnelVerified {
 		t.Fatalf("after 2nd failure fails=%d verified=%v, want withdrawn", ps.fails, e.tunnelVerified)
 	}
+	// Brief egress trouble must not rotate the hostname:
+	// failures inside the restart window never restart.
+	e.tunnelProbeStep(ps)
+	e.tunnelProbeStep(ps)
+	select {
+	case <-e.tunnelRestart:
+		t.Fatal("probe failures inside restart window restarted connector")
+	default:
+	}
+	// Once failures span the window, the next failure restarts.
+	ps.firstFail = time.Now().Add(-probeRestartWindow - time.Minute)
 	e.tunnelProbeStep(ps)
 	select {
 	case <-e.tunnelRestart:
 	default:
-		t.Fatal("3rd consecutive probe failure did not restart connector")
+		t.Fatal("probe failures spanning restart window did not restart connector")
 	}
 	if ps.fails != 0 {
 		t.Fatalf("fails not reset after restart: %d", ps.fails)
@@ -3650,6 +3661,15 @@ func TestQC1963(t *testing.T) {
 	// env/launcher resurrect.
 	if c := cfgCandidates(settings{HY2ObfsCleared: true}, settings{HY2Obfs: "x"}, "hy2_obfs"); c != nil {
 		t.Fatalf("hy2_obfs tombstone leaked: %v", c)
+	}
+	// Clearing an env/launcher-sourced obfs password changes
+	// only the tombstone (saved stays empty): that must still
+	// rebuild the core or subscriptions and server disagree.
+	if !settingsCoreChanged(settings{}, settings{HY2ObfsCleared: true}) {
+		t.Fatal("HY2ObfsCleared change did not count as core change")
+	}
+	if settingsCoreChanged(settings{HY2ObfsCleared: true}, settings{HY2ObfsCleared: true}) {
+		t.Fatal("identical settings counted as core change")
 	}
 	// deb index streaming: long Depends line survives.
 	idx := &debIndex{pkgs: map[string]debPkg{}, prov: map[string]string{}}

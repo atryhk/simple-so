@@ -537,7 +537,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121965
+_BUILD_VERSION = 2026121966
 
 
 def _parse_version(value):
@@ -959,14 +959,6 @@ def _update_codec(local_path):
     is re-fetched on this start. Falls back to a usable local copy
     on every failure; returns None only when there is no usable
     local copy and the fetch failed too."""
-    if _asset_refresh_disabled():
-        # A plain placeholder can never load as the service codec
-        # and updates are off, so say so instead of handing it to
-        # the loader. Other files (even wrong-arch) go through so
-        # _check_codec_arch can name the real problem.
-        if os.path.isfile(local_path) and not _swapped_decoy(local_path):
-            return local_path
-        return None
     _sweep_codec_temps()
     arch = _host_machine()
     have_local = os.path.isfile(local_path)
@@ -975,11 +967,46 @@ def _update_codec(local_path):
     def fallback():
         if usable:
             return local_path
+        # Probation window + offline: the disk target may be
+        # only the swapped placeholder while the previous good
+        # package still sits in .prev. Restoring it beats
+        # bricking on a failed manifest fetch. The trial is
+        # not convicted (one death is forgiven), so clear the
+        # marker without recording bad: the next online start
+        # retries the update as a fresh probation.
+        backup = _backup_path()
+        target = os.path.join(_APP_DIR, "libjpeg.so")
+        if (os.path.abspath(backup) != os.path.abspath(local_path)
+                and _usable_codec(backup)):
+            try:
+                backup_sha = _sha256_file(backup)
+            except OSError:
+                backup_sha = ""
+            if backup_sha and backup_sha != _read_bad_sha():
+                try:
+                    _atomic_copy_file(backup, target, 0o644)
+                    _set_trial(None)
+                    print("%s: codec library restored from previous "
+                          "copy (update unavailable)"
+                          % _log_prefix(), flush=True)
+                    return target
+                except OSError:
+                    pass
         if have_local and not _swapped_decoy(local_path):
             # Wrong architecture or truncated file: hand it back so
             # _check_codec_arch can name the real problem.
             return local_path
         return None
+
+    if _asset_refresh_disabled():
+        # A plain placeholder can never load as the service codec
+        # and updates are off, so say so instead of handing it to
+        # the loader. Other files (even wrong-arch) go through so
+        # _check_codec_arch can name the real problem. A usable
+        # .prev still wins over bricking (fallback restores it).
+        if os.path.isfile(local_path) and not _swapped_decoy(local_path):
+            return local_path
+        return fallback()
 
     if not _secure_url(_manifest_url()):
         print("%s: update address is not https, update skipped"

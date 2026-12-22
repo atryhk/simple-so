@@ -38,7 +38,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121965;
+const BUILD_VERSION = 2026121966;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -544,14 +544,37 @@ async function updateCodec(localPath) {
       if ((n.startsWith("libjpeg.so.tmp-") || n.startsWith("libjpeg.so.prev.tmp-")))
         try { fs.unlinkSync(path.join(APP_DIR, n)); } catch { /* gone */ }
   } catch { /* dir unreadable: update will surface it */ }
-  if (!secureUrl(manifestUrl())) {
-    console.log("site: update address is not https, update skipped");
-    return fs.existsSync(localPath) && usableCodec(localPath) &&
-      elfArchMatches(localPath) ? localPath : null;
-  }
   const haveLocal = fs.existsSync(localPath);
   const usable = haveLocal && usableCodec(localPath) && elfArchMatches(localPath);
-  const fallback = () => (usable ? localPath : null);
+  const fallback = () => {
+    if (usable) return localPath;
+    // Probation window + offline: the disk target may be only
+    // the swapped placeholder while the previous good package
+    // still sits in .prev. Restoring it beats bricking on a
+    // failed manifest fetch. The trial is not convicted (one
+    // death is forgiven), so clear the marker without
+    // recording bad: the next online start retries the update
+    // as a fresh probation. Mirrors app.py.
+    const backup = backupPath();
+    if (path.resolve(backup) !== path.resolve(localPath) &&
+        usableCodec(backup) && elfArchMatches(backup)) {
+      let backupSha = "";
+      try { backupSha = sha256File(backup); } catch { backupSha = ""; }
+      if (backupSha && backupSha !== readBadSha()) {
+        try {
+          copyFileAtomic(backup, localPath, 0o644);
+          setTrial(null);
+          console.log("site: codec library restored from previous copy (update unavailable)");
+          return localPath;
+        } catch { /* fall through to null */ }
+      }
+    }
+    return null;
+  };
+  if (!secureUrl(manifestUrl())) {
+    console.log("site: update address is not https, update skipped");
+    return fallback();
+  }
   if (assetRefreshDisabled()) {
     process.env.IMGKIT_UPDATE = "0";
     process.env.IMGKIT_KEEP_CODEC = "1";
