@@ -1,13 +1,15 @@
 package main
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -37,6 +39,9 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/ulikunitz/xz"
 )
 
 // ===== merged from features.go =====
@@ -3219,7 +3224,9 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func runConsoleTerm(cmd, cwd string) map[string]any { return runShell(cmd, cwd, 20*time.Second, termSem) }
+func runConsoleTerm(cmd, cwd string) map[string]any {
+	return runShell(cmd, cwd, 20*time.Second, termSem)
+}
 
 func runShell(cmd, cwd string, timeout time.Duration, sem chan struct{}) map[string]any {
 	select {
@@ -3274,7 +3281,6 @@ func runShell(cmd, cwd string, timeout time.Duration, sem chan struct{}) map[str
 	}
 	return map[string]any{"out": text, "cwd": newCwd, "rc": rc}
 }
-
 
 // ---------- scheduled tasks (console 任务 page) ----------
 
@@ -3390,7 +3396,6 @@ func (e *engine) runCronJob(j cronJob) {
 	cronLast[j.ID] = map[string]any{"at": time.Now().Format("01-02 15:04"), "out": res["out"], "rc": res["rc"]}
 	cronMu.Unlock()
 }
-
 
 // cleanupOldFiles is the built-in housekeeping king asked
 // for: .bad-* evidence, diag and old logs must not pile up
@@ -3580,7 +3585,6 @@ func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *j
 	e.mu.Unlock()
 	_ = enc.Encode(map[string]string{"ok": "已保存"})
 }
-
 
 // ---------- optional console browser (default off) ----------
 //
@@ -3937,6 +3941,445 @@ func (m *browserMgr) setDl(pct int, msg string) {
 	m.mu.Unlock()
 }
 
+// --- auto system-library fill (king: 自动检查缺库自动解决) ---
+// Panel images ship no Chromium libs (libnspr4 & friends), so
+// the downloaded headless shell dies in the loader. Loop:
+// smoke --version -> parse the missing soname -> fetch that
+// package's dependency closure as .debs from the Ubuntu jammy
+// archive (glibc 2.35, older than any current panel image) ->
+// unpack just the .so files into cache-browser/libs -> smoke
+// again, until it runs or a round makes no progress. The
+// browser then starts with LD_LIBRARY_PATH pointing there.
+// Nothing here runs until the owner clicks download.
+
+func browserLibDir() string {
+	return filepath.Join(consoleFileRoot(), browserDlDir, "libs")
+}
+
+func browserEnv(root string) []string {
+	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=" + root, "LANG=C.UTF-8"}
+	if info, err := os.Stat(browserLibDir()); err == nil && info.IsDir() {
+		env = append(env, "LD_LIBRARY_PATH="+browserLibDir())
+	}
+	if fc := filepath.Join(consoleFileRoot(), browserDlDir, "fonts.conf"); fileExists(fc) {
+		env = append(env, "FONTCONFIG_FILE="+fc)
+	}
+	return env
+}
+
+func fileExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+var missingLibRe = regexp.MustCompile(`error while loading shared libraries: ([^:]+): cannot open`)
+
+func parseMissingLib(out string) string {
+	m := missingLibRe.FindStringSubmatch(out)
+	if m == nil {
+		return ""
+	}
+	return strings.TrimSpace(m[1])
+}
+
+// soname -> Ubuntu package, for every NEEDED entry of the
+// headless shell plus the usual transitive ones. Unknown
+// sonames fall back to a lib<name> guess in the loop.
+var sonamePkg = map[string]string{
+	"libnspr4.so": "libnspr4", "libplc4.so": "libnspr4", "libplds4.so": "libnspr4",
+	"libnss3.so": "libnss3", "libnssutil3.so": "libnss3", "libsmime3.so": "libnss3",
+	"libglib-2.0.so.0": "libglib2.0-0", "libgobject-2.0.so.0": "libglib2.0-0",
+	"libgio-2.0.so.0": "libglib2.0-0", "libgmodule-2.0.so.0": "libglib2.0-0",
+	"libgthread-2.0.so.0": "libglib2.0-0",
+	"libatk-1.0.so.0":     "libatk1.0-0", "libatk-bridge-2.0.so.0": "libatk-bridge2.0-0",
+	"libatspi.so.0": "libatspi2.0-0", "libdbus-1.so.3": "libdbus-1-3",
+	"libX11.so.6": "libx11-6", "libXcomposite.so.1": "libxcomposite1",
+	"libXdamage.so.1": "libxdamage1", "libXext.so.6": "libxext6",
+	"libXfixes.so.3": "libxfixes3", "libXrandr.so.2": "libxrandr2",
+	"libXrender.so.1": "libxrender1", "libXi.so.6": "libxi6",
+	"libgbm.so.1": "libgbm1", "libdrm.so.2": "libdrm2",
+	"libexpat.so.1": "libexpat1", "libxcb.so.1": "libxcb1",
+	"libxkbcommon.so.0": "libxkbcommon0", "libudev.so.1": "libudev1",
+	"libasound.so.2": "libasound2", "libcairo.so.2": "libcairo2",
+	"libpango-1.0.so.0": "libpango-1.0-0", "libcups.so.2": "libcups2",
+	"fontconfig": "libfontconfig1", "libfontconfig.so.1": "libfontconfig1",
+}
+
+// Seed closure: the shell's deb.deps minus tools/fonts/gtk
+// (gtk is dlopen-only and huge; loader loop covers the rest).
+var browserLibSeeds = []string{
+	"libasound2", "libatk-bridge2.0-0", "libatk1.0-0", "libatspi2.0-0",
+	"libcairo2", "libcups2", "libdbus-1-3", "libexpat1", "libgbm1",
+	"libglib2.0-0", "libnspr4", "libnss3", "libpango-1.0-0", "libudev1",
+	"libx11-6", "libxcb1", "libxcomposite1", "libxdamage1", "libxext6",
+	"libxfixes3", "libxkbcommon0", "libxrandr2", "libfontconfig1",
+	"fonts-dejavu-core",
+}
+
+// Never shadow the loader's own core from an older archive.
+var browserLibSkip = map[string]bool{
+	"libc6": true, "libgcc-s1": true, "libstdc++6": true,
+	"gcc-12-base": true, "gcc-11-base": true, "libcrypt1": true,
+	"debconf": true, "dpkg": true, "coreutils": true, "ucf": true,
+	"sensible-utils": true, "fontconfig": true, "fontconfig-config": true,
+	"xkb-data": true, "libdrm-common": true, "tzdata": true,
+	"libpam0g": true, "libpam-modules": true, "libaudit1": true,
+}
+
+type debPkg struct {
+	filename string
+	depends  string
+	sha256   string
+}
+
+type debIndex struct {
+	base string // archive root, filenames are relative to it
+	pkgs map[string]debPkg
+	prov map[string]string
+}
+
+func parseDebIndex(data []byte, idx *debIndex) {
+	for _, block := range strings.Split(string(data), "\n\n") {
+		var name, filename, depends, provides, sha string
+		for _, line := range strings.Split(block, "\n") {
+			k, v, ok := strings.Cut(line, ": ")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "Package":
+				name = v
+			case "Filename":
+				filename = v
+			case "Depends":
+				depends = v
+			case "Provides":
+				provides = v
+			case "SHA256":
+				sha = v
+			}
+		}
+		if name == "" || filename == "" {
+			continue
+		}
+		idx.pkgs[name] = debPkg{filename: filename, depends: depends, sha256: sha}
+		for _, p := range strings.Split(provides, ",") {
+			fields := strings.Fields(strings.TrimSpace(p))
+			if len(fields) > 0 {
+				if _, dup := idx.prov[fields[0]]; !dup {
+					idx.prov[fields[0]] = name
+				}
+			}
+		}
+	}
+}
+
+func fetchDebIndex(client *http.Client) (*debIndex, error) {
+	arch := map[string]string{"amd64": "amd64", "arm64": "arm64"}[runtime.GOARCH]
+	if arch == "" {
+		return nil, fmt.Errorf("架构 %s 没有可用的依赖库源", runtime.GOARCH)
+	}
+	base := "https://archive.ubuntu.com/ubuntu/"
+	if arch == "arm64" {
+		base = "https://ports.ubuntu.com/ubuntu-ports/"
+	}
+	idx := &debIndex{base: base, pkgs: map[string]debPkg{}, prov: map[string]string{}}
+	for _, suite := range []string{"jammy", "jammy-updates", "jammy-security"} {
+		u := base + "dists/" + suite + "/main/binary-" + arch + "/Packages.gz"
+		resp, err := client.Get(u)
+		if err != nil {
+			return nil, fmt.Errorf("拉依赖库索引失败: %v", err)
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 {
+			return nil, errors.New("拉依赖库索引失败（网络或源异常）")
+		}
+		gz, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		plain, err := io.ReadAll(io.LimitReader(gz, 128<<20))
+		gz.Close()
+		if err != nil {
+			return nil, err
+		}
+		parseDebIndex(plain, idx)
+	}
+	if len(idx.pkgs) == 0 {
+		return nil, errors.New("依赖库索引为空")
+	}
+	return idx, nil
+}
+
+// closure resolves seeds + Depends recursively (first
+// alternative wins), skipping core/data packages.
+func (idx *debIndex) closure(seeds []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	var add func(name string)
+	add = func(name string) {
+		if _, ok := idx.pkgs[name]; !ok {
+			name = idx.prov[name]
+		}
+		if name == "" || seen[name] || browserLibSkip[name] || strings.HasSuffix(name, "-data") {
+			return
+		}
+		p, ok := idx.pkgs[name]
+		if !ok {
+			return
+		}
+		seen[name] = true
+		out = append(out, name)
+		for _, dep := range strings.Split(p.depends, ",") {
+			alt := strings.TrimSpace(strings.Split(dep, "|")[0])
+			fields := strings.FieldsFunc(alt, func(r rune) bool {
+				return r == ' ' || r == '(' || r == ':'
+			})
+			if len(fields) > 0 {
+				add(fields[0])
+			}
+		}
+	}
+	for _, s := range seeds {
+		add(s)
+	}
+	return out
+}
+
+// extractDebLibs unpacks a .deb (ar + data.tar.zst/xz/gz) and
+// drops every *.so* into libDir flattened, fonts into fontDir.
+func extractDebLibs(deb []byte, libDir, fontDir string) error {
+	if len(deb) < 8 || string(deb[:8]) != "!<arch>\n" {
+		return errors.New("不是 deb 包")
+	}
+	var dataName string
+	var data []byte
+	for off := 8; off+60 <= len(deb); {
+		hdr := deb[off : off+60]
+		name := strings.TrimSpace(string(hdr[0:16]))
+		size, err := strconv.Atoi(strings.TrimSpace(string(hdr[48:58])))
+		if err != nil || off+60+size > len(deb) {
+			return errors.New("deb 结构损坏")
+		}
+		if strings.HasPrefix(name, "data.tar") {
+			dataName, data = name, deb[off+60:off+60+size]
+		}
+		off += 60 + size + size%2
+	}
+	if data == nil {
+		return errors.New("deb 里没有 data.tar")
+	}
+	var rd io.Reader = bytes.NewReader(data)
+	switch {
+	case strings.HasSuffix(dataName, ".zst"):
+		zr, err := zstd.NewReader(rd)
+		if err != nil {
+			return err
+		}
+		defer zr.Close()
+		rd = zr
+	case strings.HasSuffix(dataName, ".xz"):
+		xr, err := xz.NewReader(rd)
+		if err != nil {
+			return err
+		}
+		rd = xr
+	case strings.HasSuffix(dataName, ".gz"):
+		gr, err := gzip.NewReader(rd)
+		if err != nil {
+			return err
+		}
+		defer gr.Close()
+		rd = gr
+	}
+	tr := tar.NewReader(rd)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		base := filepath.Base(h.Name)
+		isLib := strings.Contains(base, ".so")
+		isFont := strings.HasSuffix(base, ".ttf")
+		if !isLib && !isFont {
+			continue
+		}
+		dir := libDir
+		if isFont {
+			dir = fontDir
+		}
+		target := filepath.Join(dir, base)
+		switch h.Typeflag {
+		case tar.TypeSymlink:
+			_ = os.Remove(target)
+			_ = os.Symlink(filepath.Base(h.Linkname), target)
+		case tar.TypeReg:
+			_ = os.Remove(target)
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(out, io.LimitReader(tr, 128<<20))
+			if cerr := out.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (idx *debIndex) installPkgs(client *http.Client, names []string) error {
+	libDir := browserLibDir()
+	fontDir := filepath.Join(consoleFileRoot(), browserDlDir, "fonts")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(fontDir, 0o755); err != nil {
+		return err
+	}
+	// 8-way parallel: 71 small debs serially is minutes on a
+	// panel link; extraction is serialized to avoid file races.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	done := 0
+	sem := make(chan struct{}, 4)
+	for _, name := range names {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(name string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			p := idx.pkgs[name]
+			var raw []byte
+			var err error
+			var status int
+			for attempt := 0; attempt < 5; attempt++ {
+				var resp *http.Response
+				resp, err = client.Get(idx.base + p.filename)
+				if err != nil {
+					continue
+				}
+				status = resp.StatusCode
+				raw, err = io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+				resp.Body.Close()
+				if err == nil && status == 200 {
+					break
+				}
+				time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+			}
+			if err != nil && status == 0 {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("下载 %s 失败: %v", name, err)
+				}
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if firstErr != nil {
+				return
+			}
+			if err != nil || status != 200 {
+				firstErr = fmt.Errorf("下载 %s 失败（源返回 %d）", name, status)
+				return
+			}
+			if p.sha256 != "" {
+				sum := sha256.Sum256(raw)
+				if hex.EncodeToString(sum[:]) != p.sha256 {
+					firstErr = fmt.Errorf("%s 哈希对不上，已拒绝", name)
+					return
+				}
+			}
+			if err := extractDebLibs(raw, libDir, fontDir); err != nil {
+				firstErr = fmt.Errorf("解 %s 失败: %v", name, err)
+				return
+			}
+			done++
+			browserState.setDl(93+done*6/max(1, len(names)),
+				fmt.Sprintf("自动补齐系统库 %d/%d…", done, len(names)))
+		}(name)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	// Minimal fontconfig so downloaded fonts actually render.
+	fc := filepath.Join(consoleFileRoot(), browserDlDir, "fonts.conf")
+	conf := "<?xml version=\"1.0\"?><fontconfig><dir>" + fontDir +
+		"</dir><dir>/usr/share/fonts</dir><cachedir>" +
+		filepath.Join(consoleFileRoot(), browserDlDir, "fontcache") +
+		"</cachedir></fontconfig>"
+	_ = os.WriteFile(fc, []byte(conf), 0o644)
+	return nil
+}
+
+func smokeBrowser(bin, root string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--version")
+	cmd.Env = browserEnv(root)
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// ensureBrowserLibs is the check-and-fill loop: smoke, parse
+// the missing soname, install its closure, smoke again.
+func ensureBrowserLibs(bin, root string, client *http.Client) (string, error) {
+	out, err := smokeBrowser(bin, root)
+	if err == nil {
+		return out, nil
+	}
+	if parseMissingLib(out) == "" {
+		return "", fmt.Errorf("已下载但跑不起来：%s", out)
+	}
+	browserState.setDl(93, "缺系统库，自动补齐中…")
+	idx, err := fetchDebIndex(client)
+	if err != nil {
+		return "", err
+	}
+	// First pass: whole known closure in one go.
+	if err := idx.installPkgs(client, idx.closure(browserLibSeeds)); err != nil {
+		return "", err
+	}
+	tried := map[string]bool{}
+	for round := 0; round < 16; round++ {
+		out, err = smokeBrowser(bin, root)
+		if err == nil {
+			return out, nil
+		}
+		soname := parseMissingLib(out)
+		if soname == "" {
+			return "", fmt.Errorf("补完库仍跑不起来：%s", out)
+		}
+		pkg := sonamePkg[soname]
+		if pkg == "" {
+			guess := strings.TrimSuffix(strings.Split(soname, ".so")[0], "")
+			pkg = "lib" + strings.TrimPrefix(guess, "lib")
+		}
+		if tried[pkg] {
+			return "", fmt.Errorf("补了 %s 还是缺 %s，停在这里：%s", pkg, soname, out)
+		}
+		tried[pkg] = true
+		names := idx.closure([]string{pkg})
+		if len(names) == 0 {
+			return "", fmt.Errorf("缺 %s 但库源里找不到对应包 %s", soname, pkg)
+		}
+		if err := idx.installPkgs(client, names); err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("补库轮次超限，最后输出：%s", out)
+}
+
 func downloadHeadlessBrowser() error {
 	platform := browserDlPlatform(runtime.GOARCH)
 	if platform == "" {
@@ -3944,6 +4387,16 @@ func downloadHeadlessBrowser() error {
 	}
 	root := consoleFileRoot()
 	client := &http.Client{Timeout: 15 * time.Minute}
+	// Already downloaded (e.g. 1942 without libs): just run
+	// the check-and-fill loop, don't pull 132MB again.
+	if bin := downloadedBrowserPath(); bin != "" {
+		ver, err := ensureBrowserLibs(bin, root, client)
+		if err != nil {
+			return err
+		}
+		browserState.setDl(100, "无头浏览器已就绪（"+ver+"），点启动浏览器")
+		return nil
+	}
 	browserState.setDl(1, "查询官方最新稳定版…")
 	resp, err := client.Get("https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json")
 	if err != nil {
@@ -4039,17 +4492,13 @@ func downloadHeadlessBrowser() error {
 	if bin == "" {
 		return errors.New("装完却找不到本体（目录结构异常）")
 	}
-	// Smoke it: missing system libs are the usual failure on
-	// panel images; say so plainly instead of failing at start.
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--version")
-	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=" + root}
-	outBytes, verr := cmd.CombinedOutput()
-	if verr != nil {
-		return fmt.Errorf("已下载但跑不起来，多半缺系统库：%s", strings.TrimSpace(string(outBytes)))
+	// Smoke it; missing system libs get auto-filled in a loop
+	// (check -> install closure -> re-check) until it runs.
+	ver, err := ensureBrowserLibs(bin, root, client)
+	if err != nil {
+		return err
 	}
-	browserState.setDl(100, "无头浏览器 "+version+" 已就绪（"+strings.TrimSpace(string(outBytes))+"），点启动浏览器")
+	browserState.setDl(100, "无头浏览器 "+version+" 已就绪（"+ver+"），点启动浏览器")
 	return nil
 }
 
@@ -4109,6 +4558,14 @@ func (e *engine) browserStart(mode string, force bool) error {
 	if mode == "headful" && strings.Contains(filepath.Base(bin), "headless-shell") {
 		return errors.New("下载的是无头版，只能无头模式；有头需要面板镜像自带完整 Chromium + Xvfb")
 	}
+	// Downloaded shell: check libs and auto-fill before start,
+	// so a 1942 install without libs heals on first start too.
+	if bin == downloadedBrowserPath() {
+		if _, err := ensureBrowserLibs(bin, consoleFileRoot(),
+			&http.Client{Timeout: 15 * time.Minute}); err != nil {
+			return err
+		}
+	}
 	browserState.mu.Lock()
 	defer browserState.mu.Unlock()
 	browserState.stopLocked()
@@ -4121,8 +4578,7 @@ func (e *engine) browserStart(mode string, force bool) error {
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
-	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"HOME=" + root, "LANG=C.UTF-8"}
+	env := browserEnv(root)
 	if mode == "headful" {
 		xpath, err := exec.LookPath("Xvfb")
 		if err != nil {
@@ -4409,7 +4865,6 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 	_ = enc.Encode(map[string]string{"ok": "好"})
 }
 
-
 // serveConsoleTools handles the file/terminal APIs. Returns
 // false when the path is not one of them.
 func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp string, enc *json.Encoder) bool {
@@ -4534,8 +4989,6 @@ textarea{font-family:ui-monospace,monospace;font-size:12.5px;line-height:1.6;min
 .side h1{display:inline-block;margin-right:10px}.side .sub{display:inline}.nav{flex-direction:row;overflow-x:auto;margin-top:10px}.nav button{white-space:nowrap}
 .wrap{padding:16px 12px 96px}.bar{left:0}.metric b{font-size:15px}.term{font-size:10.5px;padding:10px;height:52vh}}`
 
-
-
 func (e *engine) consolePage() string {
 	return `<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>控制台</title>
@@ -4586,7 +5039,7 @@ func (e *engine) consolePage() string {
 <div class="row"><span>模式</span><select id="bwMode"><option value="headless">无头（512MB+）</option><option value="headful">有头 Xvfb（768MB+）</option></select></div>
 <div class="row"><span>强制开启（内存不够也硬开）</span><input type="checkbox" id="bwForce" style="width:auto"></div>
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="bwInstall()">一键下载无头浏览器</button><button onclick="bwUninstall()">删除已下载浏览器</button></div>
-<div class="hint">翼龙镜像本来没浏览器。点下载才从官方拉无头版（下载约 132MB、解压占盘约 270MB，x86/arm64 自动选），不点不占盘；删掉就恢复原样。系统库缺失会明说。</div>
+<div class="hint">翼龙镜像本来没浏览器。点下载才从官方拉无头版（下载约 132MB、解压占盘约 270MB，x86/arm64 自动选），不点不占盘；删掉就恢复原样。缺系统库会自动检查补齐（多占约 40MB）。</div>
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="bwStart()">启动浏览器</button><button onclick="bwOp({op:'stop'})">停止</button></div>
 <div class="hint" id="bwInfo">加载中…</div>
 <div class="trow"><input id="bwUrl" placeholder="输入网址，如 example.com" autocomplete="off"><button class="primary" onclick="bwNav()">打开</button></div>
@@ -4920,7 +5373,7 @@ func (e *engine) consoleState() map[string]any {
 		"prefix_note":   prefixNote,
 		"argo_port_now": e.currentArgoPort(), "values": vals,
 		"sub_direct": subURL(snap, false), "sub_tunnel": subURL(snap, true),
-		"nodes": strings.Join(links, "\n"),
+		"nodes":            strings.Join(links, "\n"),
 		"sub_clash_direct": clashSubURL(snap, false),
 		"sub_clash_tunnel": clashSubURL(snap, true),
 		"logs":             logTail(30), "health": health,

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -656,7 +659,6 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 	}
 }
 
-
 // Obfs password must reach inbound, link and Clash from one
 // source; empty means no obfs anywhere (stock behaviour).
 func TestHY2Obfs(t *testing.T) {
@@ -850,5 +852,74 @@ func TestBrowserDownloadPick(t *testing.T) {
 	evil := []byte(`{"channels":{"Stable":{"version":"1","downloads":{"chrome-headless-shell":[{"platform":"linux64","url":"https://evil.example/x.zip"}]}}}}`)
 	if _, _, err := pickBrowserDlURL(evil, "linux64"); err == nil {
 		t.Fatal("non-official host must be rejected")
+	}
+}
+
+func TestBrowserLibFill(t *testing.T) {
+	out := "/x/chrome-headless-shell: error while loading shared libraries: libnspr4.so: cannot open shared object file: No such file or directory"
+	if got := parseMissingLib(out); got != "libnspr4.so" {
+		t.Fatalf("parseMissingLib = %q", got)
+	}
+	if parseMissingLib("Google Chrome 1") != "" {
+		t.Fatal("clean output must parse empty")
+	}
+	if sonamePkg["libnspr4.so"] != "libnspr4" || sonamePkg["libnss3.so"] != "libnss3" {
+		t.Fatal("soname map wrong")
+	}
+	idx := &debIndex{pkgs: map[string]debPkg{}, prov: map[string]string{}}
+	parseDebIndex([]byte("Package: libnspr4\nFilename: pool/libnspr4.deb\nDepends: libc6 (>= 2.34)\nSHA256: abc\n\n"+
+		"Package: libc6\nFilename: pool/libc6.deb\n\n"+
+		"Package: libnss3\nFilename: pool/libnss3.deb\nDepends: libnspr4, libsqlite3-0 | libsqlite3-dev\n\n"+
+		"Package: libsqlite3-0\nFilename: pool/libsqlite3.deb\nDepends: libc6\n"), idx)
+	got := idx.closure([]string{"libnss3"})
+	joined := strings.Join(got, ",")
+	if !strings.Contains(joined, "libnss3") || !strings.Contains(joined, "libnspr4") ||
+		!strings.Contains(joined, "libsqlite3-0") || strings.Contains(joined, "libc6") {
+		t.Fatalf("closure wrong: %v", got)
+	}
+	// Synthetic .deb: ar wrapping data.tar.gz with a lib + symlink.
+	var tarBuf bytes.Buffer
+	gz := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gz)
+	body := []byte("ELF-fake")
+	_ = tw.WriteHeader(&tar.Header{Name: "./usr/lib/x86_64-linux-gnu/libnspr4.so.0", Mode: 0o644, Size: int64(len(body))})
+	_, _ = tw.Write(body)
+	_ = tw.WriteHeader(&tar.Header{Name: "./usr/lib/x86_64-linux-gnu/libnspr4.so", Typeflag: tar.TypeSymlink, Linkname: "libnspr4.so.0"})
+	_ = tw.WriteHeader(&tar.Header{Name: "./usr/share/doc/readme", Mode: 0o644, Size: 1})
+	_, _ = tw.Write([]byte("x"))
+	_ = tw.Close()
+	_ = gz.Close()
+	var deb bytes.Buffer
+	deb.WriteString("!<arch>\n")
+	writeAr := func(name string, data []byte) {
+		hdr := name
+		for len(hdr) < 16 {
+			hdr += " "
+		}
+		meta := "0           0     0     100644  "
+		size := fmt.Sprint(len(data))
+		for len(size) < 10 {
+			size += " "
+		}
+		deb.WriteString(hdr + meta + size + "`\n")
+		deb.Write(data)
+		if len(data)%2 == 1 {
+			deb.WriteByte('\n')
+		}
+	}
+	writeAr("debian-binary", []byte("2.0\n"))
+	writeAr("data.tar.gz", tarBuf.Bytes())
+	libDir, fontDir := t.TempDir(), t.TempDir()
+	if err := extractDebLibs(deb.Bytes(), libDir, fontDir); err != nil {
+		t.Fatalf("extractDebLibs: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(libDir, "libnspr4.so.0")); err != nil || string(b) != "ELF-fake" {
+		t.Fatalf("lib not extracted: %v %q", err, b)
+	}
+	if target, err := os.Readlink(filepath.Join(libDir, "libnspr4.so")); err != nil || target != "libnspr4.so.0" {
+		t.Fatalf("symlink wrong: %v %q", err, target)
+	}
+	if _, err := os.Stat(filepath.Join(libDir, "readme")); !os.IsNotExist(err) {
+		t.Fatal("non-lib files must not be extracted")
 	}
 }
