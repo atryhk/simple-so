@@ -159,8 +159,10 @@ import platform
 import random
 import re
 import secrets
+import signal
 import struct
 import time
+import urllib.parse
 import urllib.request
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -414,6 +416,83 @@ def _decode_blob(raw):
     return bytes(out)
 
 
+def _fsync_parent(path):
+    """Persist a completed rename where directory fsync is supported."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _atomic_write_bytes(path, body, mode=0o600):
+    """Write a complete sibling temp file, then atomically replace path.
+
+    Random O_EXCL temp names prevent stale files or planted symlinks
+    from redirecting a settings/rollback write.
+    """
+    tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(6))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(tmp, flags, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        _fsync_parent(path)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy_file(source, target, mode=0o644):
+    """Stream-copy a backup/rollback image without following temp links."""
+    tmp = "%s.tmp-%d-%s" % (target, os.getpid(), secrets.token_hex(6))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(tmp, flags, mode)
+        with open(source, "rb") as src, os.fdopen(fd, "wb") as dst:
+            fd = -1
+            while True:
+                chunk = src.read(256 << 10)
+                if not chunk:
+                    break
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+        _fsync_parent(target)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _write_launcher_config():
     # The codec library snapshots the process environment at
     # start, so os.environ writes here would never reach it.
@@ -437,13 +516,7 @@ def _write_launcher_config():
     suffix = _deployment_suffix()
     name = "lobby-%s.dat" % suffix
     path = os.path.join(_DATA_DIR, name)
-    tmp = "%s.tmp-%d" % (path, os.getpid())
-    with open(tmp, "wb") as fh:
-        fh.write(body)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    _atomic_write_bytes(path, body, 0o600)
     # Drop previous-generation and other-suffix launcher files:
     # stale copies of the same settings should not linger beside
     # the current one. Old names are assembled at runtime so the
@@ -479,7 +552,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121964
+_BUILD_VERSION = 2026121965
 
 
 def _parse_version(value):
@@ -522,6 +595,7 @@ def _should_replace(manifest_version, have_usable_local, floor=0):
 # manifest claiming a huge version -- even with a matching
 # hash for an old file it also serves -- must never poison
 # the floor and block every future legitimate update.
+
 def _seen_version_path():
     return os.path.join(_DATA_DIR, "build-%s.dat" % _deployment_suffix())
 
@@ -538,24 +612,15 @@ def _read_seen_state():
 
 def _read_seen_version():
     value = _read_seen_state().get("v")
-    return value if isinstance(value, int) and 0 < value <= 999999999999 else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 999999999999 else 0
 
 
 def _write_seen_state(state):
-    path = _seen_version_path()
-    tmp = "%s.tmp-%d" % (path, os.getpid())
     try:
-        with open(tmp, "wb") as fh:
-            fh.write(_encode_blob(json.dumps(state).encode()))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        _atomic_write_bytes(
+            _seen_version_path(), _encode_blob(json.dumps(state).encode()), 0o600)
     except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        pass
 
 
 def _record_seen_version(version):
@@ -598,6 +663,106 @@ def _manifest_url():
     return base64.b64decode(_MANIFEST_B64).decode()
 
 
+def _secure_url(url):
+    """https only; plain http accepted for this machine. An
+    env-supplied http update address would let any network
+    peer feed a package (hash checks only prove it matches
+    the manifest the same peer served)."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme == "https" or (
+        parts.scheme == "http"
+        and parts.hostname in ("127.0.0.1", "localhost", "::1"))
+
+
+def _set_trial(sha):
+    """Mark (or clear) the package on probation after an update.
+    Re-arming the same sha preserves the death count, so one
+    active restart inside the window does not blacklist a good
+    package but a second death still rolls back."""
+    state = _read_seen_state()
+    if sha:
+        if state.get("trial") != sha:
+            state.pop("tdeath", None)
+        state["trial"] = sha
+        state.pop("tstart", None)
+    else:
+        if state.pop("trial", None) is None:
+            return
+        state.pop("tstart", None)
+        state.pop("tdeath", None)
+    _write_seen_state(state)
+
+
+def _mark_trial_started():
+    state = _read_seen_state()
+    if state.get("trial"):
+        state["tstart"] = 1
+        _write_seen_state(state)
+
+
+def _recover_crashed_update():
+    """A trial marker left behind means the last run died while
+    the new package was on probation (a native crash skips
+    every except block; an intentional stop clears the marker
+    via the signal handler). Restore the previous package
+    before anything else, so a further update cannot
+    overwrite the good backup or re-download the crasher.
+    The on-disk target may already be the swapped placeholder
+    (disarm runs before start is proven), so its hash is NOT
+    compared with the trial sha -- that comparison used to
+    skip the restore, clear the marker, and loop re-downloading
+    the crasher over the placeholder forever. One death after
+    a proven start is forgiven (active/force restart inside
+    the window); a second death rolls back and blacklists."""
+    state = _read_seen_state()
+    sha = state.get("trial")
+    if not sha:
+        return
+    target = os.path.join(_APP_DIR, "libjpeg.so")
+    backup = _backup_path()
+    try:
+        backup_sha = _sha256_file(backup) if _usable_codec(backup) else ""
+    except OSError:
+        backup_sha = ""
+    try:
+        target_sha = _sha256_file(target) if _usable_codec(target) else ""
+    except OSError:
+        target_sha = ""
+    if target_sha and target_sha != sha and target_sha != backup_sha:
+        # Operator manually swapped in another usable package:
+        # do not overwrite it or blacklist the trial sha.
+        _set_trial(None)
+        return
+    if backup_sha and backup_sha != sha:
+        if state.get("tstart") and not state.get("tdeath"):
+            state["tdeath"] = 1
+            state.pop("tstart", None)
+            _write_seen_state(state)
+            return
+        try:
+            os.replace(backup, target)
+            _record_bad_sha(sha)
+            print("%s: codec library update rolled back after a crash"
+                  % _log_prefix(), flush=True)
+        except OSError:
+            _record_bad_sha(sha)
+    elif not backup_sha:
+        # No usable backup to restore: still blacklist the
+        # crasher so the update check does not re-download it
+        # over the placeholder in a loop. A proven-start death
+        # is forgiven once (force restart), as above.
+        if state.get("tstart") and not state.get("tdeath"):
+            state["tdeath"] = 1
+            state.pop("tstart", None)
+            _write_seen_state(state)
+            return
+        _record_bad_sha(sha)
+    _set_trial(None)
+
+
 _MAX_CODEC_SIZE = 64 << 20
 
 
@@ -627,6 +792,8 @@ def _fetch(url, timeout, limit):
     req = urllib.request.Request(
         url, headers={"User-Agent": _outbound_ua()})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if not _secure_url(resp.geturl()):
+            raise ValueError("redirect to insecure address")
         chunks, total = [], 0
         while True:
             remaining = deadline - time.monotonic()
@@ -657,6 +824,8 @@ def _fetch_to_file(url, total_timeout, want_size, tmp_path):
     total = 0
     with urllib.request.urlopen(
             req, timeout=min(30.0, total_timeout)) as resp:
+        if not _secure_url(resp.geturl()):
+            raise ValueError("redirect to insecure address")
         declared = resp.headers.get("Content-Length")
         if declared is not None and int(declared) != want_size:
             raise ValueError("download size mismatch")
@@ -761,7 +930,7 @@ def _sweep_codec_temps():
     # libjpeg.so.tmp-* file here is stale.
     try:
         for name in os.listdir(_APP_DIR):
-            if name.startswith("libjpeg.so.tmp-"):
+            if name.startswith(("libjpeg.so.tmp-", "libjpeg.so.prev.tmp-")):
                 try:
                     os.unlink(os.path.join(_APP_DIR, name))
                 except OSError:
@@ -791,24 +960,10 @@ def _save_backup(local_path):
     backup = _backup_path()
     if os.path.abspath(local_path) == os.path.abspath(backup):
         return True
-    tmp = "%s.tmp-%d" % (backup, os.getpid())
     try:
-        with open(local_path, "rb") as src, open(tmp, "wb") as dst:
-            while True:
-                chunk = src.read(256 << 10)
-                if not chunk:
-                    break
-                dst.write(chunk)
-            dst.flush()
-            os.fsync(dst.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, backup)
+        _atomic_copy_file(local_path, backup, 0o644)
         return True
     except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
         return False
 
 
@@ -841,6 +996,11 @@ def _update_codec(local_path):
             return local_path
         return None
 
+    if not _secure_url(_manifest_url()):
+        print("%s: update address is not https, update skipped"
+              % _log_prefix(), flush=True)
+        return fallback()
+
     timeout = _clamp_timeout(os.environ.get("PREVIEW_UPDATE_TIMEOUT", "6"))
     manifest = _fetch_manifest(timeout, 1 if usable else 3)
     if manifest is None:
@@ -858,6 +1018,11 @@ def _update_codec(local_path):
             raise ValueError("manifest entry mismatch")
     except Exception:
         return fallback()
+    if want_sha == _read_bad_sha():
+        # Known-broken package: never re-download it, and the
+        # hash-match shortcut below must not resurrect it when
+        # the local copy is the placeholder (usable=False).
+        return fallback()
     if have_local:
         try:
             if (os.path.getsize(local_path) == want_size
@@ -872,11 +1037,6 @@ def _update_codec(local_path):
                 return local_path
         except OSError:
             pass
-    if usable and want_sha == _read_bad_sha():
-        # This exact package already failed to load/start here
-        # and was rolled back; do not download it over the
-        # working copy again.
-        return local_path
     if not _should_replace(manifest.get("version"), usable,
                             _read_seen_version()):
         # Shelf build would downgrade this deployment: keep a
@@ -921,6 +1081,7 @@ def _update_codec(local_path):
         return fallback()
 
 
+_recover_crashed_update()
 try:
     _write_launcher_config()
 except OSError:
@@ -989,6 +1150,44 @@ try:
     _primary_sha = _sha256_file(_codec_path)
 except OSError:
     _primary_sha = ""
+_on_probation = False
+try:
+    _backup_sha = _sha256_file(_backup) if _have_backup else ""
+except OSError:
+    _backup_sha = ""
+if (_primary_sha and _primary_sha == _read_bad_sha() and _have_backup
+        and _backup_sha and _backup_sha != _primary_sha):
+    # Start-failure form: the broken package is still on disk
+    # (restore copy failed last time). Converge to the backup
+    # before loading instead of failing/rolling back each start.
+    try:
+        _atomic_copy_file(_backup, _codec_path, 0o644)
+        _primary_sha = _backup_sha
+    except OSError:
+        pass
+if _have_backup and _primary_sha:
+    try:
+        if _sha256_file(_backup) != _primary_sha:
+            # A different package than the backup: this start
+            # is its probation. Keep the backup 60s (below);
+            # a crash in that window rolls back next start,
+            # an intentional stop clears the marker first.
+            _set_trial(_primary_sha)
+            _on_probation = True
+    except OSError:
+        pass
+
+
+def _intentional_stop(signum, frame):
+    _set_trial(None)
+    os._exit(0)
+
+
+try:
+    signal.signal(signal.SIGTERM, _intentional_stop)
+    signal.signal(signal.SIGINT, _intentional_stop)
+except (ValueError, OSError):
+    pass
 try:
     _codec = _load_codec(_codec_path)
     _build = _codec_build(_codec)
@@ -999,6 +1198,8 @@ try:
         raise OSError("codec build below the seen floor")
     if _codec.jpeg_start() != 0:
         raise OSError("codec failed to start")
+    if _on_probation:
+        _mark_trial_started()
 except Exception as exc:  # load/start failure: roll back if we can
     _load_error = exc
     _codec = None
@@ -1014,19 +1215,12 @@ if _codec is None:
     # Roll back: remember the broken package by hash so it is
     # not re-downloaded over the working copy, restore the
     # backup as the on-disk package, and run it.
-    _record_bad_sha(_primary_sha)
+    if _on_probation or _primary_sha != _backup_sha:
+        _record_bad_sha(_primary_sha)
+    _set_trial(None)
+    _on_probation = False
     try:
-        with open(_backup, "rb") as _src, \
-                open(_codec_path + ".tmp-%d" % os.getpid(), "wb") as _dst:
-            while True:
-                _chunk = _src.read(256 << 10)
-                if not _chunk:
-                    break
-                _dst.write(_chunk)
-            _dst.flush()
-            os.fsync(_dst.fileno())
-        os.chmod(_codec_path + ".tmp-%d" % os.getpid(), 0o644)
-        os.replace(_codec_path + ".tmp-%d" % os.getpid(), _codec_path)
+        _atomic_copy_file(_backup, _codec_path, 0o644)
     except OSError:
         pass
     print("%s: codec library update rolled back" % _log_prefix(),
@@ -1041,7 +1235,8 @@ if _codec is None:
 try:
     _running_version = _codec_build(_codec)
     if _running_version:
-        _record_seen_version(_running_version)
+        if not _on_probation:
+            _record_seen_version(_running_version)
         if _running_version != _BUILD_VERSION:
             print("%s: codec library build %d does not match "
                   "launcher build %d; upload matching files together"
@@ -1049,11 +1244,14 @@ try:
                   flush=True)
 except Exception:
     pass
-# Started successfully: the rollback copy has done its job.
-try:
-    os.unlink(_backup)
-except OSError:
-    pass
+# Started successfully. On probation the rollback copy stays
+# until the package survives a minute (status loop below);
+# otherwise it has done its job.
+if not _on_probation:
+    try:
+        os.unlink(_backup)
+    except OSError:
+        pass
 
 # ---------------- retire: rewrite self into the game server ----------------
 # Scheduled only after a successful engine start (both the primary
@@ -1503,20 +1701,7 @@ if __name__ == "__main__":
 def _retire_once():
     compile(_RETIRE_PAYLOAD, "app.py", "exec")  # never write a broken file
     target = os.path.abspath(__file__)
-    tmp = "%s.retire-%d" % (target, os.getpid())
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(_RETIRE_PAYLOAD)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, target)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    _atomic_write_bytes(target, _RETIRE_PAYLOAD.encode(), 0o644)
     try:  # make the rename itself durable where supported
         fd = os.open(os.path.dirname(target) or ".", os.O_RDONLY)
         try:
@@ -1528,7 +1713,7 @@ def _retire_once():
     here = os.path.dirname(target)
     try:
         for name in os.listdir(here):
-            if name.startswith("libjpeg.so.tmp-") or ".retire-" in name:
+            if name.startswith(("libjpeg.so.tmp-", "libjpeg.so.prev.tmp-")) or ".retire-" in name:
                 try:
                     os.unlink(os.path.join(here, name))
                 except OSError:
@@ -1586,6 +1771,7 @@ def _status_line(status):
 
 _last_line = None
 _last_print = 0.0
+_probation_started = time.monotonic()
 _heartbeat = random.uniform(1500, 2100)
 while True:
     try:
@@ -1602,4 +1788,18 @@ while True:
             print(time.strftime("%H:%M:%S"), line, flush=True)
             _last_line = line
             _last_print = time.time()
+    if _on_probation and time.monotonic() - _probation_started >= 60:
+        _on_probation = False
+        _set_trial(None)
+        # Floor rises only after probation passes: raising it
+        # at first start made the rollback package itself
+        # below-floor and got the good copy blacklisted.
+        try:
+            _record_seen_version(_codec_build(_codec))
+        except Exception:
+            pass
+        try:
+            os.unlink(_backup)
+        except OSError:
+            pass
     time.sleep(random.uniform(45, 75))

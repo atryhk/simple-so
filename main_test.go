@@ -3127,7 +3127,6 @@ func TestEnvScrub(t *testing.T) {
 	}
 }
 
-
 func TestEnvironBlockWhitelist(t *testing.T) {
 	orig := []byte("PATH=/usr/bin\x00TUNNEL_TOKEN=secret-value\x00HOME=/home/x\x00ADMIN_PASS=pw\x00LANG=C.UTF-8\x00")
 	// Pad to a realistic block size so the filler engages.
@@ -3162,12 +3161,11 @@ func TestEnvironBlockWhitelist(t *testing.T) {
 	}
 }
 
-
 func TestGuardPolicy(t *testing.T) {
 	// King's production shape: 256MB / 25% CPU on a VPS. This
 	// must record low-spec + hypervisor and still start.
 	flags, veto := assessGuard(guardInput{
-		env: map[string]string{"LD_PRELOAD": "  ", "LD_AUDIT": ""},
+		env:    map[string]string{"LD_PRELOAD": "  ", "LD_AUDIT": ""},
 		status: "TracerPid:\t0\n", cpuinfo: "flags: hypervisor\n",
 		memMB: 256, cpuQuota: 0.25, numCPU: 8,
 	})
@@ -3210,11 +3208,11 @@ func TestGuardPolicy(t *testing.T) {
 
 func TestGuardCoverRoutes(t *testing.T) {
 	e := &engine{
-		st: &state{VariantSalt: "0123456789abcdef"},
+		st:   &state{VariantSalt: "0123456789abcdef"},
 		port: 8443, publishPort: 8443, health: "ok",
 		guardSleep: true, startedAt: time.Now(),
 		quit: make(chan struct{}), connGov: newConnGovernor(),
-		httpSem: make(chan struct{}, 64),
+		httpSem: &httpRequestBudget{limit: 64},
 	}
 	h := e.handler()
 	get := func(path string) *httptest.ResponseRecorder {

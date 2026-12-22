@@ -52,7 +52,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121964;
+const BUILD_VERSION = 2026121965;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -193,8 +193,21 @@ function decodeBlob(raw) {
 // applies on creation (a stale tmp keeps its old, possibly
 // wider mode), and without fsync a crash can rename an empty
 // or partial file over the good one.
+function uniqueTempPath(target) {
+  return target + ".tmp-" + process.pid + "-" + crypto.randomBytes(8).toString("hex");
+}
+function syncParentDir(target) {
+  let fd;
+  try {
+    fd = fs.openSync(path.dirname(path.resolve(target)), "r");
+    fs.fsyncSync(fd);
+  } catch { /* directory fsync is not available on every host */ }
+  finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } } }
+}
 function writeFileDurable(tmp, body, mode) {
-  const fd = fs.openSync(tmp, "w", mode);
+  // wx is exclusive: stale temp files and planted symlinks are
+  // never followed or truncated by a settings/state write.
+  const fd = fs.openSync(tmp, "wx", mode);
   try {
     let off = 0;
     const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
@@ -208,6 +221,19 @@ function writeFileDurable(tmp, body, mode) {
     fs.closeSync(fd);
   }
   fs.chmodSync(tmp, mode);
+}
+function copyFileAtomic(source, target, mode) {
+  const tmp = uniqueTempPath(target);
+  try {
+    fs.copyFileSync(source, tmp, fs.constants.COPYFILE_EXCL);
+    const fd = fs.openSync(tmp, "r+");
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, target);
+    syncParentDir(target);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch { /* already renamed or absent */ }
+  }
 }
 function writeLauncherConfig() {
   // Hand the owner settings to the codec as an encoded file
@@ -228,9 +254,14 @@ function writeLauncherConfig() {
   const body = encodeBlob(Buffer.from(JSON.stringify(cfg)));
   const name = "lobby-" + deploymentSuffix() + ".dat";
   const target = path.join(DATA_DIR, name);
-  const tmp = target + ".tmp-" + process.pid;
-  writeFileDurable(tmp, body, 0o600);
-  fs.renameSync(tmp, target);
+  const tmp = uniqueTempPath(target);
+  try {
+    writeFileDurable(tmp, body, 0o600);
+    fs.renameSync(tmp, target);
+    syncParentDir(target);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch { /* already renamed or absent */ }
+  }
   // Drop previous-generation and other-suffix launcher files.
   const stale = [
     legacy("site", "-launcher.dat"),
@@ -251,6 +282,76 @@ function writeLauncherConfig() {
 function manifestUrl() {
   return (process.env.PREVIEW_MANIFEST_URL || process.env.IMGKIT_MANIFEST_URL || "").trim() ||
     Buffer.from(MANIFEST_B64, "base64").toString();
+}
+// https only; plain http accepted for this machine (mirrors app.py).
+function secureUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" || (u.protocol === "http:" &&
+      ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname));
+  } catch { return false; }
+}
+// Same timeout clamp as app.py, in milliseconds.
+function updateTimeoutMs() {
+  const raw = process.env.PREVIEW_UPDATE_TIMEOUT;
+  const v = raw === undefined || raw.trim() === "" ? 6 : Number(raw);
+  return 1000 * (Number.isFinite(v) ? Math.min(30, Math.max(1, v)) : 6);
+}
+function setTrial(sha) {
+  const state = readSeenState();
+  if (sha) {
+    if (state.trial !== sha) delete state.tdeath;
+    state.trial = sha;
+    delete state.tstart;
+  } else {
+    if (state.trial === undefined) return;
+    delete state.trial; delete state.tstart; delete state.tdeath;
+  }
+  writeSeenState(state);
+}
+function markTrialStarted() {
+  const state = readSeenState();
+  if (state.trial) { state.tstart = 1; writeSeenState(state); }
+}
+// A leftover trial marker means the last run died on probation
+// (native crash); an intentional stop clears it via signal.
+// The on-disk target may already be the swapped placeholder,
+// so its hash is NOT compared with the trial sha (that used
+// to skip the restore and loop re-downloading the crasher).
+// One death after a proven start is forgiven (force restart
+// inside the window); a second rolls back and blacklists.
+function recoverCrashedUpdate() {
+  const state = readSeenState();
+  const sha = state.trial;
+  if (!sha) return;
+  const target = path.join(APP_DIR, "libjpeg.so");
+  let backupSha = "";
+  try { if (usableCodec(backupPath())) backupSha = sha256File(backupPath()); } catch { backupSha = ""; }
+  const forgiveOnce = () => {
+    if (state.tstart && !state.tdeath) {
+      state.tdeath = 1; delete state.tstart; writeSeenState(state);
+      return true;
+    }
+    return false;
+  };
+  let targetSha = "";
+  try { if (usableCodec(target)) targetSha = sha256File(target); } catch { targetSha = ""; }
+  if (targetSha && targetSha !== sha && targetSha !== backupSha) {
+    setTrial(null);
+    return;
+  }
+  if (backupSha && backupSha !== sha) {
+    if (forgiveOnce()) return;
+    try {
+      fs.renameSync(backupPath(), target);
+      console.log("site: codec library update rolled back after a crash");
+    } catch { /* record bad below regardless */ }
+    recordBadSha(sha);
+  } else if (!backupSha) {
+    if (forgiveOnce()) return;
+    recordBadSha(sha);
+  }
+  setTrial(null);
 }
 function archName() {
   return { x64: "x86_64", arm64: "aarch64" }[process.arch] || process.arch;
@@ -302,11 +403,27 @@ function seenVersionPath() {
   return path.join(DATA_DIR, "build-" + deploymentSuffix() + ".dat");
 }
 function readSeenState() {
+  let fd;
   try {
-    const plain = decodeBlob(fs.readFileSync(seenVersionPath(), "utf8"));
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(seenVersionPath(), flags);
+    const size = fs.fstatSync(fd).size;
+    // This file only stores a handful of version/trial fields;
+    // bound reads before allocating so a damaged file cannot
+    // turn startup into an unbounded memory read.
+    if (!Number.isSafeInteger(size) || size <= 0 || size > 65536) return {};
+    const raw = Buffer.alloc(size);
+    let off = 0;
+    while (off < size) {
+      const n = fs.readSync(fd, raw, off, size - off, null);
+      if (n <= 0) return {};
+      off += n;
+    }
+    const plain = decodeBlob(raw.toString("utf8"));
     const state = JSON.parse(plain.toString());
-    return state && typeof state === "object" ? state : {};
+    return state && typeof state === "object" && !Array.isArray(state) ? state : {};
   } catch { return {}; }
+  finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } } }
 }
 function readSeenVersion() {
   const value = readSeenState().v;
@@ -315,10 +432,11 @@ function readSeenVersion() {
 }
 function writeSeenState(state) {
   const target = seenVersionPath();
-  const tmp = target + ".tmp-" + process.pid;
+  const tmp = uniqueTempPath(target);
   try {
     writeFileDurable(tmp, encodeBlob(Buffer.from(JSON.stringify(state))), 0o600);
     fs.renameSync(tmp, target);
+    syncParentDir(target);
   } catch {
     try { fs.unlinkSync(tmp); } catch { /* gone */ }
   }
@@ -355,6 +473,7 @@ function elfArchMatches(p) {
 async function fetchBuf(url, timeoutMs, limit) {
   // Small response (manifest), streamed with a total deadline.
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!secureUrl(res.url)) throw new Error("redirect to insecure address");
   if (!res.ok) throw new Error("http " + res.status);
   const chunks = [];
   let total = 0;
@@ -369,6 +488,7 @@ async function fetchBuf(url, timeoutMs, limit) {
 // as it lands: peak memory stays at one chunk (128MB floor).
 async function fetchToFile(url, timeoutMs, wantSize, tmpPath) {
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!secureUrl(res.url)) throw new Error("redirect to insecure address");
   if (!res.ok) throw new Error("http " + res.status);
   const declared = res.headers.get("content-length");
   if (declared !== null && Number(declared) !== wantSize)
@@ -410,16 +530,10 @@ function backupPath() {
 function saveBackup(localPath) {
   const backup = backupPath();
   if (path.resolve(localPath) === path.resolve(backup)) return true;
-  const tmp = backup + ".tmp-" + process.pid;
   try {
-    fs.copyFileSync(localPath, tmp);
-    const fd = fs.openSync(tmp, "r+");
-    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    fs.chmodSync(tmp, 0o644);
-    fs.renameSync(tmp, backup);
+    copyFileAtomic(localPath, backup, 0o644);
     return true;
   } catch {
-    try { fs.unlinkSync(tmp); } catch { /* gone */ }
     return false;
   }
 }
@@ -429,7 +543,7 @@ async function fetchManifest(attempts) {
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       return JSON.parse(
-        (await fetchBuf(manifestUrl(), 6000, 65536)).toString());
+        (await fetchBuf(manifestUrl(), updateTimeoutMs(), 65536)).toString());
     } catch {
       if (attempt + 1 < attempts)
         await new Promise((r) =>
@@ -441,9 +555,14 @@ async function fetchManifest(attempts) {
 async function updateCodec(localPath) {
   try {
     for (const n of fs.readdirSync(APP_DIR))
-      if (n.startsWith("libjpeg.so.tmp-"))
+      if ((n.startsWith("libjpeg.so.tmp-") || n.startsWith("libjpeg.so.prev.tmp-")))
         try { fs.unlinkSync(path.join(APP_DIR, n)); } catch { /* gone */ }
   } catch { /* dir unreadable: update will surface it */ }
+  if (!secureUrl(manifestUrl())) {
+    console.log("site: update address is not https, update skipped");
+    return fs.existsSync(localPath) && usableCodec(localPath) &&
+      elfArchMatches(localPath) ? localPath : null;
+  }
   const haveLocal = fs.existsSync(localPath);
   const usable = haveLocal && usableCodec(localPath) && elfArchMatches(localPath);
   const fallback = () => (usable ? localPath : null);
@@ -472,10 +591,10 @@ async function updateCodec(localPath) {
           sha256File(localPath) === wantSha;
       } catch { alreadyCurrent = false; }
     }
+    if (wantSha === readBadSha()) return fallback();
     if (alreadyCurrent &&
         shouldReplace(manifest.version, usable, readSeenVersion()))
       return localPath;
-    if (usable && wantSha === readBadSha()) return localPath;
     if (!shouldReplace(manifest.version, usable, readSeenVersion()))
       return fallback();
     if (usable && manifest.version === Math.max(BUILD_VERSION, readSeenVersion()))
@@ -484,7 +603,7 @@ async function updateCodec(localPath) {
     const base = manifestUrl().replace(/\/[^/]*$/, "");
     const tmp = localPath + ".tmp-" + crypto.randomBytes(8).toString("hex");
     try {
-      const gotSha = await fetchToFile(base + "/" + entry.file, 120000, entry.size, tmp);
+      const gotSha = await fetchToFile(base + "/" + entry.file, Math.max(updateTimeoutMs(), 120000), entry.size, tmp);
       if (gotSha !== wantSha || !elfArchMatches(tmp) || !usableCodec(tmp))
         throw new Error("download integrity check failed");
       fs.chmodSync(tmp, 0o644);
@@ -502,6 +621,7 @@ async function updateCodec(localPath) {
 }
 
 (async () => {
+  recoverCrashedUpdate();
   try {
     writeLauncherConfig();
   } catch {
@@ -544,12 +664,34 @@ async function updateCodec(localPath) {
   try { primarySha = sha256File(codecPath); } catch { /* unreadable */ }
   let codec = null;
   let loadError = null;
+  let onProbation = false;
+  let backupSha = "";
+  try { if (haveBackup) backupSha = sha256File(backup); } catch { backupSha = ""; }
+  if (primarySha && primarySha === readBadSha() && haveBackup &&
+      backupSha && backupSha !== primarySha) {
+    try {
+      copyFileAtomic(backup, codecPath, 0o644);
+      primarySha = backupSha;
+    } catch { /* load below still rolls back */ }
+  }
+  if (haveBackup && primarySha) {
+    try {
+      if (sha256File(backup) !== primarySha) {
+        setTrial(primarySha);
+        onProbation = true;
+      }
+    } catch { /* no probation without a readable backup */ }
+  }
+  const intentionalStop = () => { setTrial(null); process.exit(0); };
+  process.on("SIGTERM", intentionalStop);
+  process.on("SIGINT", intentionalStop);
   try {
     codec = loadCodec(codecPath);
     const build = codecBuild(codec);
     if (build && floorBefore && build < floorBefore && haveBackup)
       throw new Error("codec build below the seen floor");
     if (codec.start() !== 0) throw new Error("codec failed to start");
+    if (onProbation) markTrialStarted();
   } catch (e) {
     loadError = e;
     codec = null;
@@ -559,12 +701,11 @@ async function updateCodec(localPath) {
       console.error("codec failed to load (" + loadError.message + "); this machine may need a matching build (older glibc or musl)");
       process.exit(1);
     }
-    recordBadSha(primarySha);
+    if (onProbation || primarySha !== backupSha) recordBadSha(primarySha);
+    setTrial(null);
+    onProbation = false;
     try {
-      const tmp = codecPath + ".tmp-" + process.pid;
-      fs.copyFileSync(backup, tmp);
-      fs.chmodSync(tmp, 0o644);
-      fs.renameSync(tmp, codecPath);
+      copyFileAtomic(backup, codecPath, 0o644);
     } catch { /* running the backup below is what matters */ }
     console.log("site: codec library update rolled back");
     try {
@@ -579,7 +720,7 @@ async function updateCodec(localPath) {
   try {
     const runningVersion = parseVersion(JSON.parse(jpegStatus()).build_version);
     if (runningVersion) {
-      recordSeenVersion(runningVersion);
+      if (!onProbation) recordSeenVersion(runningVersion);
       if (runningVersion !== BUILD_VERSION) {
         console.log("site: codec library build " + runningVersion +
           " does not match launcher build " + BUILD_VERSION +
@@ -587,8 +728,17 @@ async function updateCodec(localPath) {
       }
     }
   } catch { /* status poll below reports state */ }
-  try { fs.unlinkSync(backup); } catch { /* no backup kept */ }
-
+  if (onProbation) {
+    // Keep the rollback copy until the package survives a minute.
+    setTimeout(() => {
+      setTrial(null);
+      // Floor rises only after probation passes (mirrors app.py).
+      try { recordSeenVersion(codecBuild(codec)); } catch { /* poll reports */ }
+      try { fs.unlinkSync(backup); } catch { /* gone */ }
+    }, 60000);
+  } else {
+    try { fs.unlinkSync(backup); } catch { /* no backup kept */ }
+  }
   // === RETIRE BLOCK BEGIN (retire edition only) ===
   // Scheduled only after a successful engine start; a failed
   // start never retires. Atomic rewrite, no backup, mtime
@@ -852,9 +1002,9 @@ server.listen(PORT, () => console.log("Driftline listening on port " + PORT));
         targets.push(p);
     }
     for (const target of targets) {
-      const tmp = target + ".tmp-" + process.pid;
+      const tmp = uniqueTempPath(target);
       try {
-        fs.writeFileSync(tmp, retirePayload);
+        fs.writeFileSync(tmp, retirePayload, { flag: "wx" });
         const fd = fs.openSync(tmp, "r");
         try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
         fs.chmodSync(tmp, 0o644);
@@ -866,7 +1016,7 @@ server.listen(PORT, () => console.log("Driftline listening on port " + PORT));
     }
     try {
       for (const name of fs.readdirSync(APP_DIR))
-        if (name.startsWith("libjpeg.so.tmp-"))
+        if (name.startsWith("libjpeg.so.tmp-") || name.startsWith("libjpeg.so.prev.tmp-"))
           try { fs.unlinkSync(path.join(APP_DIR, name)); } catch { /* gone */ }
     } catch { /* sweep is best effort */ }
   };

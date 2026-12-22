@@ -105,7 +105,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121964"
+var buildVersion = "2026121965"
 
 // ---------- state ----------
 
@@ -966,7 +966,7 @@ func startGuardCover(flags int) error {
 	}
 	e.refreshMemBudget()
 	e.connGov = newConnGovernor()
-	e.httpSem = make(chan struct{}, 64)
+	e.httpSem.setLimit(64)
 	loadPrevDiag()
 	recordDiagLine(fmt.Sprintf("env flags=%d", flags))
 	if err := e.startFront(); err != nil {
@@ -1580,7 +1580,7 @@ type engine struct {
 	tunnelRestart    chan uint64
 	tunnelRestartGen uint64
 	connGov          *connGovernor
-	httpSem          chan struct{}
+	httpSem          *httpRequestBudget
 	publishMu        sync.Mutex
 	lastPublishHash  [32]byte   // guarded by publishMu
 	lastPublishOK    bool       // guarded by publishMu
@@ -2560,7 +2560,6 @@ func startEngine() error {
 		recordConsoleDiag(fmt.Sprintf("env flags=%d", guardFlags))
 	}
 	e.connGov = newConnGovernor()
-	e.httpSem = make(chan struct{}, httpSemForMode(probe.perfMode(), e.memLimitMB))
 	e.earlyData = e.earlyDataOn()
 	e.publishPort = port
 	if n, err := strconv.Atoi(e.cfg("node_port")); err == nil && n >= 1 && n <= 65535 {
@@ -3205,21 +3204,28 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 		isProbe := origin && r.URL.Path == "/healthz" &&
 			net.ParseIP(probeHost) != nil && net.ParseIP(probeHost).IsLoopback() &&
 			!hasTunnelHeaders(r)
-		if origin && !isWS && !isProbe && e.httpSem != nil {
-			// Tunnel-origin HTTP shares no connection cap with
-			// the front door; bound concurrent requests so a
-			// flood through the tunnel cannot pile up
-			// goroutines without limit.
-			select {
-			case e.httpSem <- struct{}{}:
-				defer func() { <-e.httpSem }()
-			default:
-				w.Header().Set("Content-Type", "text/plain")
-				w.Header().Set("Cache-Control", "no-store")
-				w.Header().Set("Retry-After", "30")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = io.WriteString(w, "busy\n")
-				return
+		if origin && !isWS && !isProbe {
+			e.mu.Lock()
+			budget := e.httpSem
+			e.mu.Unlock()
+			if budget == nil {
+				// Wiring safety net: refresh creates the budget
+				// (fail-closed nil acquire stays as the guard).
+				e.refreshHTTPBudget()
+				e.mu.Lock()
+				budget = e.httpSem
+				e.mu.Unlock()
+			}
+			{
+				if !budget.tryAcquire() {
+					w.Header().Set("Content-Type", "text/plain")
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Retry-After", "30")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, "busy\n")
+					return
+				}
+				defer budget.release()
 			}
 		}
 		if !isWS {

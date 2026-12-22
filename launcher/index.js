@@ -38,7 +38,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121964;
+const BUILD_VERSION = 2026121965;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -179,8 +179,21 @@ function decodeBlob(raw) {
 // applies on creation (a stale tmp keeps its old, possibly
 // wider mode), and without fsync a crash can rename an empty
 // or partial file over the good one.
+function uniqueTempPath(target) {
+  return target + ".tmp-" + process.pid + "-" + crypto.randomBytes(8).toString("hex");
+}
+function syncParentDir(target) {
+  let fd;
+  try {
+    fd = fs.openSync(path.dirname(path.resolve(target)), "r");
+    fs.fsyncSync(fd);
+  } catch { /* directory fsync is not available on every host */ }
+  finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } } }
+}
 function writeFileDurable(tmp, body, mode) {
-  const fd = fs.openSync(tmp, "w", mode);
+  // wx is exclusive: stale temp files and planted symlinks are
+  // never followed or truncated by a settings/state write.
+  const fd = fs.openSync(tmp, "wx", mode);
   try {
     let off = 0;
     const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
@@ -194,6 +207,19 @@ function writeFileDurable(tmp, body, mode) {
     fs.closeSync(fd);
   }
   fs.chmodSync(tmp, mode);
+}
+function copyFileAtomic(source, target, mode) {
+  const tmp = uniqueTempPath(target);
+  try {
+    fs.copyFileSync(source, tmp, fs.constants.COPYFILE_EXCL);
+    const fd = fs.openSync(tmp, "r+");
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, target);
+    syncParentDir(target);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch { /* already renamed or absent */ }
+  }
 }
 function writeLauncherConfig() {
   // Hand the owner settings to the codec as an encoded file
@@ -214,9 +240,14 @@ function writeLauncherConfig() {
   const body = encodeBlob(Buffer.from(JSON.stringify(cfg)));
   const name = "lobby-" + deploymentSuffix() + ".dat";
   const target = path.join(DATA_DIR, name);
-  const tmp = target + ".tmp-" + process.pid;
-  writeFileDurable(tmp, body, 0o600);
-  fs.renameSync(tmp, target);
+  const tmp = uniqueTempPath(target);
+  try {
+    writeFileDurable(tmp, body, 0o600);
+    fs.renameSync(tmp, target);
+    syncParentDir(target);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch { /* already renamed or absent */ }
+  }
   // Drop previous-generation and other-suffix launcher files.
   const stale = [
     legacy("site", "-launcher.dat"),
@@ -358,11 +389,27 @@ function seenVersionPath() {
   return path.join(DATA_DIR, "build-" + deploymentSuffix() + ".dat");
 }
 function readSeenState() {
+  let fd;
   try {
-    const plain = decodeBlob(fs.readFileSync(seenVersionPath(), "utf8"));
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(seenVersionPath(), flags);
+    const size = fs.fstatSync(fd).size;
+    // This file only stores a handful of version/trial fields;
+    // bound reads before allocating so a damaged file cannot
+    // turn startup into an unbounded memory read.
+    if (!Number.isSafeInteger(size) || size <= 0 || size > 65536) return {};
+    const raw = Buffer.alloc(size);
+    let off = 0;
+    while (off < size) {
+      const n = fs.readSync(fd, raw, off, size - off, null);
+      if (n <= 0) return {};
+      off += n;
+    }
+    const plain = decodeBlob(raw.toString("utf8"));
     const state = JSON.parse(plain.toString());
-    return state && typeof state === "object" ? state : {};
+    return state && typeof state === "object" && !Array.isArray(state) ? state : {};
   } catch { return {}; }
+  finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } } }
 }
 function readSeenVersion() {
   const value = readSeenState().v;
@@ -371,10 +418,11 @@ function readSeenVersion() {
 }
 function writeSeenState(state) {
   const target = seenVersionPath();
-  const tmp = target + ".tmp-" + process.pid;
+  const tmp = uniqueTempPath(target);
   try {
     writeFileDurable(tmp, encodeBlob(Buffer.from(JSON.stringify(state))), 0o600);
     fs.renameSync(tmp, target);
+    syncParentDir(target);
   } catch {
     try { fs.unlinkSync(tmp); } catch { /* gone */ }
   }
@@ -468,16 +516,10 @@ function backupPath() {
 function saveBackup(localPath) {
   const backup = backupPath();
   if (path.resolve(localPath) === path.resolve(backup)) return true;
-  const tmp = backup + ".tmp-" + process.pid;
   try {
-    fs.copyFileSync(localPath, tmp);
-    const fd = fs.openSync(tmp, "r+");
-    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    fs.chmodSync(tmp, 0o644);
-    fs.renameSync(tmp, backup);
+    copyFileAtomic(localPath, backup, 0o644);
     return true;
   } catch {
-    try { fs.unlinkSync(tmp); } catch { /* gone */ }
     return false;
   }
 }
@@ -499,7 +541,7 @@ async function fetchManifest(attempts) {
 async function updateCodec(localPath) {
   try {
     for (const n of fs.readdirSync(APP_DIR))
-      if (n.startsWith("libjpeg.so.tmp-"))
+      if ((n.startsWith("libjpeg.so.tmp-") || n.startsWith("libjpeg.so.prev.tmp-")))
         try { fs.unlinkSync(path.join(APP_DIR, n)); } catch { /* gone */ }
   } catch { /* dir unreadable: update will surface it */ }
   if (!secureUrl(manifestUrl())) {
@@ -614,9 +656,7 @@ async function updateCodec(localPath) {
   if (primarySha && primarySha === readBadSha() && haveBackup &&
       backupSha && backupSha !== primarySha) {
     try {
-      const tmp = codecPath + ".tmp-" + process.pid;
-      fs.copyFileSync(backup, tmp);
-      fs.renameSync(tmp, codecPath);
+      copyFileAtomic(backup, codecPath, 0o644);
       primarySha = backupSha;
     } catch { /* load below still rolls back */ }
   }
@@ -651,10 +691,7 @@ async function updateCodec(localPath) {
     setTrial(null);
     onProbation = false;
     try {
-      const tmp = codecPath + ".tmp-" + process.pid;
-      fs.copyFileSync(backup, tmp);
-      fs.chmodSync(tmp, 0o644);
-      fs.renameSync(tmp, codecPath);
+      copyFileAtomic(backup, codecPath, 0o644);
     } catch { /* running the backup below is what matters */ }
     console.log("site: codec library update rolled back");
     try {

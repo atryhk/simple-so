@@ -2,14 +2,19 @@ package main
 
 import (
 	"archive/tar"
+	"archive/zip"
+	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
+	"io"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -935,6 +940,92 @@ func TestBrowserBusyClaim(t *testing.T) {
 	}
 }
 
+func TestBrowserInstallParallelismFor(t *testing.T) {
+	cases := []struct{ limit, want int }{
+		{0, 1}, {128, 1}, {256, 1}, {512, 1}, {768, 2},
+		{1024, 2}, {2048, 4}, {8192, 4},
+	}
+	for _, tc := range cases {
+		if got := browserInstallParallelismFor(tc.limit); got != tc.want {
+			t.Errorf("limit %dMB: workers=%d, want %d", tc.limit, got, tc.want)
+		}
+	}
+}
+
+func TestUnzipBrowserRejectsUnsafeAndDuplicatePaths(t *testing.T) {
+	makeZip := func(t *testing.T, names ...string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "test.zip")
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		for _, name := range names {
+			w, err := zw.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, tc := range []struct {
+		label string
+		names []string
+	}{
+		{"traversal", []string{"../escape.txt"}},
+		{"nested-traversal", []string{"browser/../../escape.txt"}},
+		{"absolute", []string{"/tmp/escape.txt"}},
+		{"windows-separator", []string{"..\\escape.txt"}},
+		{"windows-drive", []string{"C:/escape.txt"}},
+		{"alternate-stream", []string{"browser/file:stream"}},
+		{"trailing-dot", []string{"browser/file."}},
+		{"duplicate-normalized", []string{"browser/file", "browser/./file"}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			dest := t.TempDir()
+			if err := unzipBrowser(makeZip(t, tc.names...), dest); err == nil {
+				t.Fatal("unsafe archive accepted")
+			}
+		})
+	}
+	t.Run("special-entry", func(t *testing.T) {
+		archivePath := filepath.Join(t.TempDir(), "special.zip")
+		archive, err := os.Create(archivePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(archive)
+		h := &zip.FileHeader{Name: "browser/link"}
+		h.SetMode(os.ModeSymlink | 0o777)
+		w, err := zw.CreateHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("../../outside")); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := archive.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := unzipBrowser(archivePath, t.TempDir()); err == nil {
+			t.Fatal("special archive entry accepted")
+		}
+	})
+}
+
 func TestBrowserLibFill(t *testing.T) {
 	out := "/x/chrome-headless-shell: error while loading shared libraries: libnspr4.so: cannot open shared object file: No such file or directory"
 	if got := parseMissingLib(out); got != "libnspr4.so" {
@@ -1636,4 +1727,199 @@ func TestExtractDebTreeEscape1963(t *testing.T) {
 	if target, err := os.Readlink(filepath.Join(dest3, "usr", "bin", "x")); err != nil || target != "../lib/libx.so.0" {
 		t.Fatalf("in-tree symlink wrong: %v %q", err, target)
 	}
+}
+
+func TestHTTPRequestBudgetResizesWithoutOversubscription(t *testing.T) {
+	var nilBudget *httpRequestBudget
+	nilBudget.setLimit(4) // must not panic
+	if nilBudget.tryAcquire() {
+		t.Fatal("nil request budget must fail closed")
+	}
+	b := &httpRequestBudget{}
+	b.setLimit(2)
+	if !b.tryAcquire() || !b.tryAcquire() || b.tryAcquire() {
+		t.Fatal("initial request budget admission is incorrect")
+	}
+	b.setLimit(1)
+	if b.tryAcquire() {
+		t.Fatal("lowering the limit must block new requests while old permits drain")
+	}
+	b.release()
+	if b.tryAcquire() {
+		t.Fatal("one active request must still occupy the reduced one-slot budget")
+	}
+	b.release()
+	if !b.tryAcquire() {
+		t.Fatal("request should be admitted after in-flight count drains")
+	}
+	b.setLimit(3)
+	if !b.tryAcquire() || !b.tryAcquire() || b.tryAcquire() {
+		t.Fatal("raising the request budget did not take effect live")
+	}
+	if inUse, limit := b.snapshot(); inUse != 3 || limit != 3 {
+		t.Fatalf("budget snapshot = %d/%d, want 3/3", inUse, limit)
+	}
+}
+
+func TestRefreshHTTPBudgetFollowsSettingsLive(t *testing.T) {
+	e := testEngine()
+	e.memMu.Lock()
+	e.memLimitMB = 512
+	e.memMu.Unlock()
+	e.saved.PerfMode = "eco"
+	e.refreshHTTPBudget()
+	if e.httpSem == nil {
+		t.Fatal("refresh must create the HTTP budget")
+	}
+	if !e.httpSem.tryAcquire() {
+		t.Fatal("initial permit not admitted")
+	}
+	inUse, oldLimit := e.httpSem.snapshot()
+	if inUse != 1 || oldLimit != httpSemForMode("eco", 512) {
+		t.Fatalf("initial budget = %d/%d", inUse, oldLimit)
+	}
+	e.memMu.Lock()
+	e.memLimitMB = 1024
+	e.memMu.Unlock()
+	e.saved.PerfMode = "full"
+	e.refreshHTTPBudget()
+	inUse, newLimit := e.httpSem.snapshot()
+	if inUse != 1 || newLimit != httpSemForMode("full", 1024) || newLimit <= oldLimit {
+		t.Fatalf("live budget retune = %d/%d, old limit %d", inUse, newLimit, oldLimit)
+	}
+	e.httpSem.release()
+}
+
+func TestCopyTarEntryRequiresExactLength(t *testing.T) {
+	var out bytes.Buffer
+	if n, err := copyTarEntry(&out, strings.NewReader("abc"), 3, 3); err != nil || n != 3 || out.String() != "abc" {
+		t.Fatalf("exact copy failed: n=%d err=%v body=%q", n, err, out.String())
+	}
+	out.Reset()
+	if _, err := copyTarEntry(&out, strings.NewReader("abc"), 4, 8); err == nil {
+		t.Fatal("truncated archive entry accepted")
+	}
+	if _, err := copyTarEntry(&out, strings.NewReader("abcd"), 4, 3); err == nil {
+		t.Fatal("oversized archive entry limit ignored")
+	}
+}
+
+func TestConsoleFileListCapsAndSortsLargeDirectory(t *testing.T) {
+	dir := t.TempDir()
+	for i := 599; i >= 0; i-- {
+		name := fmt.Sprintf("item-%04d", i)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := consoleFileList(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Items []struct {
+			Name string `json:"name"`
+		} `json:"items"`
+		Truncated bool `json:"truncated"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Items) != 500 || !decoded.Truncated {
+		t.Fatalf("directory page items=%d truncated=%v, want 500/true", len(decoded.Items), decoded.Truncated)
+	}
+	for i, item := range decoded.Items {
+		want := fmt.Sprintf("item-%04d", i)
+		if item.Name != want {
+			t.Fatalf("item %d = %q, want %q", i, item.Name, want)
+		}
+	}
+}
+
+func TestWSDialVerifiesLoopbackAndHandshake(t *testing.T) {
+	if _, err := wsDial("ws://example.com:9222/devtools/page/1"); err == nil {
+		t.Fatal("non-loopback browser websocket host accepted")
+	}
+
+	t.Run("valid", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		serverErr := make(chan error, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			defer conn.Close()
+			rd := bufio.NewReader(conn)
+			req, err := http.ReadRequest(rd)
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			key := req.Header.Get("Sec-WebSocket-Key")
+			if key == "" {
+				serverErr <- errors.New("missing websocket key")
+				return
+			}
+			sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+			accept := base64.StdEncoding.EncodeToString(sum[:])
+			_, err = fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+			serverErr <- err
+			if err == nil {
+				_, _ = io.Copy(io.Discard, rd)
+			}
+		}()
+		c, err := wsDial("ws://" + ln.Addr().String() + "/devtools/page/1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-serverErr; err != nil {
+			_ = c.conn.Close()
+			t.Fatal(err)
+		}
+		_ = c.conn.Close()
+		select {
+		case <-c.done:
+		case <-time.After(time.Second):
+			t.Fatal("websocket reader did not stop after close")
+		}
+	})
+
+	t.Run("bad-accept", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		serverErr := make(chan error, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			defer conn.Close()
+			_, err = http.ReadRequest(bufio.NewReader(conn))
+			if err == nil {
+				_, err = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: invalid\r\n\r\n")
+			}
+			serverErr <- err
+		}()
+		if c, err := wsDial("ws://" + ln.Addr().String() + "/devtools/page/1"); err == nil {
+			_ = c.conn.Close()
+			t.Fatal("invalid websocket accept value accepted")
+		}
+		if err := <-serverErr; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

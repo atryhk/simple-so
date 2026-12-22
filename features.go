@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -28,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -1380,6 +1382,86 @@ func (e *engine) refreshMemBudget() {
 	e.memLimitMB, e.memSoftMB, e.memGC = b.limitMB, b.softMB, b.gc
 	e.memMode, e.memSource, e.memNote = b.mode, b.source, note
 	e.memMu.Unlock()
+	e.refreshHTTPBudget()
+}
+
+// httpRequestBudget is a resizable, non-blocking admission gate.
+// Unlike replacing a buffered channel on every settings change,
+// changing limit here preserves the in-flight count, so a live
+// downgrade cannot temporarily double the number of admitted
+// requests across an old and a new semaphore.
+type httpRequestBudget struct {
+	mu    sync.Mutex
+	limit int
+	inUse int
+}
+
+func (b *httpRequestBudget) setLimit(limit int) {
+	if b == nil {
+		return
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	b.mu.Lock()
+	b.limit = limit
+	b.mu.Unlock()
+}
+
+func (b *httpRequestBudget) tryAcquire() bool {
+	// Fail closed: a missing budget is a wiring bug, and
+	// admitting unbounded origin HTTP on a 128MB panel is
+	// worse than a busy response until refresh creates it.
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.inUse >= b.limit {
+		return false
+	}
+	b.inUse++
+	return true
+}
+
+func (b *httpRequestBudget) release() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.inUse > 0 {
+		b.inUse--
+	}
+	b.mu.Unlock()
+}
+
+func (b *httpRequestBudget) snapshot() (inUse, limit int) {
+	if b == nil {
+		return 0, 0
+	}
+	b.mu.Lock()
+	inUse, limit = b.inUse, b.limit
+	b.mu.Unlock()
+	return
+}
+
+// refreshHTTPBudget retunes the origin request admission gate in
+// place when memory/performance settings change. Active handlers
+// retain their permit; the new limit takes effect immediately.
+func (e *engine) refreshHTTPBudget() {
+	limit := e.memLimit()
+	mode := e.perfMode()
+	capacity := httpSemForMode(mode, limit)
+	if capacity < 1 {
+		capacity = 1
+	}
+	e.mu.Lock()
+	if e.httpSem == nil {
+		e.httpSem = &httpRequestBudget{}
+	}
+	budget := e.httpSem
+	e.mu.Unlock()
+	budget.setLimit(capacity)
 }
 
 // maxConn is the connection budget by panel size and perf
@@ -1442,8 +1524,8 @@ func (e *engine) maxConn() int {
 }
 
 // httpSemForMode sizes the origin-HTTP concurrency pool by
-// tier at startup (the channel itself is not resized live;
-// memory/connection budgets are).
+// memory tier and performance mode; refreshHTTPBudget applies
+// the resulting cap live without losing the in-flight count.
 func httpSemForMode(mode string, limitMB int) int {
 	// Origin-HTTP pool scales with the tier too:
 	// 128MB->64, 256MB->128, 512MB->256, 1G->512,
@@ -3330,34 +3412,57 @@ func resolveConsolePath(rel string) (string, string, error) {
 const consoleFileCap = 512 << 10
 
 func consoleFileList(full, rel string) (map[string]any, error) {
-	entries, err := os.ReadDir(full)
+	// Read the directory in bounded batches. os.ReadDir(full)
+	// materialized every entry before the 500-item response cap,
+	// so a node_modules/cache directory with hundreds of thousands
+	// of files could spike memory just to return the first page.
+	// Retain only the lexicographically first 500 entries while
+	// streaming the rest, keeping memory independent of dir size.
+	f, err := os.Open(full)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
 	type item struct {
 		Name  string `json:"name"`
 		Dir   bool   `json:"dir"`
 		Size  int64  `json:"size"`
 		Mtime int64  `json:"mtime"`
 	}
-	items := []item{}
-	for _, en := range entries {
-		it := item{Name: en.Name(), Dir: en.IsDir()}
-		if info, err := en.Info(); err == nil {
-			it.Size, it.Mtime = info.Size(), info.ModTime().Unix()
-			it.Dir = info.IsDir()
+	less := func(a, b item) bool {
+		if a.Dir != b.Dir {
+			return a.Dir
 		}
-		items = append(items, it)
+		return a.Name < b.Name
 	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].Dir != items[j].Dir {
-			return items[i].Dir
+	items := make([]item, 0, 500)
+	scanned := 0
+	for {
+		entries, readErr := f.ReadDir(256)
+		for _, en := range entries {
+			it := item{Name: en.Name(), Dir: en.IsDir()}
+			if info, err := en.Info(); err == nil {
+				it.Size, it.Mtime = info.Size(), info.ModTime().Unix()
+				it.Dir = info.IsDir()
+			}
+			items = append(items, it)
+			scanned++
 		}
-		return items[i].Name < items[j].Name
-	})
-	if len(items) > 500 {
-		items = items[:500]
+		if len(items) > 500 {
+			sort.Slice(items, func(i, j int) bool { return less(items[i], items[j]) })
+			items = items[:500]
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		if len(entries) == 0 {
+			break
+		}
 	}
+	sort.Slice(items, func(i, j int) bool { return less(items[i], items[j]) })
 	parent := ""
 	if rel != "" {
 		parent = filepath.ToSlash(filepath.Dir(rel))
@@ -3365,7 +3470,10 @@ func consoleFileList(full, rel string) (map[string]any, error) {
 			parent = ""
 		}
 	}
-	return map[string]any{"path": rel, "parent": parent, "dir": true, "items": items}, nil
+	return map[string]any{
+		"path": rel, "parent": parent, "dir": true,
+		"items": items, "truncated": scanned > len(items),
+	}, nil
 }
 
 func consoleFileWrite(full, content string) error {
@@ -4016,14 +4124,16 @@ const (
 )
 
 type cdpClient struct {
-	conn net.Conn
-	rd   *bufio.Reader
-	mu   sync.Mutex
-	seq  int
-	pend map[int]chan json.RawMessage
-	done chan struct{}
+	conn    net.Conn
+	rd      *bufio.Reader
+	mu      sync.Mutex
+	seq     int
+	pend    map[int]chan json.RawMessage
+	done    chan struct{}
+	eventMu sync.RWMutex
 	// onEvent receives CDP events (no id): screencast frames
-	// and navigations. Set before Page.enable/startScreencast.
+	// and navigations. It is installed after the handshake, so
+	// access is synchronized with the already-running reader.
 	onEvent func(method string, params json.RawMessage)
 }
 
@@ -4032,36 +4142,139 @@ func wsDial(rawURL string) (*cdpClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := net.DialTimeout("tcp", u.Host, 5*time.Second)
-	if err != nil {
-		return nil, err
+	if u.Scheme != "ws" || u.Host == "" || u.User != nil || u.Fragment != "" || u.Port() == "" {
+		return nil, errors.New("invalid browser websocket URL")
 	}
-	keyRaw := make([]byte, 16)
-	_, _ = rand.Read(keyRaw)
-	req := "GET " + u.RequestURI() + " HTTP/1.1\r\nHost: " + u.Host +
-		"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " +
-		base64.StdEncoding.EncodeToString(keyRaw) + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := io.WriteString(conn, req); err != nil {
-		conn.Close()
-		return nil, err
+	host, port := strings.Trim(u.Hostname(), "[]"), u.Port()
+	portNum, portErr := strconv.Atoi(port)
+	if portErr != nil || portNum < 1 || portNum > 65535 {
+		return nil, errors.New("invalid browser websocket port")
 	}
-	rd := bufio.NewReader(conn)
-	status, err := rd.ReadString('\n')
-	if err != nil || !strings.Contains(status, "101") {
-		conn.Close()
-		return nil, errors.New("ws upgrade failed")
-	}
-	for {
-		line, err := rd.ReadString('\n')
-		if err != nil || line == "\r\n" {
-			break
+	ip := net.ParseIP(host)
+	var candidates []string
+	if ip != nil {
+		if !ip.IsLoopback() {
+			return nil, errors.New("browser websocket must be loopback")
+		}
+		candidates = []string{net.JoinHostPort(ip.String(), port)}
+	} else {
+		if !strings.EqualFold(host, "localhost") {
+			return nil, errors.New("browser websocket must be loopback")
+		}
+		// Do not dial the hostname after merely checking its text:
+		// a hostile resolver/hosts entry could map localhost to a
+		// remote address. Resolve once, require every answer to be
+		// loopback, and dial the checked numeric address directly.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		addrs, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+		cancel()
+		if lookupErr != nil || len(addrs) == 0 {
+			return nil, errors.New("browser websocket localhost resolution failed")
+		}
+		for _, addr := range addrs {
+			if addr.IP == nil || !addr.IP.IsLoopback() {
+				return nil, errors.New("browser websocket must resolve only to loopback")
+			}
+		}
+		// Try every checked loopback answer: localhost may
+		// resolve to ::1 first while Chrome listens on
+		// 127.0.0.1 only (or the reverse).
+		seen := map[string]bool{}
+		for _, addr := range addrs {
+			h := net.JoinHostPort(addr.IP.String(), port)
+			if !seen[h] {
+				seen[h] = true
+				candidates = append(candidates, h)
+			}
 		}
 	}
-	_ = conn.SetDeadline(time.Time{})
-	c := &cdpClient{conn: conn, rd: rd, pend: map[int]chan json.RawMessage{}, done: make(chan struct{})}
-	go c.readLoop()
-	return c, nil
+	var lastErr error
+	for _, dialHost := range candidates {
+		conn, err := net.DialTimeout("tcp", dialHost, 5*time.Second)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		client, err := func() (*cdpClient, error) {
+			fail := func(err error) (*cdpClient, error) {
+				_ = conn.Close()
+				return nil, err
+			}
+			keyRaw := make([]byte, 16)
+			if _, err := io.ReadFull(rand.Reader, keyRaw); err != nil {
+				return fail(fmt.Errorf("websocket nonce: %w", err))
+			}
+			key := base64.StdEncoding.EncodeToString(keyRaw)
+			target := u.RequestURI()
+			if target == "" {
+				target = "/"
+			}
+			req := "GET " + target + " HTTP/1.1\r\nHost: " + u.Host +
+				"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " +
+				key + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.WriteString(conn, req); err != nil {
+				return fail(err)
+			}
+			rd := bufio.NewReaderSize(conn, 16<<10)
+			status, err := readBoundedLine(rd, 4096)
+			if err != nil || len(status) >= 4096 {
+				return fail(errors.New("browser websocket response header invalid"))
+			}
+			fields := strings.Fields(strings.TrimSpace(status))
+			if len(fields) < 2 || fields[0] != "HTTP/1.1" || fields[1] != "101" {
+				return fail(errors.New("browser websocket upgrade rejected"))
+			}
+			headers := make(map[string]string, 8)
+			headerBytes := len(status)
+			for {
+				line, readErr := readBoundedLine(rd, 4096)
+				headerBytes += len(line)
+				if readErr != nil || len(line) >= 4096 || headerBytes > 16<<10 {
+					return fail(errors.New("browser websocket response headers too large or incomplete"))
+				}
+				line = strings.TrimSpace(line)
+				if line == "" {
+					break
+				}
+				name, value, ok := strings.Cut(line, ":")
+				if !ok {
+					return fail(errors.New("browser websocket response header malformed"))
+				}
+				name = strings.ToLower(strings.TrimSpace(name))
+				value = strings.TrimSpace(value)
+				if _, exists := headers[name]; exists {
+					headers[name] += "," + value
+				} else {
+					headers[name] = value
+				}
+			}
+			acceptSum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+			wantAccept := base64.StdEncoding.EncodeToString(acceptSum[:])
+			if headers["sec-websocket-accept"] != wantAccept ||
+				!strings.EqualFold(headers["upgrade"], "websocket") || !headerHasToken(headers["connection"], "upgrade") ||
+				headers["sec-websocket-extensions"] != "" {
+				return fail(errors.New("browser websocket handshake verification failed"))
+			}
+			_ = conn.SetDeadline(time.Time{})
+			c := &cdpClient{conn: conn, rd: rd, pend: map[int]chan json.RawMessage{}, done: make(chan struct{})}
+			go c.readLoop()
+			return c, nil
+		}()
+		if err == nil {
+			return client, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+func headerHasToken(value, token string) bool {
+	for _, part := range strings.Split(value, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), token) {
+			return true
+		}
+	}
+	return false
 }
 
 var cdpWriteTimeout = 5 * time.Second
@@ -4069,44 +4282,86 @@ var cdpWriteTimeout = 5 * time.Second
 func (c *cdpClient) writeFrame(op byte, payload []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var hdr []byte
 	n := len(payload)
+	if n > 32<<20 {
+		return errors.New("browser websocket frame too large")
+	}
+	headerLen := 2
 	switch {
 	case n < 126:
-		hdr = []byte{0x80 | op, 0x80 | byte(n)}
 	case n < 65536:
-		hdr = []byte{0x80 | op, 0x80 | 126, byte(n >> 8), byte(n)}
+		headerLen += 2
 	default:
-		hdr = make([]byte, 10)
-		hdr[0], hdr[1] = 0x80|op, 0x80|127
-		binary.BigEndian.PutUint64(hdr[2:], uint64(n))
+		headerLen += 8
 	}
-	mask := make([]byte, 4)
-	_, _ = rand.Read(mask)
-	body := make([]byte, n)
-	for i := range payload {
-		body[i] = payload[i] ^ mask[i%4]
+	// Build and mask in one allocation. The old double-append
+	// path copied the payload twice for every screenshot ack and
+	// script call, creating avoidable GC pressure on small panels.
+	frame := make([]byte, headerLen+4+n)
+	frame[0] = 0x80 | op
+	pos := 2
+	switch {
+	case n < 126:
+		frame[1] = 0x80 | byte(n)
+	case n < 65536:
+		frame[1] = 0x80 | 126
+		binary.BigEndian.PutUint16(frame[pos:pos+2], uint16(n))
+		pos += 2
+	default:
+		frame[1] = 0x80 | 127
+		binary.BigEndian.PutUint64(frame[pos:pos+8], uint64(n))
+		pos += 8
+	}
+	mask := frame[pos : pos+4]
+	if _, err := io.ReadFull(rand.Reader, mask); err != nil {
+		return fmt.Errorf("websocket mask: %w", err)
+	}
+	body := frame[pos+4:]
+	for i, b := range payload {
+		body[i] = b ^ mask[i&3]
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(cdpWriteTimeout))
-	_, err := c.conn.Write(append(append(hdr, mask...), body...))
+	var err error
+	for off := 0; off < len(frame); {
+		var written int
+		written, err = c.conn.Write(frame[off:])
+		if written > 0 {
+			off += written
+		}
+		if err != nil {
+			break
+		}
+		if written == 0 {
+			err = io.ErrShortWrite
+			break
+		}
+	}
 	_ = c.conn.SetWriteDeadline(time.Time{})
 	if err != nil {
 		// A wedged peer must not hold mu (and readLoop's ack
 		// path) forever: close so done/readLoop收尾.
-		c.conn.Close()
+		_ = c.conn.Close()
 	}
 	return err
 }
 
 func (c *cdpClient) readLoop() {
-	defer close(c.done)
+	defer func() {
+		_ = c.conn.Close()
+		close(c.done)
+	}()
 	var frag []byte
+	fragmented := false
 	for {
 		h := make([]byte, 2)
 		if _, err := io.ReadFull(c.rd, h); err != nil {
 			return
 		}
 		fin, op := h[0]&0x80 != 0, h[0]&0x0f
+		if h[0]&0x70 != 0 || h[1]&0x80 != 0 { // RSV or masked server frame
+			return
+		}
+		control := op >= 8
 		n := int64(h[1] & 0x7f)
 		switch n {
 		case 126:
@@ -4122,44 +4377,68 @@ func (c *cdpClient) readLoop() {
 			}
 			n = int64(binary.BigEndian.Uint64(b))
 		}
-		if n < 0 || n > 32<<20 {
+		if n < 0 || n > 32<<20 || (control && (!fin || n > 125)) {
 			return
 		}
-		payload := make([]byte, n)
+		payload := make([]byte, int(n))
 		if _, err := io.ReadFull(c.rd, payload); err != nil {
 			return
 		}
 		switch op {
 		case 9: // ping
-			_ = c.writeFrame(10, payload)
+			if err := c.writeFrame(10, payload); err != nil {
+				return
+			}
+			continue
+		case 10: // pong
 			continue
 		case 8:
 			return
-		case 0, 1, 2:
-			if len(frag)+len(payload) > 32<<20 {
+		case 2: // CDP speaks JSON text frames only
+			return
+		case 1:
+			if fragmented {
+				return
+			}
+			if fin {
+				frag = payload
+			} else {
+				frag, fragmented = payload, true
+				continue
+			}
+		case 0:
+			if !fragmented || len(frag)+len(payload) > 32<<20 {
 				return
 			}
 			frag = append(frag, payload...)
 			if !fin {
 				continue
 			}
-			msg := frag
-			frag = nil
-			var head struct {
-				ID     int             `json:"id"`
-				Method string          `json:"method"`
-				Params json.RawMessage `json:"params"`
+			fragmented = false
+		default:
+			return
+		}
+		msg := frag
+		frag = nil
+		var head struct {
+			ID     int             `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(msg, &head) == nil && head.ID > 0 {
+			c.mu.Lock()
+			ch := c.pend[head.ID]
+			delete(c.pend, head.ID)
+			c.mu.Unlock()
+			if ch != nil {
+				ch <- msg
 			}
-			if json.Unmarshal(msg, &head) == nil && head.ID > 0 {
-				c.mu.Lock()
-				ch := c.pend[head.ID]
-				delete(c.pend, head.ID)
-				c.mu.Unlock()
-				if ch != nil {
-					ch <- msg
-				}
-			} else if head.Method != "" && c.onEvent != nil {
-				c.onEvent(head.Method, head.Params)
+		} else if head.Method != "" {
+			c.eventMu.RLock()
+			onEvent := c.onEvent
+			c.eventMu.RUnlock()
+			if onEvent != nil {
+				onEvent(head.Method, head.Params)
 			}
 		}
 	}
@@ -4585,29 +4864,76 @@ func pickBrowserDlURL(index []byte, platform, kind string) (string, string, erro
 	return "", "", fmt.Errorf("官方没有 %s 的浏览器包（%s）", platform, key)
 }
 
+const (
+	browserZipMaxBytes   int64 = 800 << 20
+	browserZipMaxEntries       = 10000
+)
+
 func unzipBrowser(zipPath, dest string) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return err
 	}
 	defer zr.Close()
+	if len(zr.File) > browserZipMaxEntries {
+		return fmt.Errorf("压缩包条目过多（最多 %d 个）", browserZipMaxEntries)
+	}
 	var total int64
+	seen := make(map[string]struct{}, len(zr.File))
 	for _, f := range zr.File {
-		clean := filepath.Clean(f.Name)
-		if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+		// ZIP paths are always slash-separated. Reject alternate
+		// separators and volume/ADS syntax instead of letting the
+		// host OS reinterpret the same archive differently.
+		name := f.Name
+		if strings.ContainsRune(name, '\\') || strings.ContainsRune(name, '\x00') || strings.Contains(name, ":") {
 			return fmt.Errorf("压缩包路径不合规: %s", f.Name)
 		}
-		target := filepath.Join(dest, clean)
+		if strings.HasPrefix(name, "/") {
+			return fmt.Errorf("压缩包路径不合规: %s", f.Name)
+		}
+		for _, part := range strings.Split(name, "/") {
+			if part == ".." || strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
+				return fmt.Errorf("压缩包路径不合规: %s", f.Name)
+			}
+			for _, r := range part {
+				if r < 0x20 || r == 0x7f || strings.ContainsRune(`<>|?*"`, r) {
+					return fmt.Errorf("压缩包路径不合规: %s", f.Name)
+				}
+			}
+		}
+		clean := path.Clean(name)
+		if clean == "." || clean == "" {
+			continue
+		}
+		if clean == ".." || strings.HasPrefix(clean, "../") || filepath.IsAbs(filepath.FromSlash(clean)) || filepath.VolumeName(filepath.FromSlash(clean)) != "" {
+			return fmt.Errorf("压缩包路径不合规: %s", f.Name)
+		}
+		if _, duplicate := seen[clean]; duplicate {
+			return fmt.Errorf("压缩包存在重复路径: %s", clean)
+		}
+		seen[clean] = struct{}{}
+		target := filepath.Join(dest, filepath.FromSlash(clean))
 		if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
 			continue
 		}
-		total += int64(f.UncompressedSize64)
-		if total > 800<<20 {
+		// Browser bundles are expected to contain regular files and
+		// directories only. Do not silently materialize symlinks or
+		// other special entries as ordinary files: their semantics
+		// differ across platforms and can hide unexpected payloads.
+		if !f.Mode().IsRegular() {
+			return fmt.Errorf("压缩包包含不支持的特殊文件: %s", clean)
+		}
+		// Check the uint64 archive field before converting it to
+		// int64: a wrapped size used to make the total-size guard
+		// ineffective for a malformed central directory entry.
+		remaining := browserZipMaxBytes - total
+		if remaining < 0 || f.UncompressedSize64 > uint64(remaining) {
 			return errors.New("解压体积超限，已中止")
 		}
+		expected := int64(f.UncompressedSize64)
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
@@ -4621,23 +4947,55 @@ func unzipBrowser(zipPath, dest string) error {
 		}
 		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 		if err != nil {
-			rc.Close()
+			_ = rc.Close()
 			return err
 		}
-		var copied int64
-		copied, err = io.Copy(out, io.LimitReader(rc, (800<<20)-total+1))
-		if err == nil && total+copied > 800<<20 {
-			err = errors.New("解压体积超限，已中止")
+		copied, copyErr := io.Copy(out, io.LimitReader(rc, expected+1))
+		_ = rc.Close()
+		if copyErr == nil && copied != expected {
+			copyErr = fmt.Errorf("压缩包文件大小不匹配: %s", clean)
 		}
-		rc.Close()
-		if cerr := out.Close(); err == nil {
-			err = cerr
+		if closeErr := out.Close(); copyErr == nil {
+			copyErr = closeErr
 		}
-		if err != nil {
-			return err
+		if copyErr != nil {
+			_ = os.Remove(target)
+			return copyErr
 		}
+		total += copied
 	}
 	return nil
+}
+
+// browserInstallParallelismFor keeps concurrent .deb payloads
+// proportional to the actual memory allocation. Each worker
+// holds one package in memory while extraction is serialized;
+// four 64MB downloads could otherwise pin 256MB before the
+// runtime, browser metadata and extracted files are counted.
+func browserInstallParallelismFor(limitMB int) int {
+	switch {
+	case limitMB <= 512:
+		// 512MB tier included: two workers can pin 128MB of
+		// .deb buffers on top of the resident index and the
+		// engine itself; one worker is slower, not fatal.
+		return 1
+	case limitMB <= 1024:
+		return 2
+	default:
+		return 4
+	}
+}
+
+func browserInstallParallelism() int {
+	gMu.Lock()
+	e := g
+	gMu.Unlock()
+	if e != nil {
+		if limit := e.memLimit(); limit > 0 {
+			return browserInstallParallelismFor(limit)
+		}
+	}
+	return browserInstallParallelismFor(cgroupLimitMB())
 }
 
 var dirSizeCache struct {
@@ -5124,12 +5482,33 @@ func debTarReader(deb []byte) (*tar.Reader, func(), error) {
 	return tar.NewReader(rd), closer, nil
 }
 
+// copyTarEntry copies exactly the size declared by the tar header.
+// LimitReader alone is not enough: it silently accepted short files
+// and could leave a truncated shared library that failed much later
+// during browser startup. expected is checked before expected+1 so
+// the extra-byte probe cannot overflow.
+func copyTarEntry(dst io.Writer, src io.Reader, expected, maxBytes int64) (int64, error) {
+	if expected < 0 || expected > maxBytes {
+		return 0, fmt.Errorf("归档文件体积超限: %d", expected)
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, expected+1))
+	if err != nil {
+		return n, err
+	}
+	if n != expected {
+		return n, fmt.Errorf("归档文件长度不匹配: 声明 %d，实际 %d", expected, n)
+	}
+	return n, nil
+}
+
 func extractDebLibs(deb []byte, libDir, fontDir string) error {
 	tr, closer, err := debTarReader(deb)
 	if err != nil {
 		return err
 	}
 	defer closer()
+	var extracted int64
+	const maxExtracted = int64(512 << 20)
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -5149,6 +5528,12 @@ func extractDebLibs(deb []byte, libDir, fontDir string) error {
 		isCert := strings.HasSuffix(base, ".crt")
 		if !isLib && !isChk && !isFont && !isCert {
 			continue
+		}
+		if h.Typeflag == tar.TypeReg || h.Typeflag == tar.TypeRegA {
+			if h.Size < 0 || h.Size > 128<<20 || h.Size > maxExtracted-extracted {
+				return errors.New("deb 解压体积超限")
+			}
+			extracted += h.Size
 		}
 		dir := libDir
 		if isFont {
@@ -5186,11 +5571,12 @@ func extractDebLibs(deb []byte, libDir, fontDir string) error {
 			if err != nil {
 				return err
 			}
-			_, err = io.Copy(out, io.LimitReader(tr, 128<<20))
+			_, err = copyTarEntry(out, tr, h.Size, 128<<20)
 			if cerr := out.Close(); err == nil {
 				err = cerr
 			}
 			if err != nil {
+				_ = os.Remove(target)
 				return err
 			}
 		}
@@ -5290,10 +5676,10 @@ func extractDebTree(deb []byte, dest string) error {
 			_ = os.Remove(target)
 			_ = os.Symlink(h.Linkname, target)
 		case tar.TypeReg, tar.TypeRegA:
-			total += h.Size
-			if total > 256<<20 {
+			if h.Size < 0 || h.Size > (256<<20)-total {
 				return errors.New("deb 解压体积超限")
 			}
+			total += h.Size
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
@@ -5309,11 +5695,12 @@ func extractDebTree(deb []byte, dest string) error {
 			if err != nil {
 				return err
 			}
-			_, err = io.Copy(out, io.LimitReader(tr, 256<<20))
+			_, err = copyTarEntry(out, tr, h.Size, 256<<20)
 			if cerr := out.Close(); err == nil {
 				err = cerr
 			}
 			if err != nil {
+				_ = os.Remove(target)
 				return err
 			}
 		}
@@ -5374,13 +5761,15 @@ func (idx *debIndex) installPkgs(client *http.Client, names []string) error {
 	if err := os.MkdirAll(fontDir, 0o755); err != nil {
 		return err
 	}
-	// 8-way parallel: 71 small debs serially is minutes on a
-	// panel link; extraction is serialized to avoid file races.
+	// Network fetches run in parallel, while extraction stays
+	// serialized to avoid file races. Worker count follows the
+	// panel memory budget so small hosts do not pin too many
+	// complete .deb buffers at once.
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var firstErr error
 	done := 0
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, browserInstallParallelism())
 	for _, name := range names {
 		wg.Add(1)
 		sem <- struct{}{}
@@ -6521,7 +6910,9 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		}
 		browserState.mu.Unlock()
 	})
+	cdp.eventMu.Lock()
 	cdp.onEvent = browserOnEvent(cdp)
+	cdp.eventMu.Unlock()
 	_, _ = cdp.call("Page.enable", nil)
 	_, _ = cdp.call("Runtime.enable", nil)
 	_, _ = cdp.call("Page.bringToFront", nil)
@@ -7348,7 +7739,7 @@ curDir=j.path;curItems=j.items||[];document.getElementById('crumb').textContent=
 let h='';if(curDir)h+='<div class="frow" onclick="loadFiles(decodeURIComponent(\''+encodeURIComponent(j.parent)+'\'))"><span>↩ 上级</span></div>';
 h+=j.items.map(function(it){const full=(curDir?curDir+'/':'')+it.name;const q=encodeURIComponent(full);
 return '<div class="frow" onclick="loadFiles(decodeURIComponent(\''+q+'\'))"><span class="fname">'+(it.dir?'▸ ':'')+esc(it.name)+'</span><small class="fmeta"><span>'+(it.dir?'目录':fmtFileSize(it.size))+'</span><a class="fdel" href="#" onclick="event.stopPropagation();delFile(decodeURIComponent(\''+q+'\'));return false">删</a></small></div>'}).join('');
-document.getElementById('flist').innerHTML=h||'<div class="hint">空目录</div>'}catch(e){msg('文件列表获取失败')}}
+if(j.truncated)h+='<div class="hint">目录较大，只显示前 500 项</div>';document.getElementById('flist').innerHTML=h||'<div class="hint">空目录</div>'}catch(e){msg('文件列表获取失败')}}
 function closeEditor(){document.getElementById('editor').style.display='none';curFile=''}
 async function fileOp(op,path,content){const r=await fetch(location.pathname+'/api/'+'fi'+'le',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:op,path:path,content:content||''})});return await r.json()}
 async function saveFile(){if(!curFile)return;const j=await fileOp('save',curFile,document.getElementById('edText').value);msg(j.error||j.ok);if(!j.error)loadFiles(curDir)}

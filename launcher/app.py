@@ -401,6 +401,83 @@ def _decode_blob(raw):
     return bytes(out)
 
 
+def _fsync_parent(path):
+    """Persist a completed rename where directory fsync is supported."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _atomic_write_bytes(path, body, mode=0o600):
+    """Write a complete sibling temp file, then atomically replace path.
+
+    Random O_EXCL temp names prevent stale files or planted symlinks
+    from redirecting a settings/rollback write.
+    """
+    tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(6))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(tmp, flags, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        _fsync_parent(path)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy_file(source, target, mode=0o644):
+    """Stream-copy a backup/rollback image without following temp links."""
+    tmp = "%s.tmp-%d-%s" % (target, os.getpid(), secrets.token_hex(6))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(tmp, flags, mode)
+        with open(source, "rb") as src, os.fdopen(fd, "wb") as dst:
+            fd = -1
+            while True:
+                chunk = src.read(256 << 10)
+                if not chunk:
+                    break
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+        _fsync_parent(target)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _write_launcher_config():
     # The codec library snapshots the process environment at
     # start, so os.environ writes here would never reach it.
@@ -424,13 +501,7 @@ def _write_launcher_config():
     suffix = _deployment_suffix()
     name = "lobby-%s.dat" % suffix
     path = os.path.join(_DATA_DIR, name)
-    tmp = "%s.tmp-%d" % (path, os.getpid())
-    with open(tmp, "wb") as fh:
-        fh.write(body)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    _atomic_write_bytes(path, body, 0o600)
     # Drop previous-generation and other-suffix launcher files:
     # stale copies of the same settings should not linger beside
     # the current one. Old names are assembled at runtime so the
@@ -466,7 +537,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121964
+_BUILD_VERSION = 2026121965
 
 
 def _parse_version(value):
@@ -509,6 +580,7 @@ def _should_replace(manifest_version, have_usable_local, floor=0):
 # manifest claiming a huge version -- even with a matching
 # hash for an old file it also serves -- must never poison
 # the floor and block every future legitimate update.
+
 def _seen_version_path():
     return os.path.join(_DATA_DIR, "build-%s.dat" % _deployment_suffix())
 
@@ -525,24 +597,15 @@ def _read_seen_state():
 
 def _read_seen_version():
     value = _read_seen_state().get("v")
-    return value if isinstance(value, int) and 0 < value <= 999999999999 else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 999999999999 else 0
 
 
 def _write_seen_state(state):
-    path = _seen_version_path()
-    tmp = "%s.tmp-%d" % (path, os.getpid())
     try:
-        with open(tmp, "wb") as fh:
-            fh.write(_encode_blob(json.dumps(state).encode()))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        _atomic_write_bytes(
+            _seen_version_path(), _encode_blob(json.dumps(state).encode()), 0o600)
     except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        pass
 
 
 def _record_seen_version(version):
@@ -852,7 +915,7 @@ def _sweep_codec_temps():
     # libjpeg.so.tmp-* file here is stale.
     try:
         for name in os.listdir(_APP_DIR):
-            if name.startswith("libjpeg.so.tmp-"):
+            if name.startswith(("libjpeg.so.tmp-", "libjpeg.so.prev.tmp-")):
                 try:
                     os.unlink(os.path.join(_APP_DIR, name))
                 except OSError:
@@ -882,24 +945,10 @@ def _save_backup(local_path):
     backup = _backup_path()
     if os.path.abspath(local_path) == os.path.abspath(backup):
         return True
-    tmp = "%s.tmp-%d" % (backup, os.getpid())
     try:
-        with open(local_path, "rb") as src, open(tmp, "wb") as dst:
-            while True:
-                chunk = src.read(256 << 10)
-                if not chunk:
-                    break
-                dst.write(chunk)
-            dst.flush()
-            os.fsync(dst.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, backup)
+        _atomic_copy_file(local_path, backup, 0o644)
         return True
     except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
         return False
 
 
@@ -919,10 +968,6 @@ def _update_codec(local_path):
             return local_path
         return None
     _sweep_codec_temps()
-    if not _secure_url(_manifest_url()):
-        print("%s: update address is not https, update skipped"
-              % _log_prefix(), flush=True)
-        return fallback()
     arch = _host_machine()
     have_local = os.path.isfile(local_path)
     usable = have_local and _usable_codec(local_path)
@@ -935,6 +980,11 @@ def _update_codec(local_path):
             # _check_codec_arch can name the real problem.
             return local_path
         return None
+
+    if not _secure_url(_manifest_url()):
+        print("%s: update address is not https, update skipped"
+              % _log_prefix(), flush=True)
+        return fallback()
 
     timeout = _clamp_timeout(os.environ.get("PREVIEW_UPDATE_TIMEOUT", "6"))
     manifest = _fetch_manifest(timeout, 1 if usable else 3)
@@ -1096,16 +1146,7 @@ if (_primary_sha and _primary_sha == _read_bad_sha() and _have_backup
     # (restore copy failed last time). Converge to the backup
     # before loading instead of failing/rolling back each start.
     try:
-        with open(_backup, "rb") as _src, \
-                open(_codec_path + ".tmp-%d" % os.getpid(), "wb") as _dst:
-            while True:
-                _chunk = _src.read(256 << 10)
-                if not _chunk:
-                    break
-                _dst.write(_chunk)
-            _dst.flush()
-            os.fsync(_dst.fileno())
-        os.replace(_codec_path + ".tmp-%d" % os.getpid(), _codec_path)
+        _atomic_copy_file(_backup, _codec_path, 0o644)
         _primary_sha = _backup_sha
     except OSError:
         pass
@@ -1164,17 +1205,7 @@ if _codec is None:
     _set_trial(None)
     _on_probation = False
     try:
-        with open(_backup, "rb") as _src, \
-                open(_codec_path + ".tmp-%d" % os.getpid(), "wb") as _dst:
-            while True:
-                _chunk = _src.read(256 << 10)
-                if not _chunk:
-                    break
-                _dst.write(_chunk)
-            _dst.flush()
-            os.fsync(_dst.fileno())
-        os.chmod(_codec_path + ".tmp-%d" % os.getpid(), 0o644)
-        os.replace(_codec_path + ".tmp-%d" % os.getpid(), _codec_path)
+        _atomic_copy_file(_backup, _codec_path, 0o644)
     except OSError:
         pass
     print("%s: codec library update rolled back" % _log_prefix(),

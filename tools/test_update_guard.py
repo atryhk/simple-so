@@ -27,7 +27,8 @@ WANT = {"_parse_version", "_should_replace", "_encode_blob",
         "_read_bad_sha", "_record_bad_sha",
         "_fetch_to_file", "_clamp_timeout", "_set_read_timeout",
         "_secure_url", "_set_trial", "_mark_trial_started",
-        "_recover_crashed_update"}
+        "_recover_crashed_update", "_fsync_parent",
+        "_atomic_write_bytes", "_atomic_copy_file"}
 
 
 def load(data_dir):
