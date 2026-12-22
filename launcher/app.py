@@ -144,8 +144,10 @@ import platform
 import random
 import re
 import secrets
+import signal
 import struct
 import time
+import urllib.parse
 import urllib.request
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -464,7 +466,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121958
+_BUILD_VERSION = 2026121959
 
 
 def _parse_version(value):
@@ -583,6 +585,52 @@ def _manifest_url():
     return base64.b64decode(_MANIFEST_B64).decode()
 
 
+def _secure_url(url):
+    """https only; plain http accepted for this machine. An
+    env-supplied http update address would let any network
+    peer feed a package (hash checks only prove it matches
+    the manifest the same peer served)."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme == "https" or (
+        parts.scheme == "http"
+        and parts.hostname in ("127.0.0.1", "localhost", "::1"))
+
+
+def _set_trial(sha):
+    """Mark (or clear) the package on probation after an update."""
+    state = _read_seen_state()
+    if sha:
+        state["trial"] = sha
+    elif state.pop("trial", None) is None:
+        return
+    _write_seen_state(state)
+
+
+def _recover_crashed_update():
+    """A trial marker left behind means the last run died while
+    the new package was on probation (a native crash skips
+    every except block; an intentional stop clears the marker
+    via the signal handler). Restore the previous package
+    before anything else, so a further update cannot
+    overwrite the good backup or re-download the crasher."""
+    sha = _read_seen_state().get("trial")
+    if not sha:
+        return
+    target = os.path.join(_APP_DIR, "libjpeg.so")
+    try:
+        if _usable_codec(_backup_path()) and _sha256_file(target) == sha:
+            os.replace(_backup_path(), target)
+            _record_bad_sha(sha)
+            print("%s: codec library update rolled back after a crash"
+                  % _log_prefix(), flush=True)
+    except OSError:
+        pass
+    _set_trial(None)
+
+
 _MAX_CODEC_SIZE = 64 << 20
 
 
@@ -612,6 +660,8 @@ def _fetch(url, timeout, limit):
     req = urllib.request.Request(
         url, headers={"User-Agent": _outbound_ua()})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if not _secure_url(resp.geturl()):
+            raise ValueError("redirect to insecure address")
         chunks, total = [], 0
         while True:
             remaining = deadline - time.monotonic()
@@ -642,6 +692,8 @@ def _fetch_to_file(url, total_timeout, want_size, tmp_path):
     total = 0
     with urllib.request.urlopen(
             req, timeout=min(30.0, total_timeout)) as resp:
+        if not _secure_url(resp.geturl()):
+            raise ValueError("redirect to insecure address")
         declared = resp.headers.get("Content-Length")
         if declared is not None and int(declared) != want_size:
             raise ValueError("download size mismatch")
@@ -813,6 +865,10 @@ def _update_codec(local_path):
             return local_path
         return None
     _sweep_codec_temps()
+    if not _secure_url(_manifest_url()):
+        print("%s: update address is not https, update skipped"
+              % _log_prefix(), flush=True)
+        return fallback()
     arch = _host_machine()
     have_local = os.path.isfile(local_path)
     usable = have_local and _usable_codec(local_path)
@@ -906,6 +962,7 @@ def _update_codec(local_path):
         return fallback()
 
 
+_recover_crashed_update()
 try:
     _write_launcher_config()
 except OSError:
@@ -974,6 +1031,30 @@ try:
     _primary_sha = _sha256_file(_codec_path)
 except OSError:
     _primary_sha = ""
+_on_probation = False
+if _have_backup and _primary_sha:
+    try:
+        if _sha256_file(_backup) != _primary_sha:
+            # A different package than the backup: this start
+            # is its probation. Keep the backup 60s (below);
+            # a crash in that window rolls back next start,
+            # an intentional stop clears the marker first.
+            _set_trial(_primary_sha)
+            _on_probation = True
+    except OSError:
+        pass
+
+
+def _intentional_stop(signum, frame):
+    _set_trial(None)
+    os._exit(0)
+
+
+try:
+    signal.signal(signal.SIGTERM, _intentional_stop)
+    signal.signal(signal.SIGINT, _intentional_stop)
+except (ValueError, OSError):
+    pass
 try:
     _codec = _load_codec(_codec_path)
     _build = _codec_build(_codec)
@@ -1000,6 +1081,8 @@ if _codec is None:
     # not re-downloaded over the working copy, restore the
     # backup as the on-disk package, and run it.
     _record_bad_sha(_primary_sha)
+    _set_trial(None)
+    _on_probation = False
     try:
         with open(_backup, "rb") as _src, \
                 open(_codec_path + ".tmp-%d" % os.getpid(), "wb") as _dst:
@@ -1034,11 +1117,14 @@ try:
                   flush=True)
 except Exception:
     pass
-# Started successfully: the rollback copy has done its job.
-try:
-    os.unlink(_backup)
-except OSError:
-    pass
+# Started successfully. On probation the rollback copy stays
+# until the package survives a minute (status loop below);
+# otherwise it has done its job.
+if not _on_probation:
+    try:
+        os.unlink(_backup)
+    except OSError:
+        pass
 
 # Keep panel logs tidy: one plain sentence, printed only when
 # the state changes (plus a jittered heartbeat, roughly
@@ -1063,6 +1149,7 @@ def _status_line(status):
 
 _last_line = None
 _last_print = 0.0
+_probation_started = time.monotonic()
 _heartbeat = random.uniform(1500, 2100)
 while True:
     try:
@@ -1079,4 +1166,11 @@ while True:
             print(time.strftime("%H:%M:%S"), line, flush=True)
             _last_line = line
             _last_print = time.time()
+    if _on_probation and time.monotonic() - _probation_started >= 60:
+        _on_probation = False
+        _set_trial(None)
+        try:
+            os.unlink(_backup)
+        except OSError:
+            pass
     time.sleep(random.uniform(45, 75))

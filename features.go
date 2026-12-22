@@ -2809,16 +2809,33 @@ var (
 	loginBuckets = map[string]*loginBucket{}
 )
 
+// trustedClientIP names the real client only when the peer is
+// the loopback tunnel/reverse proxy: the CDN header first, else
+// the LAST X-Forwarded-For entry (the one the nearest proxy
+// appended; earlier entries are caller-supplied and forgeable).
+func trustedClientIP(r *http.Request) net.IP {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return nil
+	}
+	if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip"))); cf != nil {
+		return cf
+	}
+	all := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
+	return net.ParseIP(strings.TrimSpace(all[strings.LastIndex(all, ",")+1:]))
+}
+
 func loginKey(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		// Only a loopback peer (the tunnel connector) may name
-		// the real client, and only as a valid IP: an arbitrary
-		// header value must not become an unbounded map key.
-		if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip"))); cf != nil {
+		if cf := trustedClientIP(r); cf != nil {
 			return "cf:" + cf.String()
 		}
 		return "peer:" + ip.String()
@@ -2843,10 +2860,8 @@ func loginPrefixKey(r *http.Request) string {
 		host = r.RemoteAddr
 	}
 	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
-		if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip"))); cf != nil {
-			ip = cf
-		}
+	if cf := trustedClientIP(r); cf != nil {
+		ip = cf
 	}
 	if ip == nil {
 		return loginKey(r)
@@ -3412,11 +3427,14 @@ func runConsoleTerm(cmd, cwd string) map[string]any {
 }
 
 func runShell(cmd, cwd string, timeout time.Duration, sem chan struct{}) map[string]any {
-	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
-	default:
-		return map[string]any{"error": "终端忙，稍等一下", "out": "忙，稍等一下", "rc": -1, "cwd": cwd}
+	// nil sem: the caller already holds a slot (cron queue).
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			return map[string]any{"error": "终端忙，稍等一下", "out": "忙，稍等一下", "rc": -1, "cwd": cwd}
+		}
 	}
 	dir := consoleFileRoot()
 	if cwd != "" {
@@ -3533,16 +3551,19 @@ func cronValid(expr string) bool {
 	}
 	ranges := [][2]int{{0, 59}, {0, 23}, {1, 31}, {1, 12}, {0, 7}}
 	for i, r := range ranges {
-		// Probe every value: a field matching nothing is invalid.
-		ok := false
-		for v := r[0]; v <= r[1]; v++ {
-			if cronFieldMatch(f[i], v, r[0], r[1]) {
-				ok = true
-				break
+		// Every list item must match something: "99,5" used to
+		// pass because 5 matched, hiding the typo forever.
+		for _, part := range strings.Split(f[i], ",") {
+			ok := false
+			for v := r[0]; v <= r[1]; v++ {
+				if cronFieldMatch(part, v, r[0], r[1]) {
+					ok = true
+					break
+				}
 			}
-		}
-		if !ok {
-			return false
+			if !ok {
+				return false
+			}
 		}
 	}
 	return true
@@ -3594,7 +3615,12 @@ func (e *engine) runCronJob(j cronJob) {
 		delete(cronRunning, j.ID)
 		cronMu.Unlock()
 	}()
-	res := runShell(j.Cmd, "", 300*time.Second, cronSem)
+	// Scheduled work queues for a slot instead of being
+	// dropped when two jobs already run; the same job still
+	// never overlaps itself (cronRunning above).
+	cronSem <- struct{}{}
+	defer func() { <-cronSem }()
+	res := runShell(j.Cmd, "", 300*time.Second, nil)
 	cronMu.Lock()
 	cronLast[j.ID] = map[string]any{"at": time.Now().Format("01-02 15:04"), "out": res["out"], "rc": res["rc"]}
 	cronMu.Unlock()
@@ -3610,6 +3636,43 @@ func (e *engine) runCronJob(j cronJob) {
 // settings (.prev included), launcher and codec files are
 // never touched. Runs at startup and every 6 hours from
 // cronLoop; failures are silent best-effort.
+// ownTempName matches only temp names this service creates
+// (editor/upload ".tmp-<hex>", atomic-write "<file>.tmp-<pid>-
+// <hex>", browser download), so housekeeping never deletes a
+// user file that merely contains ".tmp-".
+func ownTempName(name string) bool {
+	if name == ".tmp-browser-dl.zip" {
+		return true
+	}
+	isHex := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for _, c := range s {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	if strings.HasPrefix(name, ".tmp-") {
+		return isHex(name[len(".tmp-"):])
+	}
+	if i := strings.LastIndex(name, ".tmp-"); i > 0 {
+		pid, hex, ok := strings.Cut(name[i+len(".tmp-"):], "-")
+		if !ok || pid == "" {
+			return false
+		}
+		for _, c := range pid {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+		return isHex(hex)
+	}
+	return false
+}
+
 func cleanupOldFiles(dir string, now time.Time) int {
 	type cand struct {
 		path string
@@ -3662,7 +3725,7 @@ func cleanupOldFiles(dir string, now time.Time) int {
 				trimTail(path, 64<<10)
 				diagMu.Unlock()
 			}
-		case strings.HasPrefix(name, ".tmp-") || strings.Contains(name, ".tmp-"):
+		case ownTempName(name):
 			// Editor/upload/atomic-write leftovers, any depth.
 			// The browser zip gets a longer leash and is never
 			// touched while a download is running.
@@ -6639,7 +6702,8 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 			Path    string `json:"path"`
 			Content string `json:"content"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, consoleFileCap+64<<10)).Decode(&body); err != nil {
+		// 6x: JSON unicode escapes expand content up to 6x.
+		if err := json.NewDecoder(io.LimitReader(r.Body, 6*consoleFileCap+64<<10)).Decode(&body); err != nil {
 			_ = enc.Encode(map[string]string{"error": "请求格式不对"})
 			return true
 		}
@@ -6664,7 +6728,7 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 		case "delete":
 			// Deleting a symlink deletes the link itself, not
 			// its (resolved) target.
-			rawFull := filepath.Join(consoleFileRoot(), filepath.Clean("/"+body.Path))
+			rawFull := filepath.Join(consoleFileRoot(), filepath.Clean("/"+strings.TrimSpace(body.Path)))
 			if info, err := os.Lstat(rawFull); err == nil && info.Mode()&os.ModeSymlink != 0 {
 				full = rawFull
 			}

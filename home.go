@@ -133,10 +133,8 @@ func clientAddrKey(r *http.Request) string {
 		host = r.RemoteAddr
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() {
-			if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip"))); cf != nil {
-				return cf.String()
-			}
+		if cf := trustedClientIP(r); cf != nil {
+			return cf.String()
 		}
 		return ip.String()
 	}
@@ -1865,10 +1863,11 @@ return r.json()}).then(function(data){var list=document.getElementById("top");if
 li2.appendChild(sc),li2.appendChild(document.createTextNode(row.name)),list.appendChild(li2)}),!data.scores||!data.scores.length){
 var li=document.createElement("li");li.textContent="No scores yet. Yours could be first.",list.appendChild(li)}
 }).catch(function(){})}function submitScore(auto){if(submitted){auto||(msgEl.textContent="Score already saved.");
-return}if(score<=0){auto||(msgEl.textContent="Score some points first.");return}submitted=!0;var name=nameEl.value.trim()||"pilot";
+return}if(state!=="over"){auto||(msgEl.textContent="Finish the run first.");return}if(score<=0){auto||(msgEl.textContent="Score some points first.");return}submitted=!0;var name=nameEl.value.trim()||"pilot";
 try{lsSet("name",name)}catch{}fetch('/api/score',{method:"POST",headers:{"Content-Type":"application/json"}
-,body:JSON.stringify({name,score})}).then(function(r){msgEl.textContent=r.ok?"Score saved to leaderboard.":"Submit failed.",
-r.ok||(submitted=!1),refreshTop()}).catch(function(){submitted=!1,msgEl.textContent="Submit failed."})}document.getElementById("submit").onclick=function(){
+,body:JSON.stringify({name,score})}).then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(j){
+msgEl.textContent=j.persisted?"Score saved to leaderboard.":j.rank>100?"Not in the top 100.":"Score recorded but not written to disk.",
+refreshTop()}).catch(function(){submitted=!1,msgEl.textContent="Submit failed."})}document.getElementById("submit").onclick=function(){
 submitScore(!1)};
 // Lobby glue: real room presence from the status poll (the
 // server counts live browser sessions; nothing is simulated),

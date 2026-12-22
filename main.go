@@ -105,7 +105,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121958"
+var buildVersion = "2026121959"
 
 // ---------- state ----------
 
@@ -4179,10 +4179,8 @@ func clientConnKey(r *http.Request) string {
 		host = r.RemoteAddr
 	}
 	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
-		if cf := net.ParseIP(strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip"))); cf != nil {
-			return connPrefixKey(cf)
-		}
+	if cf := trustedClientIP(r); cf != nil {
+		return connPrefixKey(cf)
 	}
 	return connPrefixKey(ip)
 }

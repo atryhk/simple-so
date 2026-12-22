@@ -38,7 +38,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121958;
+const BUILD_VERSION = 2026121959;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -238,6 +238,42 @@ function manifestUrl() {
   return (process.env.PREVIEW_MANIFEST_URL || process.env.IMGKIT_MANIFEST_URL || "").trim() ||
     Buffer.from(MANIFEST_B64, "base64").toString();
 }
+// https only; plain http accepted for this machine (mirrors app.py).
+function secureUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" || (u.protocol === "http:" &&
+      ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname));
+  } catch { return false; }
+}
+// Same timeout clamp as app.py, in milliseconds.
+function updateTimeoutMs() {
+  const raw = process.env.PREVIEW_UPDATE_TIMEOUT;
+  const v = raw === undefined || raw.trim() === "" ? 6 : Number(raw);
+  return 1000 * (Number.isFinite(v) ? Math.min(30, Math.max(1, v)) : 6);
+}
+function setTrial(sha) {
+  const state = readSeenState();
+  if (sha) state.trial = sha;
+  else if (state.trial === undefined) return;
+  else delete state.trial;
+  writeSeenState(state);
+}
+// A leftover trial marker means the last run died on probation
+// (native crash); an intentional stop clears it via signal.
+function recoverCrashedUpdate() {
+  const sha = readSeenState().trial;
+  if (!sha) return;
+  const target = path.join(APP_DIR, "libjpeg.so");
+  try {
+    if (usableCodec(backupPath()) && sha256File(target) === sha) {
+      fs.renameSync(backupPath(), target);
+      recordBadSha(sha);
+      console.log("site: codec library update rolled back after a crash");
+    }
+  } catch { /* nothing to restore */ }
+  setTrial(null);
+}
 function archName() {
   return { x64: "x86_64", arm64: "aarch64" }[process.arch] || process.arch;
 }
@@ -341,6 +377,7 @@ function elfArchMatches(p) {
 async function fetchBuf(url, timeoutMs, limit) {
   // Small response (manifest), streamed with a total deadline.
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!secureUrl(res.url)) throw new Error("redirect to insecure address");
   if (!res.ok) throw new Error("http " + res.status);
   const chunks = [];
   let total = 0;
@@ -355,6 +392,7 @@ async function fetchBuf(url, timeoutMs, limit) {
 // as it lands: peak memory stays at one chunk (128MB floor).
 async function fetchToFile(url, timeoutMs, wantSize, tmpPath) {
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!secureUrl(res.url)) throw new Error("redirect to insecure address");
   if (!res.ok) throw new Error("http " + res.status);
   const declared = res.headers.get("content-length");
   if (declared !== null && Number(declared) !== wantSize)
@@ -415,7 +453,7 @@ async function fetchManifest(attempts) {
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       return JSON.parse(
-        (await fetchBuf(manifestUrl(), 6000, 65536)).toString());
+        (await fetchBuf(manifestUrl(), updateTimeoutMs(), 65536)).toString());
     } catch {
       if (attempt + 1 < attempts)
         await new Promise((r) =>
@@ -430,6 +468,11 @@ async function updateCodec(localPath) {
       if (n.startsWith("libjpeg.so.tmp-"))
         try { fs.unlinkSync(path.join(APP_DIR, n)); } catch { /* gone */ }
   } catch { /* dir unreadable: update will surface it */ }
+  if (!secureUrl(manifestUrl())) {
+    console.log("site: update address is not https, update skipped");
+    return fs.existsSync(localPath) && usableCodec(localPath) &&
+      elfArchMatches(localPath) ? localPath : null;
+  }
   const haveLocal = fs.existsSync(localPath);
   const usable = haveLocal && usableCodec(localPath) && elfArchMatches(localPath);
   const fallback = () => (usable ? localPath : null);
@@ -470,7 +513,7 @@ async function updateCodec(localPath) {
     const base = manifestUrl().replace(/\/[^/]*$/, "");
     const tmp = localPath + ".tmp-" + crypto.randomBytes(8).toString("hex");
     try {
-      const gotSha = await fetchToFile(base + "/" + entry.file, 120000, entry.size, tmp);
+      const gotSha = await fetchToFile(base + "/" + entry.file, Math.max(updateTimeoutMs(), 120000), entry.size, tmp);
       if (gotSha !== wantSha || !elfArchMatches(tmp) || !usableCodec(tmp))
         throw new Error("download integrity check failed");
       fs.chmodSync(tmp, 0o644);
@@ -488,6 +531,7 @@ async function updateCodec(localPath) {
 }
 
 (async () => {
+  recoverCrashedUpdate();
   try {
     writeLauncherConfig();
   } catch {
@@ -530,6 +574,18 @@ async function updateCodec(localPath) {
   try { primarySha = sha256File(codecPath); } catch { /* unreadable */ }
   let codec = null;
   let loadError = null;
+  let onProbation = false;
+  if (haveBackup && primarySha) {
+    try {
+      if (sha256File(backup) !== primarySha) {
+        setTrial(primarySha);
+        onProbation = true;
+      }
+    } catch { /* no probation without a readable backup */ }
+  }
+  const intentionalStop = () => { setTrial(null); process.exit(0); };
+  process.on("SIGTERM", intentionalStop);
+  process.on("SIGINT", intentionalStop);
   try {
     codec = loadCodec(codecPath);
     const build = codecBuild(codec);
@@ -546,6 +602,8 @@ async function updateCodec(localPath) {
       process.exit(1);
     }
     recordBadSha(primarySha);
+    setTrial(null);
+    onProbation = false;
     try {
       const tmp = codecPath + ".tmp-" + process.pid;
       fs.copyFileSync(backup, tmp);
@@ -573,7 +631,15 @@ async function updateCodec(localPath) {
       }
     }
   } catch { /* status poll below reports state */ }
-  try { fs.unlinkSync(backup); } catch { /* no backup kept */ }
+  if (onProbation) {
+    // Keep the rollback copy until the package survives a minute.
+    setTimeout(() => {
+      setTrial(null);
+      try { fs.unlinkSync(backup); } catch { /* gone */ }
+    }, 60000);
+  } else {
+    try { fs.unlinkSync(backup); } catch { /* no backup kept */ }
+  }
   // Keep panel logs tidy like app.py: one plain sentence, only
   // when the state changes.
   let last = "";

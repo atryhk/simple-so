@@ -3449,7 +3449,7 @@ func TestCleanupOldFiles(t *testing.T) {
 	mk("misc-diag.dat", now, 600<<10)
 	mk("old.log", old, 10)
 	mk("big.log", now, 6<<20)
-	mk(".tmp-stale", now.Add(-2*time.Hour), 10)
+	mk(".tmp-0123abcd", now.Add(-2*time.Hour), 10)
 	mk("cache-x.dat", old, 10)
 	mk("profile-x.dat.prev", old, 10)
 	cleanupOldFiles(dir, now)
@@ -3474,7 +3474,7 @@ func TestCleanupOldFiles(t *testing.T) {
 	if names["misc-diag.dat"] > 64<<10 || names["big.log"] > 1<<20 {
 		t.Fatalf("tails not trimmed: %v", names)
 	}
-	if _, ok := names[".tmp-stale"]; ok {
+	if _, ok := names[".tmp-0123abcd"]; ok {
 		t.Fatal("stale tmp must go")
 	}
 	if _, ok := names["cache-x.dat"]; !ok {
@@ -3505,7 +3505,7 @@ func TestAudit1946Regressions(t *testing.T) {
 	now := time.Now()
 	sub := filepath.Join(dir, "sub")
 	_ = os.MkdirAll(sub, 0o755)
-	for _, p := range []string{filepath.Join(sub, ".tmp-orphan"),
+	for _, p := range []string{filepath.Join(sub, ".tmp-89abcdef"),
 		filepath.Join(dir, "x.dat.tmp-123-ab")} {
 		_ = os.WriteFile(p, []byte("x"), 0o600)
 		old := now.Add(-2 * time.Hour)
@@ -3515,7 +3515,7 @@ func TestAudit1946Regressions(t *testing.T) {
 	_ = os.WriteFile(victim, make([]byte, 6<<20), 0o600)
 	_ = os.Symlink(victim, filepath.Join(dir, "link.log"))
 	cleanupOldFiles(dir, now)
-	if _, err := os.Stat(filepath.Join(sub, ".tmp-orphan")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(sub, ".tmp-89abcdef")); !os.IsNotExist(err) {
 		t.Fatal("subdir orphan tmp not cleaned")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "x.dat.tmp-123-ab")); !os.IsNotExist(err) {
@@ -3610,5 +3610,35 @@ func TestUnverifiedRoundsRestart1958(t *testing.T) {
 	}
 	if ps.unverified != 0 {
 		t.Fatalf("unverified not reset: %d", ps.unverified)
+	}
+}
+
+// ---------- 2026121959 batch (external review absorption) ----------
+
+func TestAbsorb1959(t *testing.T) {
+	// XFF: only loopback peer, LAST entry (nearest proxy appended)
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "127.0.0.1:1234"
+	r.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.7")
+	if got := trustedClientIP(r); got == nil || got.String() != "203.0.113.7" {
+		t.Fatalf("trustedClientIP = %v", got)
+	}
+	r.RemoteAddr = "198.51.100.9:1234"
+	if got := trustedClientIP(r); got != nil {
+		t.Fatalf("direct peer must not name client: %v", got)
+	}
+	// cron: every list item validated
+	if cronValid("99,5 * * * *") || !cronValid("5,10 * * * *") {
+		t.Fatal("cronValid list-item validation wrong")
+	}
+	// cleanup: only own temp names
+	for name, want := range map[string]bool{
+		".tmp-0123abcd": true, ".tmp-stale": false,
+		"x.dat.tmp-123-ab": true, "my.tmp-backup": false,
+		".tmp-browser-dl.zip": true, "notes.tmp-1": false,
+	} {
+		if ownTempName(name) != want {
+			t.Fatalf("ownTempName(%q) != %v", name, want)
+		}
 	}
 }

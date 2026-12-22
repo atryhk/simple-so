@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import tracemalloc
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,7 +25,8 @@ WANT = {"_parse_version", "_should_replace", "_encode_blob",
         "_decode_blob", "_seen_version_path", "_read_seen_version",
         "_record_seen_version", "_read_seen_state", "_write_seen_state",
         "_read_bad_sha", "_record_bad_sha",
-        "_fetch_to_file", "_clamp_timeout", "_set_read_timeout"}
+        "_fetch_to_file", "_clamp_timeout", "_set_read_timeout",
+        "_secure_url", "_set_trial"}
 
 
 def load(data_dir):
@@ -63,6 +65,13 @@ def main():
     with tempfile.TemporaryDirectory() as data_dir:
         local, ns = load(data_dir)
         parse, should = ns["_parse_version"], ns["_should_replace"]
+        assert ns["_secure_url"]("https://example.com/m.json")
+        assert ns["_secure_url"]("http://127.0.0.1:9/m.json")
+        assert not ns["_secure_url"]("http://example.com/m.json")
+        ns["_set_trial"]("a" * 64)
+        assert ns["_read_seen_state"]().get("trial") == "a" * 64
+        ns["_set_trial"](None)
+        assert "trial" not in ns["_read_seen_state"]()
         cases = [
             # (manifest_version, have_usable_local, floor, expected)
             (local + 1, True, 0, True),       # strictly newer replaces
