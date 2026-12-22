@@ -3010,6 +3010,7 @@ var (
 	monMu                        sync.Mutex
 	monPrevCPU                   [2]uint64 // total, idle jiffies
 	monPrevNet                   [2]uint64 // rx, tx bytes
+	monPrevIfaces                map[string][2]uint64
 	monPrevAt                    time.Time
 	monCPU, monRxRate, monTxRate float64
 	monHist                      [][2]int // server-side spark history: cpu%, mem%
@@ -3038,14 +3039,16 @@ func procCPU() (total, idle uint64) {
 	return 0, 0
 }
 
-func procNet() (rx, tx uint64) {
-	raw, err := os.ReadFile("/proc/net/dev")
-	if err != nil {
-		return 0, 0
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
+// parseProcNet reads whole-server NIC counters (every
+// interface except loopback). This is the machine/container
+// network namespace total: node traffic, browser, downloads
+// and panel traffic are all inside it, not separated out.
+func parseProcNet(raw string) (rx, tx uint64, ifaces map[string][2]uint64) {
+	ifaces = map[string][2]uint64{}
+	for _, line := range strings.Split(raw, "\n") {
 		name, rest, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(name) == "lo" {
+		name = strings.TrimSpace(name)
+		if !ok || name == "lo" || name == "" {
 			continue
 		}
 		f := strings.Fields(rest)
@@ -3054,15 +3057,24 @@ func procNet() (rx, tx uint64) {
 		}
 		r, _ := strconv.ParseUint(f[0], 10, 64)
 		t, _ := strconv.ParseUint(f[8], 10, 64)
+		ifaces[name] = [2]uint64{r, t}
 		rx, tx = rx+r, tx+t
 	}
-	return rx, tx
+	return rx, tx, ifaces
+}
+
+func procNet() (rx, tx uint64, ifaces map[string][2]uint64) {
+	raw, err := os.ReadFile("/proc/net/dev")
+	if err != nil {
+		return 0, 0, map[string][2]uint64{}
+	}
+	return parseProcNet(string(raw))
 }
 
 func (e *engine) monitorState() map[string]any {
 	now := time.Now()
 	ct, ci := procCPU()
-	rx, tx := procNet()
+	rx, tx, ifaces := procNet()
 	monMu.Lock()
 	if !monPrevAt.IsZero() {
 		if dt := now.Sub(monPrevAt).Seconds(); dt > 0.2 {
@@ -3078,7 +3090,31 @@ func (e *engine) monitorState() map[string]any {
 			}
 		}
 	}
+	ifaceList := []map[string]any{}
+	names := make([]string, 0, len(ifaces))
+	for name := range ifaces {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		cur := ifaces[name]
+		var irx, itx float64
+		if prev, ok := monPrevIfaces[name]; ok && !monPrevAt.IsZero() {
+			if dt := now.Sub(monPrevAt).Seconds(); dt > 0.2 {
+				if cur[0] >= prev[0] {
+					irx = float64(cur[0]-prev[0]) / dt
+				}
+				if cur[1] >= prev[1] {
+					itx = float64(cur[1]-prev[1]) / dt
+				}
+			}
+		}
+		ifaceList = append(ifaceList, map[string]any{
+			"name": name, "rx_bps": int64(irx), "tx_bps": int64(itx),
+			"rx_total": cur[0], "tx_total": cur[1]})
+	}
 	monPrevCPU, monPrevNet, monPrevAt = [2]uint64{ct, ci}, [2]uint64{rx, tx}, now
+	monPrevIfaces = ifaces
 	cpu, rxr, txr := monCPU, monRxRate, monTxRate
 	// Server-side history: a page refresh re-reads the ring
 	// instead of restarting the sparkline from empty.
@@ -3116,7 +3152,7 @@ func (e *engine) monitorState() map[string]any {
 	return map[string]any{
 		"cpu_pct": int(cpu + 0.5), "load": load,
 		"rx_bps": int64(rxr), "tx_bps": int64(txr),
-		"rx_total": rx, "tx_total": tx,
+		"rx_total": rx, "tx_total": tx, "ifaces": ifaceList,
 		"disk_used": diskUsed, "disk_total": diskTotal,
 		"conns": conns, "goroutines": runtime.NumGoroutine(),
 		"history": hist,
@@ -3796,6 +3832,7 @@ func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *j
 const (
 	browserW, browserH = 1280, 800
 	browserProfileDir  = "cache-profile"
+	browserHomeURL     = "https://www.google.com/" // king: default page
 	browserDlDir       = "cache-browser"
 )
 
@@ -5214,7 +5251,7 @@ func browserGate(mode string, limitMB int, force bool) string {
 func normalizeBrowserURL(raw string) string {
 	u := strings.TrimSpace(raw)
 	if u == "" {
-		return "about:blank"
+		return browserHomeURL
 	}
 	if strings.HasPrefix(u, "about:") || strings.Contains(u, "://") {
 		return u
@@ -5384,7 +5421,7 @@ func (e *engine) browserStart(mode string, force bool) error {
 		"--disable-extensions", "--no-first-run", "--mute-audio",
 		"--disable-crash-reporter", "--no-default-browser-check",
 		fmt.Sprintf("--window-size=%d,%d", browserW, browserH),
-		"about:blank",
+		browserHomeURL,
 	}
 	if mode == "headless" {
 		args = append([]string{"--headless=new"}, args...)
@@ -5941,10 +5978,10 @@ func (e *engine) consolePage() string {
 <div class="metric"><b id="mCpu">-</b><span>CPU</span></div>
 <div class="metric"><b id="mMem">-</b><span>内存 MB</span></div>
 <div class="metric"><b id="mConn">-</b><span>连接</span></div>
-<div class="metric"><b id="mRx">-</b><span>下行</span></div>
-<div class="metric"><b id="mTx">-</b><span>上行</span></div>
+<div class="metric"><b id="mRx">-</b><span>服务器下行（网卡）</span></div>
+<div class="metric"><b id="mTx">-</b><span>服务器上行（网卡）</span></div>
 <div class="metric"><b id="mDisk">-</b><span>磁盘</span></div></div>
-<canvas id="spark"></canvas><div class="hint" id="mExtra">本地监控，不上报（CPU/磁盘为宿主机口径）· 每 5 秒刷新 · 曲线 CPU / 内存（服务端保存，刷新续上）</div></div>
+<canvas id="spark"></canvas><div class="hint" id="mNet"></div><div class="hint" id="mExtra">本地监控，不上报（CPU/磁盘为宿主机口径）· 每 5 秒刷新 · 曲线 CPU / 内存（服务端保存，刷新续上）</div></div>
 <div class="card"><div class="hint" id="warn" style="color:#c0392b"></div><h2>节点</h2><div id="nodes"></div>
 <div class="row"><span>隧道域名</span><span class="badge" id="thost">-</span></div></div>
 </section><section class="page" id="page-files"><div class="card"><h2>文件管理</h2><div class="crumb" id="crumb">/</div><div id="flist"></div>
@@ -5972,7 +6009,7 @@ func (e *engine) consolePage() string {
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="bwStart()">启动浏览器</button><button onclick="bwOp({op:'stop'})">停止</button></div>
 <div class="hint" id="bwInfo">加载中…</div>
 <div class="hint" id="bwMsg" style="color:#c0392b;font-weight:600"></div>
-<div class="trow"><input id="bwUrl" placeholder="输入网址，如 example.com" autocomplete="off"><button class="primary" onclick="bwNav()">打开</button></div>
+<div class="trow"><input id="bwUrl" value="https://www.google.com/" placeholder="输入网址，如 example.com" autocomplete="off"><button class="primary" onclick="bwNav()">打开</button></div>
 <div class="btns" style="margin-top:8px"><button class="mini" onclick="bwOp({op:'back'})">后退</button><button class="mini" onclick="bwOp({op:'reload'})">刷新页面</button></div>
 <img id="bwImg" style="width:100%;border:1px solid #e5e5e0;border-radius:12px;margin-top:10px;background:#222;min-height:180px" onclick="bwClick(event)">
 <div class="hint">点画面就是点网页；上下滑按钮滚动。画面约 1 秒刷新，视频会卡。</div>
@@ -6092,7 +6129,8 @@ document.getElementById('mMem').textContent=(s.mem_rss_mb||0)+'/'+(s.mem_limit_m
 document.getElementById('mConn').textContent=m.conns;document.getElementById('mRx').textContent=fmtRate(m.rx_bps);
 document.getElementById('mTx').textContent=fmtRate(m.tx_bps);
 document.getElementById('mDisk').textContent=m.disk_total?Math.round(m.disk_used*100/m.disk_total)+'%':'-';
-document.getElementById('mExtra').textContent='负载 '+(m.load||'-')+' · 磁盘 '+fmtSize(m.disk_used)+' / '+fmtSize(m.disk_total)+' · 累计 ↓'+fmtSize(m.rx_total)+' ↑'+fmtSize(m.tx_total)+' · 本地监控不上报';
+document.getElementById('mExtra').textContent='负载 '+(m.load||'-')+' · 磁盘 '+fmtSize(m.disk_used)+' / '+fmtSize(m.disk_total)+' · 网卡累计 ↓'+fmtSize(m.rx_total)+' ↑'+fmtSize(m.tx_total)+' · 本地监控不上报';
+document.getElementById('mNet').textContent='整机网卡流量（含节点/浏览器/下载，节点未单独计量，避免代理热路径计数拖性能）'+((m.ifaces&&m.ifaces.length)?'：'+m.ifaces.map(function(i){return i.name+' ↓'+fmtRate(i.rx_bps)+' ↑'+fmtRate(i.tx_bps)+'（累计 ↓'+fmtSize(i.rx_total)+' ↑'+fmtSize(i.tx_total)+'）'}).join(' · '):'');
 if(m.history&&m.history.length)hist=m.history;drawSpark()}
 function drawSpark(){const c=document.getElementById('spark');if(!c||hist.length<2)return;const dpr=window.devicePixelRatio||1;
 c.width=c.clientWidth*dpr;c.height=72*dpr;const x=c.getContext('2d');x.scale(dpr,dpr);const W=c.clientWidth,H=72;
@@ -6172,7 +6210,7 @@ async function bwUninstall(){if(!confirm('删除已下载的浏览器本体（�
 async function bwStart(){const md=document.getElementById('bwMode').value;try{const j=await bwApi({op:'start',mode:md,force:document.getElementById('bwForce').checked});bwNote(j.error||('启动中（'+(md==='headful'?'有头':'无头')+'），进度看上面状态行'))}catch(e){bwNote('启动请求失败，看上面状态行')}bwStatus()}
 function bwResync(){const now=Date.now();if(now-bwSyncAt>3000){bwSyncAt=now;bwStatus()}}
 async function bwOp(body){try{const j=await bwApi(body);bwNote(j.error||j.ok||'');if(j.url)document.getElementById('bwUrl').value=j.url;if(body.op==='stop'||(j.error&&j.error.indexOf('没启动')>=0))bwStatus();else if(bwRunning){setTimeout(bwShot,500);setTimeout(bwShot,1500);setTimeout(bwShot,3000)}}catch(e){bwNote('浏览器操作失败：'+e.message);bwResync()}}
-async function bwNav(){let u=document.getElementById('bwUrl').value.trim();if(!u){bwNote('先填网址，如 baidu.com');return}if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u=(/^(localhost|127\.|192\.168\.|10\.)/.test(u)?'http://':'https://')+u;document.getElementById('bwUrl').value=u;bwNote('打开中 '+u+' …');await bwOp({op:'nav',url:u})}
+async function bwNav(){let u=document.getElementById('bwUrl').value.trim();if(!u)u='https://www.google.com/';if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u=(/^(localhost|127\.|192\.168\.|10\.)/.test(u)?'http://':'https://')+u;document.getElementById('bwUrl').value=u;bwNote('打开中 '+u+' …');await bwOp({op:'nav',url:u})}
 async function bwShot(){if(bwShotBusy||!document.getElementById('page-browser').classList.contains('on'))return;bwShotBusy=true;
 try{const j=await bwApi({op:'shot'});if(j.img){document.getElementById('bwImg').src='data:image/jpeg;base64,'+j.img;
 if(j.url&&document.activeElement!==document.getElementById('bwUrl'))document.getElementById('bwUrl').value=j.url;

@@ -829,7 +829,7 @@ func TestBrowserGateAndURL(t *testing.T) {
 		"baidu.com": "https://baidu.com", " www.baidu.com ": "https://www.baidu.com",
 		"//example.com/x": "https://example.com/x", "about:blank": "about:blank",
 		"localhost:8080/a": "http://localhost:8080/a", "192.168.1.1:9000": "http://192.168.1.1:9000",
-		"": "about:blank",
+		"": browserHomeURL,
 	} {
 		if got := normalizeBrowserURL(in); got != want {
 			t.Fatalf("normalize %q = %q, want %q", in, got, want)
@@ -1148,5 +1148,25 @@ func TestBrowserRunningVerdict1948(t *testing.T) {
 	}
 	if browserCmdlineMatch("chrome --user-data-dir=/other", "/home/container/cache-profile") {
 		t.Fatal("orphan false match")
+	}
+}
+
+// 1949: whole-server NIC counters parse per interface, lo
+// excluded, totals are the sum (node traffic inside, labelled
+// as such in the console rather than faked apart).
+func TestParseProcNet1949(t *testing.T) {
+	raw := "Inter-| Receive | Transmit\n face |bytes packets\n" +
+		"    lo: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0\n" +
+		"  eth0: 5000 50 0 0 0 0 0 0 3000 30 0 0 0 0 0 0\n" +
+		"  eth1: 2000 20 0 0 0 0 0 0 1000 10 0 0 0 0 0 0\n"
+	rx, tx, ifaces := parseProcNet(raw)
+	if rx != 7000 || tx != 4000 || len(ifaces) != 2 {
+		t.Fatalf("rx=%d tx=%d ifaces=%v", rx, tx, ifaces)
+	}
+	if ifaces["eth0"] != [2]uint64{5000, 3000} {
+		t.Fatalf("eth0=%v", ifaces["eth0"])
+	}
+	if browserHomeURL != "https://www.google.com/" {
+		t.Fatalf("home=%q", browserHomeURL)
 	}
 }
