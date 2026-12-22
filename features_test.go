@@ -1151,6 +1151,35 @@ func TestBrowserRunningVerdict1948(t *testing.T) {
 	}
 }
 
+// 1953: SIGABRT diagnosis must surface the FATAL/CHECK line
+// and stack frames, not "[end of stack trace]"; filtered libs
+// keep only what the system lacks, never mesa/GL.
+func TestBrowserDiagAndFiltered1953(t *testing.T) {
+	raw := "ERROR:dbus noise\n[1:2:FATAL:gpu_data_manager.cc(123)] Check failed: something.\n" +
+		"#0 0x1234 base::debug::StackTrace\n#1 0x5678 content::GpuDataManager\n" +
+		"#2 0x9abc main\n[end of stack trace]\n"
+	d := browserDiag(raw)
+	if !strings.Contains(d, "Check failed") || !strings.Contains(d, "#0") ||
+		strings.Contains(d, "end of stack") {
+		t.Fatalf("diag=%q", d)
+	}
+	if got := browserDiag("a\nlast line\n"); got != "last line" {
+		t.Fatalf("fallback diag=%q", got)
+	}
+	sys := map[string]bool{"libglib-2.0.so.0": true, "libnss3.so": true}
+	if filteredLibKeep("libglib-2.0.so.0", sys) {
+		t.Fatal("system lib must not be shadowed")
+	}
+	if !filteredLibKeep("libnspr4.so", sys) {
+		t.Fatal("missing lib must be kept")
+	}
+	for _, n := range []string{"crocus_dri.so", "libLLVM-13.so.1", "libGL.so.1", "libEGL.so.1"} {
+		if filteredLibKeep(n, sys) {
+			t.Fatalf("gpu lib %s must never stay", n)
+		}
+	}
+}
+
 // 1949: whole-server NIC counters parse per interface, lo
 // excluded, totals are the sum (node traffic inside, labelled
 // as such in the console rather than faked apart).

@@ -4041,8 +4041,8 @@ type tailBuffer struct {
 func (t *tailBuffer) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	t.buf = append(t.buf, p...)
-	if len(t.buf) > 4096 {
-		t.buf = append([]byte(nil), t.buf[len(t.buf)-4096:]...)
+	if len(t.buf) > 32768 {
+		t.buf = append([]byte(nil), t.buf[len(t.buf)-32768:]...)
 	}
 	t.mu.Unlock()
 	return len(p), nil
@@ -4054,7 +4054,44 @@ func (t *tailBuffer) tail() string {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	lines := strings.Split(strings.TrimSpace(string(t.buf)), "\n")
+	return browserDiag(string(t.buf))
+}
+
+// browserDiag extracts the death cause from Chromium stderr.
+// The last line alone misled two rounds (king 1952: every rung
+// SIGABRT, status showed only "[end of stack trace]"). A
+// CHECK/FATAL line plus its first stack frames is the cause;
+// noise lines (dbus, variations SSL, crashpad cpufreq) are not.
+func browserDiag(raw string) string {
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	var fatal []string
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		if strings.Contains(line, "FATAL:") || strings.Contains(line, "Check failed") ||
+			strings.Contains(line, "CHECK failed") || strings.Contains(line, "Aborted") ||
+			strings.Contains(line, "Segmentation fault") {
+			fatal = append(fatal, line)
+			// First stack frames after the fatal line.
+			frames := 0
+			for j := i + 1; j < len(lines) && frames < 3; j++ {
+				f := strings.TrimSpace(lines[j])
+				if strings.HasPrefix(f, "#") {
+					fatal = append(fatal, f)
+					frames++
+				} else if f != "" && frames > 0 {
+					break
+				}
+			}
+			break
+		}
+	}
+	if len(fatal) > 0 {
+		out := strings.Join(fatal, " | ")
+		if len(out) > 500 {
+			out = out[:500]
+		}
+		return out
+	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		if line := strings.TrimSpace(lines[i]); line != "" {
 			if len(line) > 240 {
@@ -4391,11 +4428,29 @@ func browserLibDir() string {
 	return filepath.Join(consoleFileRoot(), browserDlDir, "libs")
 }
 
-func browserEnv(root string) []string {
+func browserEnv(root string) []string { return browserEnvMode(root, false) }
+
+// browserEnvMode builds the browser environment. filtered=true
+// points LD_LIBRARY_PATH at a symlink dir holding only the
+// downloaded libs the system does NOT already have: the jammy
+// closure otherwise shadows ~280 system libraries with older
+// copies, and that mix (old glib/dbus/mesa against a newer
+// panel image) is a prime SIGABRT suspect (king 1952: full
+// Chrome aborted on every rung while --version ran fine).
+func browserEnvMode(root string, filtered bool) []string {
 	env := []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"HOME=" + root, "LANG=C.UTF-8"}
-	if info, err := os.Stat(browserLibDir()); err == nil && info.IsDir() {
-		env = append(env, "LD_LIBRARY_PATH="+browserLibDir())
+		"HOME=" + root, "LANG=C.UTF-8",
+		// No session bus on panels; jammy libdbus probing a
+		// bogus address is noise at best, abort at worst.
+		"DBUS_SESSION_BUS_ADDRESS=disabled:"}
+	libDir := browserLibDir()
+	if filtered {
+		if fd := filteredLibDir(); fd != "" {
+			libDir = fd
+		}
+	}
+	if info, err := os.Stat(libDir); err == nil && info.IsDir() {
+		env = append(env, "LD_LIBRARY_PATH="+libDir)
 	}
 	if fc := filepath.Join(consoleFileRoot(), browserDlDir, "fonts.conf"); fileExists(fc) {
 		env = append(env, "FONTCONFIG_FILE="+fc)
@@ -4420,6 +4475,62 @@ func browserEnv(root string) []string {
 		}
 	}
 	return env
+}
+
+// systemSonames lists shared-library names the panel image
+// already provides, from the standard loader directories.
+func systemSonames() map[string]bool {
+	out := map[string]bool{}
+	for _, d := range []string{
+		"/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
+		"/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
+		"/usr/lib64", "/lib64", "/usr/lib", "/lib",
+	} {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".so") {
+				out[e.Name()] = true
+			}
+		}
+	}
+	return out
+}
+
+// filteredLibKeep decides whether a downloaded lib stays in
+// the filtered dir: keep only what the system lacks. Mesa/GL
+// drivers never stay -- Chrome runs SwiftShader/disabled-GPU
+// here, and a jammy mesa against a newer kernel is exactly
+// the mixed-version abort shape.
+func filteredLibKeep(name string, system map[string]bool) bool {
+	if strings.HasSuffix(name, "_dri.so") || strings.HasPrefix(name, "libLLVM") ||
+		strings.HasPrefix(name, "libGL") || strings.HasPrefix(name, "libEGL") {
+		return false
+	}
+	return !system[name]
+}
+
+func filteredLibDir() string {
+	src := browserLibDir()
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return ""
+	}
+	dst := filepath.Join(consoleFileRoot(), browserDlDir, "libs-filtered")
+	_ = os.RemoveAll(dst)
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return ""
+	}
+	system := systemSonames()
+	for _, e := range entries {
+		if e.IsDir() || !filteredLibKeep(e.Name(), system) {
+			continue
+		}
+		_ = os.Symlink(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name()))
+	}
+	return dst
 }
 
 func fileExists(p string) bool {
@@ -5454,18 +5565,35 @@ func (e *engine) browserStart(mode string, force bool) error {
 		"--disable-gpu-compositing", "--disable-features=Vulkan,Translate,MediaRouter",
 		"--noerrdialogs", "--disable-breakpad", "--disable-background-networking"}
 	type rung struct {
-		mode  string
-		extra []string
-		label string
+		mode     string
+		extra    []string
+		label    string
+		filtered bool // LD_LIBRARY_PATH only for libs the system lacks
+		fresh    bool // move the old profile aside first
+		shell    bool // headless-shell binary (auto-download if absent)
 	}
-	rungs := []rung{{mode, nil, ""}, {mode, safe, "安全模式"}}
+	single := append(append([]string{}, safe...), "--single-process")
+	rungs := []rung{{mode: mode}, {mode: mode, extra: safe, label: "安全模式"}}
 	if mode == "headful" {
 		rungs = append(rungs,
-			rung{"headless", nil, "有头起不来，已自动改无头"},
-			rung{"headless", append(append([]string{}, safe...), "--single-process"), "有头起不来，已自动改无头安全模式"})
+			rung{mode: "headless", label: "有头起不来，已自动改无头"},
+			rung{mode: "headless", extra: single, label: "有头起不来，已自动改无头安全模式"})
 	} else {
-		rungs = append(rungs, rung{"headless", append(append([]string{}, safe...), "--single-process"), "安全模式"})
+		rungs = append(rungs, rung{mode: "headless", extra: single, label: "安全模式"})
 	}
+	// King 1952: every rung SIGABRT on the full Chrome while
+	// --version ran. Next suspects in order: jammy libs
+	// shadowing system ones (filtered), a profile poisoned
+	// across builds (fresh), and the full-Chrome binary
+	// itself -- the headless shell had run on that machine,
+	// so auto-download it as the last rung rather than
+	// leaving a black screen.
+	rungs = append(rungs,
+		rung{mode: "headless", extra: safe, filtered: true, label: "已改只补缺失系统库"},
+		rung{mode: "headless", extra: safe, filtered: true, fresh: true, label: "已换全新浏览器数据（旧数据已备份）"},
+		rung{mode: "headless", shell: true, label: "完整版起不来，已自动改无头版"},
+		rung{mode: "headless", extra: safe, filtered: true, shell: true, label: "完整版起不来，已自动改无头版（只补缺失库）"},
+	)
 	var errs []string
 	for i, r := range rungs {
 		if i > 0 {
@@ -5479,7 +5607,24 @@ func (e *engine) browserStart(mode string, force bool) error {
 			}
 			browserState.setDl(0, "浏览器没起来，换方式重试（"+r.label+"）…")
 		}
-		if err := e.browserStartOnce(r.mode, force, r.extra); err != nil {
+		if r.fresh {
+			prof := filepath.Join(consoleFileRoot(), browserProfileDir)
+			bak := prof + ".bak"
+			_ = os.RemoveAll(bak)
+			_ = os.Rename(prof, bak)
+		}
+		binOverride := ""
+		if r.shell {
+			if downloadedBrowserPath() == "" {
+				browserState.setDl(0, "完整版起不来，自动下载无头版兜底…")
+				if err := downloadBrowser("headless"); err != nil {
+					errs = append(errs, "无头版兜底下载失败："+err.Error())
+					continue
+				}
+			}
+			binOverride = downloadedBrowserPath()
+		}
+		if err := e.browserStartOnce(r.mode, force, r.extra, r.filtered, binOverride); err != nil {
 			errs = append(errs, err.Error())
 			continue
 		}
@@ -5493,7 +5638,7 @@ func (e *engine) browserStart(mode string, force bool) error {
 	return errors.New(strings.Join(errs, "；"))
 }
 
-func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string) error {
+func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, filtered bool, binOverride string) error {
 	if mode != "headful" {
 		mode = "headless"
 	}
@@ -5501,6 +5646,9 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string) e
 		return errors.New(msg)
 	}
 	bin, downloaded := browserBinaryFor(mode)
+	if binOverride != "" {
+		bin, downloaded = binOverride, true
+	}
 	if bin == "" {
 		if mode == "headful" {
 			return errors.New("没找到有头浏览器本体：点上面「一键下载有头浏览器」，或把 chromium 可执行文件放进工作目录")
@@ -5553,7 +5701,7 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string) e
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
-	env := browserEnv(root)
+	env := browserEnvMode(root, filtered)
 	if mode == "headful" {
 		xpath, xkbdir, xcwd, err := ensureXvfb(browserHTTPClient())
 		if err != nil {
@@ -5649,7 +5797,7 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string) e
 		// no mesa dri drivers at their compiled path; pin
 		// ANGLE to the bundled SwiftShader so the surface
 		// actually draws instead of staying black.
-		args = append(args, "--use-angle=swiftshader")
+		args = append(args[:len(args)-1], "--use-angle=swiftshader", args[len(args)-1])
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = root
