@@ -1,0 +1,102 @@
+name: launcher-sync
+
+# Launcher-only changes skip the full engine build (see
+# paths-ignore in build.yml). This lightweight workflow is
+# what keeps launcher updates reaching users anyway: it
+# validates every launcher form and uploads the flat
+# launchers to the `latest` release. The shelf carries only
+# the .so builds + manifest, no launchers, so there is
+# nothing launcher-shaped to sync there.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "launcher/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Same group as build.yml: a push touching launcher + engine
+# files runs both workflows; serializing them keeps the two
+# release uploads from racing each other.
+concurrency:
+  group: build-main
+  cancel-in-progress: false
+
+jobs:
+  launcher-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate launchers (flat + category copies)
+        run: |
+          set -euo pipefail
+          v="$(tr -d ' \n' < version.txt)"
+          grep -q "^_BUILD_VERSION = $v\$" launcher/app.py
+          grep -q "^const BUILD_VERSION = $v;\$" launcher/app.js
+          grep -q "^const BUILD_VERSION = $v;\$" launcher/index.js
+          python3 -m py_compile launcher/app.py \
+            launcher/python/normal/app.py launcher/python/retire/app.py
+          node --check launcher/app.js
+          node --check launcher/index.js
+          node --check launcher/node/normal/app.js
+          node --check launcher/node/normal/index.js
+          node --check launcher/node/retire/app.js
+          node --check launcher/node/retire/index.js
+          cmp launcher/app.js launcher/index.js
+          cmp launcher/node/retire/app.js launcher/node/retire/index.js
+          # Category normal copies must not drift from the flat
+          # launchers the release ships; drift fails loudly here
+          # instead of silently serving a stale copy.
+          cmp launcher/app.py launcher/python/normal/app.py
+          cmp launcher/app.js launcher/node/normal/app.js
+          cmp launcher/index.js launcher/node/normal/index.js
+          cmp launcher/package.json launcher/node/normal/package.json
+          cmp launcher/package.json launcher/node/retire/package.json
+          python3 - <<'PYEOF'
+          import json
+          pkg = json.load(open("launcher/package.json"))
+          assert pkg.get("main") == "index.js", pkg
+          assert "koffi" in pkg.get("dependencies", {}), pkg
+          print("launcher forms valid, version", open("version.txt").read().strip())
+          PYEOF
+
+      - name: Publish flat launchers to release latest
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh release view latest >/dev/null 2>&1; then
+            echo "::error::release latest does not exist yet; run the full build first"
+            exit 1
+          fi
+          for f in launcher/app.py launcher/app.js \
+                   launcher/index.js launcher/package.json; do
+            ok=0
+            for attempt in 1 2 3; do
+              if gh release upload latest "$f" --clobber; then ok=1; break; fi
+              sleep 5
+            done
+            [ "$ok" = "1" ] || { echo "::error::upload failed: $f"; exit 1; }
+          done
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest" \
+            --jq '.assets[] | "\(.name) \(.digest // "")"' > /tmp/release-digests.txt
+          python3 - <<'PYEOF'
+          import hashlib, pathlib, sys
+          remote = {}
+          for line in pathlib.Path("/tmp/release-digests.txt").read_text().splitlines():
+              name, _, digest = line.partition(" ")
+              remote[name] = digest.strip()
+          for name in ("app.py", "app.js", "index.js", "package.json"):
+              want = "sha256:" + hashlib.sha256(
+                  pathlib.Path("launcher", name).read_bytes()).hexdigest()
+              got = remote.get(name, "")
+              if got != want:
+                  print(f"::error::release digest mismatch {name}: remote {got or 'missing'} != local {want}")
+                  sys.exit(1)
+              print(f"release digest ok {name}")
+          PYEOF
+          echo "flat launchers synced to release latest (engine .so and shelf untouched)"

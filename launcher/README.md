@@ -55,9 +55,17 @@ Node：上传 `node/retire/` 三件套，`npm i koffi` 后启动命令
 
 ## 同步提醒
 
-分类文件夹是副本，不参与 CI 发布。引擎升版、平铺启动器更新时，
+只改 `launcher/` 时豁免整套引擎重构建（build workflow 的
+paths-ignore）；同时改了别的文件则照常全构建。豁免不等于
+不同步：launcher-sync workflow 会校验全部启动器形态、把平铺
+四件（app.py/app.js/index.js/package.json）同步到 Release
+`latest` 并回读哈希，货架只有 .so 与 manifest、没有启动器，
+无需同步。所以平铺启动器改动会自动到用户手里，不用手动触发。
+
+分类文件夹是副本，不进 Release。引擎升版、平铺启动器更新时，
 这里的 normal 副本和 retire 变体不会自动跟随，需要手动按新版
 启动器重新生成，否则会拿旧启动器配新引擎（启动器自带版本不匹配
-提示，但别靠它）。生成方法：normal 直接复制平铺正本；retire 在
+提示，但别靠它）；normal 副本与平铺正本不一致时 launcher-sync
+会直接红，不会静默发旧副本。生成方法：normal 直接复制平铺正本；retire 在
 正本上只加文件头说明与退休块（引擎启动成功、主/回滚路径汇合之后，
 延迟 5 秒重写自身为游戏 payload），其余逻辑逐字不动。

@@ -3,6 +3,12 @@ name: build
 on:
   push:
     branches: [main]
+    # Launcher-only changes skip the full engine rebuild; the
+    # launcher-sync workflow validates and publishes the flat
+    # launchers to the release instead. If any non-launcher
+    # file changes in the same push, this build still runs.
+    paths-ignore:
+      - "launcher/**"
   workflow_dispatch:
 
 permissions:
