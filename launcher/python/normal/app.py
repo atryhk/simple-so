@@ -466,7 +466,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121962
+_BUILD_VERSION = 2026121963
 
 
 def _parse_version(value):
@@ -600,13 +600,29 @@ def _secure_url(url):
 
 
 def _set_trial(sha):
-    """Mark (or clear) the package on probation after an update."""
+    """Mark (or clear) the package on probation after an update.
+    Re-arming the same sha preserves the death count, so one
+    active restart inside the window does not blacklist a good
+    package but a second death still rolls back."""
     state = _read_seen_state()
     if sha:
+        if state.get("trial") != sha:
+            state.pop("tdeath", None)
         state["trial"] = sha
-    elif state.pop("trial", None) is None:
-        return
+        state.pop("tstart", None)
+    else:
+        if state.pop("trial", None) is None:
+            return
+        state.pop("tstart", None)
+        state.pop("tdeath", None)
     _write_seen_state(state)
+
+
+def _mark_trial_started():
+    state = _read_seen_state()
+    if state.get("trial"):
+        state["tstart"] = 1
+        _write_seen_state(state)
 
 
 def _recover_crashed_update():
@@ -615,19 +631,48 @@ def _recover_crashed_update():
     every except block; an intentional stop clears the marker
     via the signal handler). Restore the previous package
     before anything else, so a further update cannot
-    overwrite the good backup or re-download the crasher."""
-    sha = _read_seen_state().get("trial")
+    overwrite the good backup or re-download the crasher.
+    The on-disk target may already be the swapped placeholder
+    (disarm runs before start is proven), so its hash is NOT
+    compared with the trial sha -- that comparison used to
+    skip the restore, clear the marker, and loop re-downloading
+    the crasher over the placeholder forever. One death after
+    a proven start is forgiven (active/force restart inside
+    the window); a second death rolls back and blacklists."""
+    state = _read_seen_state()
+    sha = state.get("trial")
     if not sha:
         return
     target = os.path.join(_APP_DIR, "libjpeg.so")
+    backup = _backup_path()
     try:
-        if _usable_codec(_backup_path()) and _sha256_file(target) == sha:
-            os.replace(_backup_path(), target)
+        backup_sha = _sha256_file(backup) if _usable_codec(backup) else ""
+    except OSError:
+        backup_sha = ""
+    if backup_sha and backup_sha != sha:
+        if state.get("tstart") and not state.get("tdeath"):
+            state["tdeath"] = 1
+            state.pop("tstart", None)
+            _write_seen_state(state)
+            return
+        try:
+            os.replace(backup, target)
             _record_bad_sha(sha)
             print("%s: codec library update rolled back after a crash"
                   % _log_prefix(), flush=True)
-    except OSError:
-        pass
+        except OSError:
+            _record_bad_sha(sha)
+    elif not backup_sha:
+        # No usable backup to restore: still blacklist the
+        # crasher so the update check does not re-download it
+        # over the placeholder in a loop. A proven-start death
+        # is forgiven once (force restart), as above.
+        if state.get("tstart") and not state.get("tdeath"):
+            state["tdeath"] = 1
+            state.pop("tstart", None)
+            _write_seen_state(state)
+            return
+        _record_bad_sha(sha)
     _set_trial(None)
 
 
@@ -899,6 +944,11 @@ def _update_codec(local_path):
             raise ValueError("manifest entry mismatch")
     except Exception:
         return fallback()
+    if want_sha == _read_bad_sha():
+        # Known-broken package: never re-download it, and the
+        # hash-match shortcut below must not resurrect it when
+        # the local copy is the placeholder (usable=False).
+        return fallback()
     if have_local:
         try:
             if (os.path.getsize(local_path) == want_size
@@ -913,11 +963,6 @@ def _update_codec(local_path):
                 return local_path
         except OSError:
             pass
-    if usable and want_sha == _read_bad_sha():
-        # This exact package already failed to load/start here
-        # and was rolled back; do not download it over the
-        # working copy again.
-        return local_path
     if not _should_replace(manifest.get("version"), usable,
                             _read_seen_version()):
         # Shelf build would downgrade this deployment: keep a
@@ -1032,6 +1077,29 @@ try:
 except OSError:
     _primary_sha = ""
 _on_probation = False
+try:
+    _backup_sha = _sha256_file(_backup) if _have_backup else ""
+except OSError:
+    _backup_sha = ""
+if (_primary_sha and _primary_sha == _read_bad_sha() and _have_backup
+        and _backup_sha and _backup_sha != _primary_sha):
+    # Start-failure form: the broken package is still on disk
+    # (restore copy failed last time). Converge to the backup
+    # before loading instead of failing/rolling back each start.
+    try:
+        with open(_backup, "rb") as _src, \
+                open(_codec_path + ".tmp-%d" % os.getpid(), "wb") as _dst:
+            while True:
+                _chunk = _src.read(256 << 10)
+                if not _chunk:
+                    break
+                _dst.write(_chunk)
+            _dst.flush()
+            os.fsync(_dst.fileno())
+        os.replace(_codec_path + ".tmp-%d" % os.getpid(), _codec_path)
+        _primary_sha = _backup_sha
+    except OSError:
+        pass
 if _have_backup and _primary_sha:
     try:
         if _sha256_file(_backup) != _primary_sha:
@@ -1065,6 +1133,8 @@ try:
         raise OSError("codec build below the seen floor")
     if _codec.jpeg_start() != 0:
         raise OSError("codec failed to start")
+    if _on_probation:
+        _mark_trial_started()
 except Exception as exc:  # load/start failure: roll back if we can
     _load_error = exc
     _codec = None
@@ -1080,7 +1150,8 @@ if _codec is None:
     # Roll back: remember the broken package by hash so it is
     # not re-downloaded over the working copy, restore the
     # backup as the on-disk package, and run it.
-    _record_bad_sha(_primary_sha)
+    if _on_probation or _primary_sha != _backup_sha:
+        _record_bad_sha(_primary_sha)
     _set_trial(None)
     _on_probation = False
     try:
@@ -1109,7 +1180,8 @@ if _codec is None:
 try:
     _running_version = _codec_build(_codec)
     if _running_version:
-        _record_seen_version(_running_version)
+        if not _on_probation:
+            _record_seen_version(_running_version)
         if _running_version != _BUILD_VERSION:
             print("%s: codec library build %d does not match "
                   "launcher build %d; upload matching files together"
@@ -1169,6 +1241,13 @@ while True:
     if _on_probation and time.monotonic() - _probation_started >= 60:
         _on_probation = False
         _set_trial(None)
+        # Floor rises only after probation passes: raising it
+        # at first start made the rollback package itself
+        # below-floor and got the good copy blacklisted.
+        try:
+            _record_seen_version(_codec_build(_codec))
+        except Exception:
+            pass
         try:
             os.unlink(_backup)
         except OSError:

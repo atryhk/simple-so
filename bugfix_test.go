@@ -3642,3 +3642,100 @@ func TestAbsorb1959(t *testing.T) {
 		}
 	}
 }
+
+// ---------- 2026121963 QC batch ----------
+
+func TestQC1963(t *testing.T) {
+	// HY2 obfs tombstone: cleared saved value must not let
+	// env/launcher resurrect.
+	if c := cfgCandidates(settings{HY2ObfsCleared: true}, settings{HY2Obfs: "x"}, "hy2_obfs"); c != nil {
+		t.Fatalf("hy2_obfs tombstone leaked: %v", c)
+	}
+	// deb index streaming: long Depends line survives.
+	idx := &debIndex{pkgs: map[string]debPkg{}, prov: map[string]string{}}
+	long := strings.Repeat("libx, ", 20000)
+	if err := parseDebIndex(strings.NewReader(
+		"Package: a\nFilename: pool/a.deb\nDepends: "+long+"\nSHA256: abc\n\n"), idx); err != nil {
+		t.Fatalf("parseDebIndex long line: %v", err)
+	}
+	if len(idx.pkgs["a"].depends) < 100000 {
+		t.Fatal("long Depends truncated")
+	}
+	// CDP write deadline: unread pipe must error, not wedge.
+	oldTO := cdpWriteTimeout
+	cdpWriteTimeout = 100 * time.Millisecond
+	defer func() { cdpWriteTimeout = oldTO }()
+	a, b := net.Pipe()
+	defer b.Close()
+	c := &cdpClient{conn: a, pend: map[int]chan json.RawMessage{}, done: make(chan struct{})}
+	start := time.Now()
+	if err := c.writeFrame(1, make([]byte, 4096)); err == nil {
+		t.Fatal("writeFrame to unread pipe succeeded")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("writeFrame ignored write deadline")
+	}
+	// UDP ownership: our own socket counts, a free port does not.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	if !udpPortOwnedBySelf(port) {
+		t.Fatal("own UDP socket not recognised")
+	}
+	if udpPortOwnedBySelf(1) {
+		t.Fatal("port 1 claimed as ours")
+	}
+	// Snapshot publish gate follows core health.
+	e := &engine{nodeHost: "203.0.113.7", coreHealthy: false, quit: make(chan struct{})}
+	if e.snapshot().nodeReady {
+		t.Fatal("dead core still publishes direct nodes")
+	}
+	e.coreHealthy = true
+	if !e.snapshot().nodeReady {
+		t.Fatal("healthy core does not publish")
+	}
+	// Fixed tunnel data-plane alarm: two deaths raise, clear resets.
+	e2 := &engine{tunnelFixed: true, tunnelHost: "fixed.example.com", quit: make(chan struct{})}
+	e2.noteTunnelDataDeath()
+	if e2.tunnelDataAlarm {
+		t.Fatal("alarm after one death")
+	}
+	e2.noteTunnelDataDeath()
+	if !e2.tunnelDataAlarm || e2.tunnelDataFails != 2 {
+		t.Fatal("alarm not raised at two deaths")
+	}
+	e2.clearTunnelDataAlarm()
+	if e2.tunnelDataAlarm || e2.tunnelDataFails != 0 {
+		t.Fatal("alarm not cleared")
+	}
+	// savePrefs encoded cap: ~800KiB plaintext encodes past
+	// the 1MiB read cap and must be refused before writing.
+	if err := savePrefs(settings{BrowserScript: strings.Repeat("x", 800<<10)}); err == nil {
+		t.Fatal("oversize encoded settings accepted")
+	}
+	// Cron queued-then-deleted must not execute.
+	e3 := &engine{quit: make(chan struct{})}
+	job := cronJob{ID: "qc1963", Name: "t", Expr: "* * * * *", Cmd: "touch qc1963-ran", On: true}
+	raw, _ := json.Marshal([]cronJob{job})
+	e3.saved.CronJobs = string(raw)
+	cronSem <- struct{}{}
+	cronSem <- struct{}{}
+	done := make(chan struct{})
+	go func() { e3.runCronJob(job, false); close(done) }()
+	time.Sleep(100 * time.Millisecond)
+	e3.saved.CronJobs = "[]" // deleted while queued
+	<-cronSem
+	<-cronSem
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued cron job wedged")
+	}
+	if _, err := os.Stat("qc1963-ran"); !os.IsNotExist(err) {
+		os.Remove("qc1963-ran")
+		t.Fatal("deleted queued cron job executed")
+	}
+}

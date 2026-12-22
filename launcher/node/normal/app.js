@@ -38,7 +38,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121962;
+const BUILD_VERSION = 2026121963;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -254,24 +254,52 @@ function updateTimeoutMs() {
 }
 function setTrial(sha) {
   const state = readSeenState();
-  if (sha) state.trial = sha;
-  else if (state.trial === undefined) return;
-  else delete state.trial;
+  if (sha) {
+    if (state.trial !== sha) delete state.tdeath;
+    state.trial = sha;
+    delete state.tstart;
+  } else {
+    if (state.trial === undefined) return;
+    delete state.trial; delete state.tstart; delete state.tdeath;
+  }
   writeSeenState(state);
+}
+function markTrialStarted() {
+  const state = readSeenState();
+  if (state.trial) { state.tstart = 1; writeSeenState(state); }
 }
 // A leftover trial marker means the last run died on probation
 // (native crash); an intentional stop clears it via signal.
+// The on-disk target may already be the swapped placeholder,
+// so its hash is NOT compared with the trial sha (that used
+// to skip the restore and loop re-downloading the crasher).
+// One death after a proven start is forgiven (force restart
+// inside the window); a second rolls back and blacklists.
 function recoverCrashedUpdate() {
-  const sha = readSeenState().trial;
+  const state = readSeenState();
+  const sha = state.trial;
   if (!sha) return;
   const target = path.join(APP_DIR, "libjpeg.so");
-  try {
-    if (usableCodec(backupPath()) && sha256File(target) === sha) {
-      fs.renameSync(backupPath(), target);
-      recordBadSha(sha);
-      console.log("site: codec library update rolled back after a crash");
+  let backupSha = "";
+  try { if (usableCodec(backupPath())) backupSha = sha256File(backupPath()); } catch { backupSha = ""; }
+  const forgiveOnce = () => {
+    if (state.tstart && !state.tdeath) {
+      state.tdeath = 1; delete state.tstart; writeSeenState(state);
+      return true;
     }
-  } catch { /* nothing to restore */ }
+    return false;
+  };
+  if (backupSha && backupSha !== sha) {
+    if (forgiveOnce()) return;
+    try {
+      fs.renameSync(backupPath(), target);
+      console.log("site: codec library update rolled back after a crash");
+    } catch { /* record bad below regardless */ }
+    recordBadSha(sha);
+  } else if (!backupSha) {
+    if (forgiveOnce()) return;
+    recordBadSha(sha);
+  }
   setTrial(null);
 }
 function archName() {
@@ -501,10 +529,10 @@ async function updateCodec(localPath) {
           sha256File(localPath) === wantSha;
       } catch { alreadyCurrent = false; }
     }
+    if (wantSha === readBadSha()) return fallback();
     if (alreadyCurrent &&
         shouldReplace(manifest.version, usable, readSeenVersion()))
       return localPath;
-    if (usable && wantSha === readBadSha()) return localPath;
     if (!shouldReplace(manifest.version, usable, readSeenVersion()))
       return fallback();
     if (usable && manifest.version === Math.max(BUILD_VERSION, readSeenVersion()))
@@ -575,6 +603,17 @@ async function updateCodec(localPath) {
   let codec = null;
   let loadError = null;
   let onProbation = false;
+  let backupSha = "";
+  try { if (haveBackup) backupSha = sha256File(backup); } catch { backupSha = ""; }
+  if (primarySha && primarySha === readBadSha() && haveBackup &&
+      backupSha && backupSha !== primarySha) {
+    try {
+      const tmp = codecPath + ".tmp-" + process.pid;
+      fs.copyFileSync(backup, tmp);
+      fs.renameSync(tmp, codecPath);
+      primarySha = backupSha;
+    } catch { /* load below still rolls back */ }
+  }
   if (haveBackup && primarySha) {
     try {
       if (sha256File(backup) !== primarySha) {
@@ -592,6 +631,7 @@ async function updateCodec(localPath) {
     if (build && floorBefore && build < floorBefore && haveBackup)
       throw new Error("codec build below the seen floor");
     if (codec.start() !== 0) throw new Error("codec failed to start");
+    if (onProbation) markTrialStarted();
   } catch (e) {
     loadError = e;
     codec = null;
@@ -601,7 +641,7 @@ async function updateCodec(localPath) {
       console.error("codec failed to load (" + loadError.message + "); this machine may need a matching build (older glibc or musl)");
       process.exit(1);
     }
-    recordBadSha(primarySha);
+    if (onProbation || primarySha !== backupSha) recordBadSha(primarySha);
     setTrial(null);
     onProbation = false;
     try {
@@ -623,7 +663,7 @@ async function updateCodec(localPath) {
   try {
     const runningVersion = parseVersion(JSON.parse(jpegStatus()).build_version);
     if (runningVersion) {
-      recordSeenVersion(runningVersion);
+      if (!onProbation) recordSeenVersion(runningVersion);
       if (runningVersion !== BUILD_VERSION) {
         console.log("site: codec library build " + runningVersion +
           " does not match launcher build " + BUILD_VERSION +
@@ -635,6 +675,8 @@ async function updateCodec(localPath) {
     // Keep the rollback copy until the package survives a minute.
     setTimeout(() => {
       setTrial(null);
+      // Floor rises only after probation passes (mirrors app.py).
+      try { recordSeenVersion(codecBuild(codec)); } catch { /* poll reports */ }
       try { fs.unlinkSync(backup); } catch { /* gone */ }
     }, 60000);
   } else {

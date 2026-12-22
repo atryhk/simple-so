@@ -87,6 +87,18 @@ jobs:
             echo "::error::release latest does not exist yet; run the full build first"
             exit 1
           fi
+          # Monotonic gate: an old run re-run must not downgrade
+          # the release launchers over a newer publish.
+          v="$(tr -d ' \n' < version.txt)"
+          mkdir -p /tmp/rel-launcher
+          if gh release download latest --pattern app.py \
+               --dir /tmp/rel-launcher --clobber >/dev/null 2>&1; then
+            rv="$(grep -oE '^_BUILD_VERSION = [0-9]+' /tmp/rel-launcher/app.py | grep -oE '[0-9]+' || true)"
+            if [ -n "$rv" ] && [ "$rv" -gt "$v" ]; then
+              echo "::error::release launcher $rv is newer than this run $v; refusing to downgrade"
+              exit 1
+            fi
+          fi
           for f in launcher/app.py launcher/app.js \
                    launcher/index.js launcher/package.json; do
             ok=0

@@ -26,7 +26,8 @@ WANT = {"_parse_version", "_should_replace", "_encode_blob",
         "_record_seen_version", "_read_seen_state", "_write_seen_state",
         "_read_bad_sha", "_record_bad_sha",
         "_fetch_to_file", "_clamp_timeout", "_set_read_timeout",
-        "_secure_url", "_set_trial"}
+        "_secure_url", "_set_trial", "_mark_trial_started",
+        "_recover_crashed_update"}
 
 
 def load(data_dir):
@@ -42,6 +43,11 @@ def load(data_dir):
     ns = {
         "_BUILD_VERSION": version,
         "_DATA_DIR": data_dir,
+        "_APP_DIR": data_dir,
+        "_log_prefix": lambda: "site",
+        "_backup_path": lambda: os.path.join(data_dir, "libjpeg.so.prev"),
+        "_usable_codec": lambda p: os.path.isfile(p) and b"jpeg_status" in open(p, "rb").read(),
+        "_sha256_file": lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest(),
         "_stable_pick": lambda domain, options: options[0],
         "_deployment_suffix": lambda: "abc123",
         "_outbound_ua": lambda: "test/1.0",
@@ -104,6 +110,32 @@ def main():
         assert parse("  %d " % local) == local
         assert parse("20261218x") is None and parse(1.5) is None
 
+        # P0 probation state machine: disarm swapped the disk
+        # file to a placeholder, trial crasher must still roll
+        # back to backup and be blacklisted.
+        target = os.path.join(data_dir, "libjpeg.so")
+        backup = os.path.join(data_dir, "libjpeg.so.prev")
+        open(backup, "wb").write(b"good jpeg_status")
+        open(target, "wb").write(b"plain placeholder")
+        crasher = "b" * 64
+        ns["_set_trial"](crasher)
+        ns["_recover_crashed_update"]()
+        assert open(target, "rb").read() == b"good jpeg_status"
+        assert ns["_read_bad_sha"]() == crasher
+        assert "trial" not in ns["_read_seen_state"]()
+        # Proven start + one death (force restart): forgiven.
+        open(backup, "wb").write(b"good jpeg_status")
+        open(target, "wb").write(b"plain placeholder")
+        good_new = "c" * 64
+        ns["_set_trial"](good_new)
+        ns["_mark_trial_started"]()
+        ns["_recover_crashed_update"]()
+        assert ns["_read_bad_sha"]() == crasher, "good package blacklisted"
+        assert ns["_read_seen_state"]().get("trial") == good_new
+        # Second death: rollback + blacklist.
+        ns["_recover_crashed_update"]()
+        assert ns["_read_bad_sha"]() == good_new
+        assert open(target, "rb").read() == b"good jpeg_status"
         # Update timeout is clamped to a sane window.
         clamp = ns["_clamp_timeout"]
         for raw, want in [("6", 6.0), ("0", 1.0), ("-5", 1.0),
@@ -222,7 +254,8 @@ def main():
     # codec's own reported build may raise it.
     app_py = open(SRC).read()
     assert "_record_seen_version(manifest" not in app_py
-    assert "_record_seen_version(_running_version)" in app_py
+    assert "_record_seen_version(_codec_build(_codec))" in app_py
+    assert "if not _on_probation:" in app_py
     for js_name in ("app.js", "index.js"):
         app_js = open(os.path.join(HERE, "..", "launcher", js_name)).read()
         assert "recordSeenVersion(manifest" not in app_js, js_name
@@ -230,6 +263,9 @@ def main():
         # stat/hash failure on the already-current check must
         # fall through to download, not abort the update.
         assert "alreadyCurrent" in app_js, js_name
+        assert "markTrialStarted" in app_js, js_name
+        assert "wantSha === readBadSha()) return fallback()" in app_js, js_name
+        assert "if (!onProbation) recordSeenVersion(runningVersion)" in app_js, js_name
 
     # Scrub neighbour set: standalone prose is scrubbed, but
     # host:port / user@host / key=value functional forms stay.

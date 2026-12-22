@@ -105,7 +105,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121962"
+var buildVersion = "2026121963"
 
 // ---------- state ----------
 
@@ -1636,6 +1636,8 @@ type engine struct {
 	// button only; settings-driven restarts never consult it.
 	lastManualTunnelRestart time.Time
 	tunnelFixed             bool
+	tunnelDataFails         int           // cross-round fixed data-plane deaths
+	tunnelDataAlarm         bool          // console/TG alarm raised for this episode
 	fixedFailed             bool          // fixed attempt truly failed unregistered: degrade to quick
 	fixedFailedFP           string        // config fingerprint that failed; a change clears the degrade
 	fixedRetryDelay         time.Duration // wait before retrying a degraded fixed tunnel
@@ -1649,6 +1651,7 @@ type engine struct {
 	lastProblemLog time.Time
 	healCount      int
 	health         string
+	coreHealthy    bool // watchdog verdict; publish gate
 	guardFlags     int
 	guardSleep     bool
 	lastCheck      time.Time
@@ -2540,7 +2543,7 @@ func startEngine() error {
 		st: st, port: port, nodeHost: nodeHost, hostSource: hostSource,
 		vmessPort: argo, argoCfgPort: argoCfg,
 		saved: saved, launcher: launcher,
-		health: "starting", startedAt: time.Now(),
+		health: "starting", coreHealthy: true, startedAt: time.Now(),
 		quit: make(chan struct{}), tunnelRestart: make(chan uint64, 1),
 	}
 	e.refreshMemBudget()
@@ -3576,7 +3579,6 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		setStr(&next.Prefix, "prefix")
 		setStr(&next.HY2Up, "hy2_up")
 		setStr(&next.HY2Down, "hy2_down")
-		setStr(&next.HY2Obfs, "hy2_obfs")
 		setStr(&next.SNI, "sni")
 		setStr(&next.FP, "fp")
 		setStr(&next.DNS, "dns")
@@ -3679,6 +3681,14 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 				next.ArgoAuth, next.ArgoAuthCleared = v, false
 			}
 		}
+		if v, ok := body["hy2_obfs"]; ok {
+			v = strings.TrimSpace(v)
+			if v == "-" {
+				next.HY2Obfs, next.HY2ObfsCleared = "", true
+			} else if v != "" {
+				next.HY2Obfs, next.HY2ObfsCleared = v, false
+			}
+		}
 		passChanged := false
 		if v, ok := body["console_pass"]; ok {
 			if v == "-" {
@@ -3767,6 +3777,7 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		}
 		spawn("owner-restart", func() {
 			time.Sleep(800 * time.Millisecond)
+			shutdownBrowser()
 			logf("site: restarting at owner request")
 			processExit(1)
 		})
@@ -4793,6 +4804,46 @@ func missingHost(head []byte) bool {
 
 // ---------- watchdog: health check + self-heal ----------
 
+// udpPortOwnedBySelf reports whether this process holds a
+// UDP socket on port, via /proc/net/udp{,6} inodes matched
+// against our own fd symlinks.
+func udpPortOwnedBySelf(port int) bool {
+	own := map[string]bool{}
+	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
+		for _, en := range entries {
+			if link, err := os.Readlink("/proc/self/fd/" + en.Name()); err == nil &&
+				strings.HasPrefix(link, "socket:[") {
+				own[strings.TrimSuffix(strings.TrimPrefix(link, "socket:["), "]")] = true
+			}
+		}
+	}
+	if len(own) == 0 {
+		return false
+	}
+	for _, table := range []string{"/proc/net/udp", "/proc/net/udp6"} {
+		raw, err := os.ReadFile(table)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n")[1:] {
+			fields := strings.Fields(line)
+			if len(fields) < 10 {
+				continue
+			}
+			local := fields[1]
+			i := strings.LastIndex(local, ":")
+			if i < 0 {
+				continue
+			}
+			p, err := strconv.ParseInt(local[i+1:], 16, 32)
+			if err == nil && int(p) == port && own[fields[9]] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *engine) checkOnce() (tcpOK, udpOK, httpOK, vmessOK bool) {
 	// Front-door probe must prove the accept loop and handler
 	// answer, not just that the kernel completes handshakes
@@ -4813,9 +4864,11 @@ func (e *engine) checkOnce() (tcpOK, udpOK, httpOK, vmessOK bool) {
 		wsInboundByTag("vless-ws") != nil &&
 		wsInboundByTag("trojan-ws") != nil &&
 		wsInboundByTag("reality") != nil
-	// UDP port occupied by HY2 => binding it must fail.
+	// UDP port occupied => HY2 may hold it, or a foreign
+	// process may: binding failure alone used to claim health
+	// either way. Only our own socket counts.
 	if pc, err := net.ListenPacket("udp", fmt.Sprintf(":%d", e.port)); err != nil {
-		udpOK = true
+		udpOK = udpPortOwnedBySelf(e.port)
 	} else {
 		_ = pc.Close()
 	}
@@ -4845,15 +4898,30 @@ func (e *engine) watchdog() {
 		}
 		e.refreshCountryIfStale()
 		tcpOK, udpOK, httpOK, vmessOK := e.checkOnce()
+		allOK := tcpOK && udpOK && httpOK && vmessOK
 		e.mu.Lock()
 		e.lastCheck = time.Now()
-		if tcpOK && udpOK && httpOK && vmessOK {
+		wasHealthy := e.coreHealthy
+		e.coreHealthy = allOK
+		if allOK {
 			e.health = "ok"
 		} else {
 			e.health = "degraded"
 			debugf("check tcp=%v udp=%v http=%v origin=%v", tcpOK, udpOK, httpOK, vmessOK)
 		}
 		e.mu.Unlock()
+		if wasHealthy != allOK {
+			// Publish follows health: a dead core withdraws
+			// its nodes instead of advertising them, and
+			// recovery republishes. Hysteresis is the
+			// 3-fail heal threshold below for rebuilds;
+			// the snapshot gate itself is immediate so a
+			// single bad check cannot keep dead nodes up
+			// for minutes, at the cost of brief churn on a
+			// flaky check (accepted: dead-node advertising
+			// is worse).
+			e.publishNodes()
+		}
 		if tcpOK && udpOK && httpOK && vmessOK {
 			if fails > 0 {
 				logf("site: recovered")
@@ -4998,6 +5066,39 @@ func (ps *tunnelProbeState) reset() { *ps = tunnelProbeState{} }
 // the >=3 connector-restart threshold. While withdrawn the
 // step keeps probing itself: a success re-verifies and
 // republishes, the third consecutive failure restarts.
+// noteTunnelDataDeath counts a fixed-tunnel data-plane death
+// across connector rounds. The fixed hostname is the owner's
+// identity, so we never degrade to quick and change it; at
+// two deaths we alarm plainly (console warning + one TG)
+// why the three Argo nodes are offline. Verified recovery
+// clears the episode.
+func (e *engine) noteTunnelDataDeath() {
+	e.mu.Lock()
+	if !e.tunnelFixed {
+		e.mu.Unlock()
+		return
+	}
+	e.tunnelDataFails++
+	alarm := e.tunnelDataFails >= 2 && !e.tunnelDataAlarm
+	if alarm {
+		e.tunnelDataAlarm = true
+	}
+	host := e.tunnelHost
+	e.mu.Unlock()
+	recordConsoleDiag("fixed tunnel data-plane death count reached alarm threshold")
+	if alarm && e.tgEnabled() {
+		spawn("notice-alarm", func() {
+			_ = e.tgSend("固定隧道数据面连续不通，Argo 三节点已下线（未降级临时隧道，固定域名不变）。请检查固定隧道域名/源站端口/协议，控制台有详情。入口：" + host)
+		})
+	}
+}
+
+func (e *engine) clearTunnelDataAlarm() {
+	e.mu.Lock()
+	e.tunnelDataFails, e.tunnelDataAlarm = 0, false
+	e.mu.Unlock()
+}
+
 func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 	if !e.tunnelEnabled() {
 		ps.reset()
@@ -5043,6 +5144,7 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 				e.tunnelVerifyKey = ""
 				e.mu.Unlock()
 				ps.reset()
+				e.noteTunnelDataDeath()
 				logf("site: remote connection unavailable, retrying")
 				e.restartTunnel()
 				return
@@ -5065,6 +5167,7 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 		return
 	}
 	if ok {
+		e.clearTunnelDataAlarm()
 		wasWithdrawn := ps.withdrawn
 		ps.reset()
 		if wasWithdrawn {
@@ -5098,6 +5201,7 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 	}
 	if ps.fails >= 3 {
 		ps.reset()
+		e.noteTunnelDataDeath()
 		logf("site: remote connection unavailable, retrying")
 		e.restartTunnel()
 	}
@@ -5227,6 +5331,7 @@ func (e *engine) verifyTunnel(host string, epoch uint64) {
 			if epoch == e.tunnelEpoch && host == e.tunnelHost && e.tunnelUp {
 				e.tunnelVerified = true
 				e.tunnelVerifyKey = ""
+				e.tunnelDataFails, e.tunnelDataAlarm = 0, false
 				e.mu.Unlock()
 				e.publishNodes()
 				return
@@ -6389,12 +6494,12 @@ func (e *engine) snapshot() publishSnapshot {
 		port = e.port
 	}
 	return publishSnapshot{
-		nodeHost: e.nodeHost, nodeReady: publishableHost(e.nodeHost),
+		nodeHost: e.nodeHost, nodeReady: publishableHost(e.nodeHost) && e.coreHealthy,
 		// tunnelUp in a snapshot means publishable: registered
 		// AND data-plane verified (or probe disabled, which
 		// sets verified at registration). Raw registration is
 		// console-only via tunnelRegistered.
-		tunnelOn: e.tunnelEnabledLocked(), tunnelUp: e.tunnelUp && e.tunnelVerified,
+		tunnelOn: e.tunnelEnabledLocked(), tunnelUp: e.tunnelUp && e.tunnelVerified && e.coreHealthy,
 		tunnelRegistered: e.tunnelUp,
 		tunnelHost:       e.tunnelHost, publishPort: port,
 		subPath: sub, prefix: prefix, country: e.country,

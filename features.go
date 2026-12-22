@@ -99,6 +99,9 @@ type settings struct {
 	TunnelProbe *bool `json:"y,omitempty"`
 	// HY2Obfs: Salamander obfuscation password; empty = off.
 	HY2Obfs string `json:"z,omitempty"`
+	// HY2ObfsCleared tombstones a console clear ("-") so an
+	// env/launcher obfuscation password cannot resurrect.
+	HY2ObfsCleared bool `json:"z2,omitempty"`
 	// PerfMode: performance/memory tier ("eco", "balanced",
 	// "full"); empty = auto by panel size (console placeholder
 	// default). PerfCleared tombstones a console return to
@@ -480,11 +483,6 @@ func savePrefs(s settings) error {
 	defer prefsMu.Unlock()
 	s.MAC = settingsMAC(s)
 	raw, _ := json.Marshal(s)
-	if len(raw) > 900<<10 {
-		// loadSettingsFile caps reads at 1MB; writing past it
-		// would silently reset everything on next restart.
-		return errors.New("设置太大了（定时任务命令/油猴脚本太长），精简后再保存")
-	}
 	// Reuse the existing settings suffix so a save never
 	// orphans the current file; on a fresh deployment adopt a
 	// sibling suffix (launcher first) or mint one.
@@ -495,8 +493,15 @@ func savePrefs(s settings) error {
 		suffix = deploymentSuffix()
 	}
 	path := variantFilePath(settingsBase, "dat", suffix)
-	rotateSettingsBackup(path)
 	enc := encodeForSuffix(suffix, settingsBase, raw)
+	if len(enc) > stateFileCap {
+		// The cap is on the encoded file (base64 inflates
+		// ~4/3): a plaintext-only gate let ~786KiB of settings
+		// write a >1MiB file the loader then refused, losing
+		// the last save to the .prev fallback.
+		return errors.New("设置太大了（定时任务命令/油猴脚本太长），精简后再保存")
+	}
+	rotateSettingsBackup(path)
 	if err := writeFileAtomic(path, enc); err != nil {
 		return err
 	}
@@ -623,6 +628,8 @@ func cfgCandidates(saved, launcher settings, key string) [][2]string {
 	case key == "perf_mode" && saved.PerfMode == "" && saved.PerfCleared:
 		return nil
 	case key == "mem_limit_mb" && saved.MemLimitMB == "" && saved.MemLimitCleared:
+		return nil
+	case key == "hy2_obfs" && saved.HY2Obfs == "" && saved.HY2ObfsCleared:
 		return nil
 	}
 	var out [][2]string
@@ -3696,7 +3703,7 @@ func (e *engine) cronJobs() []cronJob {
 	return jobs
 }
 
-func (e *engine) runCronJob(j cronJob) {
+func (e *engine) runCronJob(j cronJob, manual bool) {
 	cronMu.Lock()
 	if cronRunning[j.ID] {
 		cronMu.Unlock()
@@ -3714,6 +3721,18 @@ func (e *engine) runCronJob(j cronJob) {
 	// never overlaps itself (cronRunning above).
 	cronSem <- struct{}{}
 	defer func() { <-cronSem }()
+	// Queued behind other jobs: the owner may have deleted,
+	// disabled or edited this job while it waited. Re-check
+	// the live list before executing the stale snapshot.
+	live := false
+	for _, cur := range e.cronJobs() {
+		if cur.ID == j.ID && cur.Cmd == j.Cmd && (manual || cur.On) {
+			live = true
+		}
+	}
+	if !live {
+		return
+	}
 	res := runShell(j.Cmd, "", 300*time.Second, nil)
 	cronMu.Lock()
 	cronLast[j.ID] = map[string]any{"at": time.Now().Format("01-02 15:04"), "out": res["out"], "rc": res["rc"]}
@@ -3879,7 +3898,7 @@ func (e *engine) cronLoop() {
 		for _, j := range e.cronJobs() {
 			if j.On && cronDue(j.Expr, now) {
 				job := j
-				spawn("cron-job", func() { e.runCronJob(job) })
+				spawn("cron-job", func() { e.runCronJob(job, false) })
 			}
 		}
 	}
@@ -3913,7 +3932,7 @@ func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *j
 		for _, j := range jobs {
 			if j.ID == body.ID {
 				job := j
-				spawn("cron-job", func() { e.runCronJob(job) })
+				spawn("cron-job", func() { e.runCronJob(job, true) })
 				_ = enc.Encode(map[string]string{"ok": "已开始执行，稍后刷新看结果"})
 				return
 			}
@@ -4045,6 +4064,8 @@ func wsDial(rawURL string) (*cdpClient, error) {
 	return c, nil
 }
 
+var cdpWriteTimeout = 5 * time.Second
+
 func (c *cdpClient) writeFrame(op byte, payload []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -4066,7 +4087,14 @@ func (c *cdpClient) writeFrame(op byte, payload []byte) error {
 	for i := range payload {
 		body[i] = payload[i] ^ mask[i%4]
 	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(cdpWriteTimeout))
 	_, err := c.conn.Write(append(append(hdr, mask...), body...))
+	_ = c.conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		// A wedged peer must not hold mu (and readLoop's ack
+		// path) forever: close so done/readLoop收尾.
+		c.conn.Close()
+	}
 	return err
 }
 
@@ -4902,40 +4930,64 @@ type debIndex struct {
 	prov map[string]string
 }
 
-func parseDebIndex(data []byte, idx *debIndex) {
-	for _, block := range strings.Split(string(data), "\n\n") {
-		var name, filename, depends, provides, sha string
-		for _, line := range strings.Split(block, "\n") {
-			k, v, ok := strings.Cut(line, ": ")
-			if !ok {
-				continue
-			}
-			switch k {
-			case "Package":
-				name = v
-			case "Filename":
-				filename = v
-			case "Depends":
-				depends = v
-			case "Provides":
-				provides = v
-			case "SHA256":
-				sha = v
-			}
-		}
-		if name == "" || filename == "" {
-			continue
-		}
-		idx.pkgs[name] = debPkg{filename: filename, depends: depends, sha256: sha}
-		for _, p := range strings.Split(provides, ",") {
-			fields := strings.Fields(strings.TrimSpace(p))
-			if len(fields) > 0 {
-				if _, dup := idx.prov[fields[0]]; !dup {
-					idx.prov[fields[0]] = name
+// parseDebIndex streams one Packages index: fields are
+// cloned so the map never pins the whole index text (the
+// old Split(string(data)) form kept 6 full indexes alive
+// through substrings -- a 512MB-panel OOM risk).
+func parseDebIndex(rd io.Reader, idx *debIndex) error {
+	sc := bufio.NewScanner(rd)
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	var name, filename, depends, provides, sha string
+	flush := func() {
+		if name != "" && filename != "" {
+			idx.pkgs[name] = debPkg{filename: filename, depends: depends, sha256: sha}
+			for _, p := range strings.Split(provides, ",") {
+				fields := strings.Fields(strings.TrimSpace(p))
+				if len(fields) > 0 {
+					if _, dup := idx.prov[fields[0]]; !dup {
+						idx.prov[fields[0]] = name
+					}
 				}
 			}
 		}
+		name, filename, depends, provides, sha = "", "", "", "", ""
 	}
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			flush()
+			continue
+		}
+		k, v, ok := strings.Cut(line, ": ")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "Package":
+			name = strings.Clone(v)
+		case "Filename":
+			filename = strings.Clone(v)
+		case "Depends":
+			depends = strings.Clone(v)
+		case "Provides":
+			provides = strings.Clone(v)
+		case "SHA256":
+			sha = strings.Clone(v)
+		}
+	}
+	flush()
+	return sc.Err()
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 func fetchDebIndex(client *http.Client) (*debIndex, error) {
@@ -4948,6 +5000,7 @@ func fetchDebIndex(client *http.Client) (*debIndex, error) {
 		base = "https://ports.ubuntu.com/ubuntu-ports/"
 	}
 	idx := &debIndex{base: base, pkgs: map[string]debPkg{}, prov: map[string]string{}}
+	var totalPlain int64
 	for _, suite := range []string{"jammy", "jammy-updates", "jammy-security"} {
 		for _, comp := range []string{"main", "universe"} {
 			u := base + "dists/" + suite + "/" + comp + "/binary-" + arch + "/Packages.gz"
@@ -4955,21 +5008,29 @@ func fetchDebIndex(client *http.Client) (*debIndex, error) {
 			if err != nil {
 				return nil, fmt.Errorf("拉依赖库索引失败: %v", err)
 			}
-			raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-			resp.Body.Close()
-			if err != nil || resp.StatusCode != 200 {
+			if resp.StatusCode != 200 {
+				resp.Body.Close()
 				return nil, errors.New("拉依赖库索引失败（网络或源异常）")
 			}
-			gz, err := gzip.NewReader(bytes.NewReader(raw))
+			gz, err := gzip.NewReader(io.LimitReader(resp.Body, 32<<20))
 			if err != nil {
+				resp.Body.Close()
 				return nil, err
 			}
-			plain, err := io.ReadAll(io.LimitReader(gz, 128<<20))
+			// Stream-decompress with a total plain cap across
+			// all six indexes; truncation is an error, never a
+			// silently half-parsed index.
+			cr := &countingReader{r: gz}
+			err = parseDebIndex(io.LimitReader(cr, (256<<20)-totalPlain), idx)
+			totalPlain += cr.n
 			gz.Close()
+			resp.Body.Close()
 			if err != nil {
 				return nil, err
 			}
-			parseDebIndex(plain, idx)
+			if totalPlain >= 256<<20 {
+				return nil, errors.New("依赖库索引体积超限")
+			}
 		}
 	}
 	if len(idx.pkgs) == 0 {
@@ -5145,6 +5206,40 @@ func extractDebTree(deb []byte, dest string) error {
 		return err
 	}
 	defer closer()
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return err
+	}
+	destReal, err := filepath.EvalSymlinks(dest)
+	if err != nil {
+		return err
+	}
+	within := func(path string) bool {
+		return path == destReal || strings.HasPrefix(path, destReal+string(filepath.Separator))
+	}
+	// safeParent resolves every existing ancestor of target;
+	// a pre-planted or earlier-extracted symlink pointing
+	// outside dest must not let later entries write through it.
+	safeParent := func(target string) error {
+		dir := filepath.Dir(target)
+		rel, err := filepath.Rel(dest, dir)
+		if err != nil {
+			return err
+		}
+		cur := dest
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			if part == "." || part == "" {
+				continue
+			}
+			cur = filepath.Join(cur, part)
+			if info, err := os.Lstat(cur); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				real, err := filepath.EvalSymlinks(cur)
+				if err != nil || !within(real) {
+					return fmt.Errorf("deb 路径经 symlink 逃逸: %s", cur)
+				}
+			}
+		}
+		return nil
+	}
 	var total int64
 	for {
 		h, err := tr.Next()
@@ -5164,13 +5259,31 @@ func extractDebTree(deb []byte, dest string) error {
 		if target != dest && !strings.HasPrefix(target, dest+string(filepath.Separator)) {
 			return fmt.Errorf("deb 路径不合规: %s", h.Name)
 		}
+		if err := safeParent(target); err != nil {
+			return err
+		}
 		switch h.Typeflag {
 		case tar.TypeDir:
+			if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				real, err := filepath.EvalSymlinks(target)
+				if err != nil || !within(real) {
+					return fmt.Errorf("deb 路径经 symlink 逃逸: %s", h.Name)
+				}
+				continue
+			}
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
 		case tar.TypeSymlink:
 			if filepath.IsAbs(h.Linkname) {
+				continue
+			}
+			// Lexically resolve the link target inside dest:
+			// relative ../../ links are refused, in-tree
+			// relative links (../lib/x) still work.
+			resolved := filepath.Join(filepath.Dir(target), h.Linkname)
+			rel, err := filepath.Rel(dest, resolved)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 				continue
 			}
 			_ = os.MkdirAll(filepath.Dir(target), 0o755)
@@ -5184,12 +5297,15 @@ func extractDebTree(deb []byte, dest string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
+			if err := safeParent(target); err != nil {
+				return err
+			}
 			_ = os.Remove(target)
 			mode := h.FileInfo().Mode().Perm()
 			if mode == 0 {
 				mode = 0o644
 			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_EXCL, mode)
 			if err != nil {
 				return err
 			}
@@ -5239,11 +5355,12 @@ func (idx *debIndex) fetchDeb(client *http.Client, name string) ([]byte, error) 
 	if err != nil || status != 200 {
 		return nil, fmt.Errorf("下载 %s 失败（源返回 %d）", name, status)
 	}
-	if p.sha256 != "" {
-		sum := sha256.Sum256(raw)
-		if hex.EncodeToString(sum[:]) != p.sha256 {
-			return nil, fmt.Errorf("%s 哈希对不上，已拒绝", name)
-		}
+	if p.sha256 == "" {
+		return nil, fmt.Errorf("%s 索引缺哈希，已拒绝", name)
+	}
+	sum := sha256.Sum256(raw)
+	if hex.EncodeToString(sum[:]) != p.sha256 {
+		return nil, fmt.Errorf("%s 哈希对不上，已拒绝", name)
 	}
 	return raw, nil
 }
@@ -5305,12 +5422,14 @@ func (idx *debIndex) installPkgs(client *http.Client, names []string) error {
 				firstErr = fmt.Errorf("下载 %s 失败（源返回 %d）", name, status)
 				return
 			}
-			if p.sha256 != "" {
-				sum := sha256.Sum256(raw)
-				if hex.EncodeToString(sum[:]) != p.sha256 {
-					firstErr = fmt.Errorf("%s 哈希对不上，已拒绝", name)
-					return
-				}
+			if p.sha256 == "" {
+				firstErr = fmt.Errorf("%s 索引缺哈希，已拒绝", name)
+				return
+			}
+			sum := sha256.Sum256(raw)
+			if hex.EncodeToString(sum[:]) != p.sha256 {
+				firstErr = fmt.Errorf("%s 哈希对不上，已拒绝", name)
+				return
 			}
 			if err := extractDebLibs(raw, libDir, fontDir); err != nil {
 				firstErr = fmt.Errorf("解 %s 失败: %v", name, err)
@@ -5446,10 +5565,15 @@ func ensureLibs(bin, root string, client *http.Client, seeds []string, smokeArgs
 	if err == nil || strings.Contains(out, "use: X") {
 		return out, nil
 	}
-	if parseMissingLib(out) == "" {
-		return "", fmt.Errorf("已下载但跑不起来：%s", out)
+	healOnce := parseMissingLib(out) == ""
+	if healOnce {
+		// Non-missing-lib smoke failure can be a truncated
+		// .so from an interrupted fill: reinstall the closure
+		// once below and re-smoke before giving up.
+		browserState.setDl(93, "库可能损坏，自动重装补齐中…")
+	} else {
+		browserState.setDl(93, "缺系统库，自动补齐中…")
 	}
-	browserState.setDl(93, "缺系统库，自动补齐中…")
 	idx, err := fetchDebIndex(client)
 	if err != nil {
 		return "", err
@@ -5578,7 +5702,12 @@ func ensureXvfb(client *http.Client) (string, string, string, error) {
 		if !ok {
 			return "", "", "", errors.New("Xvfb 本体结构异常（找不到 xkbcomp 路径），有头先用不了")
 		}
-		if err := os.WriteFile(bin, patched, 0o755); err != nil {
+		tmpBin := bin + ".tmp-patch"
+		if err := os.WriteFile(tmpBin, patched, 0o755); err != nil {
+			return "", "", "", err
+		}
+		if err := os.Rename(tmpBin, bin); err != nil {
+			_ = os.Remove(tmpBin)
 			return "", "", "", err
 		}
 	}
@@ -5640,6 +5769,19 @@ func downloadBrowser(kind string) error {
 	}
 	// Already downloaded: just run the check-and-fill loops,
 	// don't pull the zip again.
+	if existing != "" {
+		if out, serr := smokeBrowser(existing, root); serr != nil &&
+			parseMissingLib(out) == "" && !strings.Contains(out, "use: X") {
+			// Corrupted/truncated body: remove this kind's
+			// top dir and fall through to a fresh download
+			// (bounded: the fresh copy is not re-deleted).
+			if rel, rerr := filepath.Rel(filepath.Join(root, browserDlDir), existing); rerr == nil {
+				top := strings.Split(rel, string(filepath.Separator))[0]
+				_ = os.RemoveAll(filepath.Join(root, browserDlDir, top))
+			}
+			existing = ""
+		}
+	}
 	if existing != "" {
 		ver, err := ensureBrowserLibs(existing, root, client)
 		if err != nil {
@@ -6551,6 +6693,14 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 			_ = enc.Encode(map[string]string{"error": "正在下载/补库/启动，别重复点"})
 			return
 		}
+		browserState.mu.Lock()
+		running := browserState.runningLocked()
+		browserState.mu.Unlock()
+		if running {
+			browserState.finishBusy("")
+			_ = enc.Encode(map[string]string{"error": "浏览器运行中，先停止再下载/补库（补库会覆盖运行中的共享库）"})
+			return
+		}
 		spawn("browser-install", func() {
 			done := false
 			defer func() {
@@ -6598,6 +6748,7 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 		browserState.stopLocked()
 		browserState.mu.Unlock()
 		_ = os.RemoveAll(filepath.Join(consoleFileRoot(), browserProfileDir))
+		_ = os.RemoveAll(filepath.Join(consoleFileRoot(), browserProfileDir+".bak"))
 		browserState.finishBusy("")
 		_ = enc.Encode(map[string]string{"ok": "浏览器数据已清除"})
 		return
@@ -7105,7 +7256,7 @@ func (e *engine) consolePage() string {
 <label>HY2 客户端上行带宽 Mbps（上传）</label><input id="hy2_up" inputmode="numeric" placeholder="没填默认 50，填 0 关">
 <label>HY2 客户端下行带宽 Mbps（下载）</label><input id="hy2_down" inputmode="numeric" placeholder="没填默认 100，填 0 关">
 <div class="hint">填了带宽走定速猛发，面板 CPU 小或断流时上下行双填 0 切 BBR 更稳。</div>
-<label>HY2 混淆密码</label><input id="hy2_obfs" type="password" placeholder="没填不开混淆，填了保存后重新导入节点">
+<label>HY2 混淆密码</label><input id="hy2_obfs" type="password" placeholder="留空不修改，填 - 清除；改后重新导入节点">
 <div class="hint">混淆打散包头特征，防运营商按协议限速；多一层加解密，CPU 小慎开。</div>
 <label>REALITY 借用域名 <code>SNI</code></label><input id="sni" placeholder="没填默认 www.iij.ad.jp">
 <label>客户端指纹 <code>fp</code></label><input id="fp" placeholder="没填默认 chrome">
@@ -7386,7 +7537,11 @@ func (e *engine) consoleState() map[string]any {
 	}
 	e.mu.Lock()
 	fixedDegraded := e.fixedFailed
+	dataAlarm, dataFails := e.tunnelDataAlarm, e.tunnelDataFails
 	e.mu.Unlock()
+	if dataAlarm {
+		warnings = append(warnings, fmt.Sprintf("固定隧道数据面连续 %d 轮不通，Argo 三节点已下线；未降级临时隧道（固定域名是身份，不擅自换）。检查固定域名解析/源站端口/隧道协议，或点重启隧道。", dataFails))
+	}
 	if fixedDegraded {
 		warnings = append(warnings, "固定隧道上次未注册成功，已降级为临时隧道；改固定域名/密钥/协议后保存会自动重试固定。")
 	}

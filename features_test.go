@@ -947,7 +947,7 @@ func TestBrowserLibFill(t *testing.T) {
 		t.Fatal("soname map wrong")
 	}
 	idx := &debIndex{pkgs: map[string]debPkg{}, prov: map[string]string{}}
-	parseDebIndex([]byte("Package: libnspr4\nFilename: pool/libnspr4.deb\nDepends: libc6 (>= 2.34)\nSHA256: abc\n\n"+
+	parseDebIndex(strings.NewReader("Package: libnspr4\nFilename: pool/libnspr4.deb\nDepends: libc6 (>= 2.34)\nSHA256: abc\n\n"+
 		"Package: libc6\nFilename: pool/libc6.deb\n\n"+
 		"Package: libnss3\nFilename: pool/libnss3.deb\nDepends: libnspr4, libsqlite3-0 | libsqlite3-dev\n\n"+
 		"Package: libsqlite3-0\nFilename: pool/libsqlite3.deb\nDepends: libc6\n"), idx)
@@ -1550,5 +1550,90 @@ func TestBrowserStream1962(t *testing.T) {
 		if !strings.Contains(page, want) {
 			t.Fatalf("console page missing %q", want)
 		}
+	}
+}
+
+func TestExtractDebTreeEscape1963(t *testing.T) {
+	mkDeb := func(entries []struct {
+		name, link, body string
+		typ              byte
+	}) []byte {
+		var tarBuf bytes.Buffer
+		gz := gzip.NewWriter(&tarBuf)
+		tw := tar.NewWriter(gz)
+		for _, en := range entries {
+			h := &tar.Header{Name: en.name, Mode: 0o644, Typeflag: en.typ, Linkname: en.link}
+			if en.typ == tar.TypeReg {
+				h.Size = int64(len(en.body))
+			}
+			_ = tw.WriteHeader(h)
+			if en.body != "" {
+				_, _ = tw.Write([]byte(en.body))
+			}
+		}
+		_ = tw.Close()
+		_ = gz.Close()
+		var deb bytes.Buffer
+		deb.WriteString("!<arch>\n")
+		writeAr := func(name string, data []byte) {
+			hdr := name
+			for len(hdr) < 16 {
+				hdr += " "
+			}
+			size := fmt.Sprint(len(data))
+			for len(size) < 10 {
+				size += " "
+			}
+			deb.WriteString(hdr + "0           0     0     100644  " + size + "`\n")
+			deb.Write(data)
+			if len(data)%2 == 1 {
+				deb.WriteByte('\n')
+			}
+		}
+		writeAr("data.tar.gz", tarBuf.Bytes())
+		return deb.Bytes()
+	}
+	dest := t.TempDir()
+	outside := t.TempDir()
+	// Escaping relative symlink + write through it.
+	deb := mkDeb([]struct {
+		name, link, body string
+		typ              byte
+	}{
+		{"./usr/bin/evil", "../../../" + filepath.Base(outside), "", tar.TypeSymlink},
+		{"./usr/bin/evil/pwn", "", "x", tar.TypeReg},
+	})
+	_ = extractDebTree(deb, dest)
+	if _, err := os.Stat(filepath.Join(outside, "pwn")); !os.IsNotExist(err) {
+		t.Fatal("extractDebTree wrote outside dest via symlink")
+	}
+	// Pre-planted symlink in dest pointing outside.
+	dest2 := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dest2, "usr", "bin"), 0o755)
+	_ = os.Symlink(outside, filepath.Join(dest2, "usr", "bin", "pre"))
+	deb2 := mkDeb([]struct {
+		name, link, body string
+		typ              byte
+	}{{"./usr/bin/pre/pwn2", "", "x", tar.TypeReg}})
+	if err := extractDebTree(deb2, dest2); err == nil {
+		t.Fatal("pre-planted symlink escape accepted")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "pwn2")); !os.IsNotExist(err) {
+		t.Fatal("pre-planted symlink wrote outside")
+	}
+	// In-tree relative symlink still works.
+	dest3 := t.TempDir()
+	deb3 := mkDeb([]struct {
+		name, link, body string
+		typ              byte
+	}{
+		{"./usr/lib/libx.so.0", "", "ELF", tar.TypeReg},
+		{"./usr/bin/x", "../lib/libx.so.0", "", tar.TypeSymlink},
+	})
+	if err := extractDebTree(deb3, dest3); err != nil {
+		t.Fatalf("in-tree symlink deb: %v", err)
+	}
+	if target, err := os.Readlink(filepath.Join(dest3, "usr", "bin", "x")); err != nil || target != "../lib/libx.so.0" {
+		t.Fatalf("in-tree symlink wrong: %v %q", err, target)
 	}
 }

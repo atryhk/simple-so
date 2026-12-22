@@ -44,7 +44,7 @@ func testEngine() *engine {
 		},
 		port: 8443, nodeHost: "203.0.113.7",
 		vmessPort: 18081,
-		health:    "ok", startedAt: time.Now(), quit: make(chan struct{}),
+		health:    "ok", coreHealthy: true, startedAt: time.Now(), quit: make(chan struct{}),
 		tunnelHost: testHost, tunnelUp: true, tunnelVerified: true,
 		// Fixture default: data-plane probe off so registration
 		// publishes synchronously; production default-on is
