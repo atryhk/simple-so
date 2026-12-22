@@ -5438,7 +5438,62 @@ func captureScreenshot(cdp *cdpClient) (map[string]any, error) {
 	return nil, err2
 }
 
+// browserStart is a fallback ladder (king 1951: headful Chrome
+// died before first screenshot, CDP closed, only crashpad noise
+// in the tail). Panel containers differ in shm/seccomp/GPU/CPU,
+// so one flag set cannot be assumed: try normal, then safe
+// flags with GPU caches cleared, then (headful only) headless
+// on the same full Chrome binary, which needs no Xvfb/GPU
+// surface at all. Any rung that screenshots wins; the status
+// line says which mode actually started.
 func (e *engine) browserStart(mode string, force bool) error {
+	if mode != "headful" {
+		mode = "headless"
+	}
+	safe := []string{"--no-zygote", "--disable-software-rasterizer",
+		"--disable-gpu-compositing", "--disable-features=Vulkan,Translate,MediaRouter",
+		"--noerrdialogs", "--disable-breakpad", "--disable-background-networking"}
+	type rung struct {
+		mode  string
+		extra []string
+		label string
+	}
+	rungs := []rung{{mode, nil, ""}, {mode, safe, "安全模式"}}
+	if mode == "headful" {
+		rungs = append(rungs,
+			rung{"headless", nil, "有头起不来，已自动改无头"},
+			rung{"headless", append(append([]string{}, safe...), "--single-process"), "有头起不来，已自动改无头安全模式"})
+	} else {
+		rungs = append(rungs, rung{"headless", append(append([]string{}, safe...), "--single-process"), "安全模式"})
+	}
+	var errs []string
+	for i, r := range rungs {
+		if i > 0 {
+			// Stale GPU/shader caches from a crashed run can
+			// kill every retry the same way; drop them (not
+			// cookies/history) before the next rung.
+			prof := filepath.Join(consoleFileRoot(), browserProfileDir)
+			for _, d := range []string{"GPUCache", "ShaderCache", "GrShaderCache", "Code Cache"} {
+				_ = os.RemoveAll(filepath.Join(prof, d))
+				_ = os.RemoveAll(filepath.Join(prof, "Default", d))
+			}
+			browserState.setDl(0, "浏览器没起来，换方式重试（"+r.label+"）…")
+		}
+		if err := e.browserStartOnce(r.mode, force, r.extra); err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		if r.label != "" {
+			browserState.mu.Lock()
+			browserState.dlMsg = r.label + "，浏览器已启动"
+			browserState.mu.Unlock()
+		}
+		return nil
+	}
+	return errors.New(strings.Join(errs, "；"))
+}
+
+func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string) error {
 	if mode != "headful" {
 		mode = "headless"
 	}
@@ -5586,6 +5641,7 @@ func (e *engine) browserStart(mode string, force bool) error {
 		// not kill an otherwise healthy browser.
 		"about:blank",
 	}
+	args = append(args[:len(args)-1], append(append([]string{}, extraArgs...), args[len(args)-1])...)
 	if mode == "headless" {
 		args = append([]string{"--headless=new"}, args...)
 	} else {
@@ -5679,6 +5735,16 @@ func (e *engine) browserStart(mode string, force bool) error {
 	}
 	if !shotOK {
 		err := shotErr
+		// Give the crash watch a moment to record the exit so
+		// the report carries the signal (SIGILL/SIGSEGV/OOM),
+		// not just the last stderr line (crashpad cpufreq
+		// noise on king's box hid the real death).
+		for i := 0; i < 10 && cmd.ProcessState == nil; i++ {
+			time.Sleep(200 * time.Millisecond)
+		}
+		if cmd.ProcessState != nil {
+			err = fmt.Errorf("%v（进程 %s）", err, cmd.ProcessState.String())
+		}
 		browserState.mu.Lock()
 		if browserState.cmd == cmd {
 			browserState.stopLocked()
@@ -5779,7 +5845,13 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 				return nil
 			})
 			done = true
-			browserState.finishBusy("浏览器已启动")
+			browserState.mu.Lock()
+			note := browserState.dlMsg
+			browserState.mu.Unlock()
+			if !strings.Contains(note, "已启动") {
+				note = "浏览器已启动"
+			}
+			browserState.finishBusy(note)
 		})
 		_ = enc.Encode(status())
 		return
