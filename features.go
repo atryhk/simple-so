@@ -6769,11 +6769,15 @@ const consoleCSS = `*{box-sizing:border-box}body{margin:0;font-family:-apple-sys
 .card{background:#fff;border:1px solid #e5e5e0;border-radius:12px;padding:14px;margin-bottom:12px}
 .row{display:flex;justify-content:space-between;align-items:center;padding:7px 0;font-size:14px}.row+.row{border-top:1px solid #eee}
 .badge{font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid #ddd;color:#888}.on{color:#1a9e54;border-color:#1a9e54}
-.btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}button{font:inherit;font-size:14px;padding:11px;border-radius:10px;border:1px solid #d8d8d2;background:linear-gradient(180deg,#fff,#f2f2ee);color:#222;cursor:pointer;box-shadow:0 2px 5px rgba(0,0,0,.14),inset 0 1px 0 #fff;transition:box-shadow .08s,transform .08s;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
-button:active{transform:translateY(1px);box-shadow:inset 0 3px 8px rgba(0,0,0,.22),inset 0 1px 3px rgba(0,0,0,.18)}
-.primary{background:linear-gradient(180deg,#3a3a3a,#1c1c1c);color:#fff;border-color:#111;box-shadow:0 2px 6px rgba(0,0,0,.3),inset 0 1px 0 rgba(255,255,255,.25)}
-.primary:active{box-shadow:inset 0 3px 10px rgba(0,0,0,.65),inset 0 1px 3px rgba(0,0,0,.5)}
-.nav button{box-shadow:none}.nav button:active{transform:translateY(1px);box-shadow:inset 0 3px 8px rgba(0,0,0,.45)}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}button{font:inherit;font-size:14px;padding:11px;border-radius:10px;border:1px solid #c6c6be;background:linear-gradient(180deg,#fff,#ecece6);color:#222;cursor:pointer;box-shadow:0 4px 0 #c2c2b8,0 7px 14px rgba(0,0,0,.18),inset 0 1px 0 #fff,inset 0 -2px 3px rgba(0,0,0,.08);transition:box-shadow .05s ease,transform .05s ease,filter .05s ease,background .05s ease;-webkit-tap-highlight-color:transparent;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+button:active,button.pressed{transform:translateY(3px) scale(.975);filter:brightness(.92);background:linear-gradient(180deg,#e2e2da,#d4d4ca);box-shadow:0 1px 0 #b8b8ae,0 2px 4px rgba(0,0,0,.2),inset 0 5px 12px rgba(0,0,0,.35),inset 0 2px 4px rgba(0,0,0,.28),inset 0 -1px 0 rgba(255,255,255,.5)}
+.primary{background:linear-gradient(180deg,#454545,#1c1c1c);color:#fff;border-color:#0d0d0d;box-shadow:0 4px 0 #000,0 7px 14px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.3),inset 0 -2px 3px rgba(0,0,0,.5)}
+.primary:active,.primary.pressed{filter:brightness(.8);background:linear-gradient(180deg,#262626,#101010);box-shadow:0 1px 0 #000,0 2px 4px rgba(0,0,0,.4),inset 0 6px 14px rgba(0,0,0,.85),inset 0 2px 5px rgba(0,0,0,.7),inset 0 -1px 0 rgba(255,255,255,.12)}
+.nav button{box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}.nav button:active,.nav button.pressed{transform:translateY(2px) scale(.97);filter:brightness(.85);background:#171b22;color:#fff;box-shadow:inset 0 5px 12px rgba(0,0,0,.75),inset 0 2px 4px rgba(0,0,0,.6)}
+.nav button.on:active,.nav button.on.pressed{background:#dcdcd4;color:#111;box-shadow:inset 0 5px 12px rgba(0,0,0,.4),inset 0 2px 4px rgba(0,0,0,.3)}
+.frow{transition:background .05s ease,transform .05s ease}.frow:active{background:#ecece6;transform:scale(.99);box-shadow:inset 0 3px 8px rgba(0,0,0,.18)}
+.fdel{transition:transform .05s ease,background .05s ease}.fdel:active{transform:scale(.8);background:#f6dcd8;border-radius:8px}
+input:focus,select:focus,textarea:focus{outline:2px solid #20242c;outline-offset:1px;box-shadow:inset 0 3px 8px rgba(0,0,0,.16)}
 #bwWrap{position:relative;margin-top:10px}#bwImg{width:100%;display:block;border:1px solid #e5e5e0;border-radius:12px;background:#222;min-height:180px;touch-action:none;user-select:none;-webkit-user-select:none}
 #bwBar{display:none}
 #bwWrap:fullscreen{background:#000}#bwWrap:fullscreen #bwImg{width:100%;height:100%;min-height:0;border:0;border-radius:0;object-fit:contain}
@@ -6926,6 +6930,11 @@ func (e *engine) consolePage() string {
 <button class="primary" id="saveBtn" onclick="save()">保存并生效</button></div></div>
 <script>
 let state={};
+// Strong press feel on touch: :active alone is late/flaky on
+// some mobile browsers, so mirror it with a class the moment
+// the finger lands, plus a short haptic tick where available.
+document.addEventListener('pointerdown',function(e){const b=e.target.closest('button');if(!b)return;b.classList.add('pressed');try{navigator.vibrate&&navigator.vibrate(6)}catch(_){}});
+['pointerup','pointercancel','pointerleave','blur'].forEach(function(ev){document.addEventListener(ev,function(){document.querySelectorAll('button.pressed').forEach(function(b){b.classList.remove('pressed')})},true)});
 function showPage(id,btn){document.querySelectorAll('.page').forEach(function(p){p.classList.toggle('on',p.id==='page-'+id)});
 document.querySelectorAll('.nav button').forEach(function(b){b.classList.toggle('on',b===btn)});
 document.querySelector('.bar').style.display=id==='settings'?'block':'none';

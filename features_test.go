@@ -1486,7 +1486,10 @@ func TestBrowserLongPoll1957(t *testing.T) {
 		t.Fatal("waitFrame did not wake promptly")
 	}
 	page := (&engine{}).consolePage()
-	for _, want := range []string{"button:active", "inset 0 3px", "bwFull()",
+	for _, want := range []string{"button:active", "button.pressed",
+		"translateY(3px) scale(.975)", "0 4px 0 #c2c2b8",
+		"inset 0 5px 12px", "pointerdown", "navigator.vibrate(6)",
+		".frow:active", "bwFull()",
 		"#bwWrap:fullscreen", "touchmove", "全屏"} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("console page missing %q", want)
