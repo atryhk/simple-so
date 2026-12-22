@@ -1455,3 +1455,41 @@ func TestBrowserScreencast1956(t *testing.T) {
 		t.Fatal("no screencast ack written")
 	}
 }
+
+// 1957: long-poll wakes on new frame, times out clean, and
+// the console carries inset buttons + fullscreen.
+func TestBrowserLongPoll1957(t *testing.T) {
+	browserState.mu.Lock()
+	oldFrame, oldSeq := browserState.frame, browserState.frameSeq
+	browserState.frame, browserState.frameSeq = "a", 10
+	browserState.mu.Unlock()
+	defer func() {
+		browserState.mu.Lock()
+		browserState.frame, browserState.frameSeq = oldFrame, oldSeq
+		browserState.mu.Unlock()
+	}()
+	if _, _, _, _, changed := waitFrame(10, 50*time.Millisecond); changed {
+		t.Fatal("waitFrame reported change on timeout")
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		browserState.mu.Lock()
+		browserState.setFrameLocked("b")
+		browserState.mu.Unlock()
+	}()
+	start := time.Now()
+	frame, seq, _, _, changed := waitFrame(10, 5*time.Second)
+	if !changed || frame != "b" || seq != 11 {
+		t.Fatalf("waitFrame frame=%q seq=%d changed=%v", frame, seq, changed)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("waitFrame did not wake promptly")
+	}
+	page := (&engine{}).consolePage()
+	for _, want := range []string{"button:active", "inset 0 3px", "bwFull()",
+		"#bwWrap:fullscreen", "touchmove", "全屏"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("console page missing %q", want)
+		}
+	}
+}

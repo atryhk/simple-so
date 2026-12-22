@@ -4189,10 +4189,52 @@ type browserMgr struct {
 	frame    string
 	frameSeq uint64
 	frameAt  time.Time
+	frameCh  chan struct{} // closed+replaced on each new frame (long-poll wakeup)
 	lastURL  string
 }
 
 var browserState browserMgr
+
+// setFrameLocked stores a frame and wakes long-polling shots.
+// Caller holds browserState.mu.
+func (m *browserMgr) setFrameLocked(data string) {
+	m.frame, m.frameAt = data, time.Now()
+	m.frameSeq++
+	if m.frameCh != nil {
+		close(m.frameCh)
+	}
+	m.frameCh = make(chan struct{})
+}
+
+// waitFrame long-polls for a frame newer than seq (king 1957:
+// push, don't poll -- the old 120-700ms client timer capped
+// fps no matter how fast Chrome rendered). Returns the newest
+// frame snapshot; changed=false on timeout.
+func waitFrame(seq uint64, timeout time.Duration) (frame string, newSeq uint64, at time.Time, href string, changed bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		browserState.mu.Lock()
+		frame, newSeq, at, href = browserState.frame, browserState.frameSeq,
+			browserState.frameAt, browserState.lastURL
+		if browserState.frameCh == nil {
+			browserState.frameCh = make(chan struct{})
+		}
+		ch := browserState.frameCh
+		browserState.mu.Unlock()
+		if newSeq != seq && frame != "" {
+			return frame, newSeq, at, href, true
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return frame, newSeq, at, href, false
+		}
+		select {
+		case <-ch:
+		case <-time.After(left):
+			return frame, newSeq, at, href, false
+		}
+	}
+}
 
 func findBrowserIn(dirs []string) string {
 	names := []string{"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"}
@@ -5607,6 +5649,11 @@ func (m *browserMgr) stopLocked() {
 	}
 	m.cmd, m.xvfb, m.mode, m.scriptID, m.logTail = nil, nil, "", "", nil
 	m.frame, m.frameAt = "", time.Time{}
+	m.frameSeq++
+	if m.frameCh != nil {
+		close(m.frameCh)
+		m.frameCh = make(chan struct{})
+	}
 	if m.disp != "" {
 		n := strings.TrimPrefix(m.disp, ":")
 		_ = os.Remove("/tmp/.X" + n + "-lock")
@@ -5621,13 +5668,13 @@ func (m *browserMgr) stopLocked() {
 // still returns a frame.
 func captureScreenshot(cdp *cdpClient) (map[string]any, error) {
 	res, err := cdp.call("Page.captureScreenshot", map[string]any{
-		"format": "jpeg", "quality": 55, "captureBeyondViewport": false,
+		"format": "jpeg", "quality": 75, "captureBeyondViewport": false,
 		"fromSurface": true})
 	if err == nil && res["data"] != nil {
 		return res, nil
 	}
 	res2, err2 := cdp.call("Page.captureScreenshot", map[string]any{
-		"format": "jpeg", "quality": 55, "captureBeyondViewport": false,
+		"format": "jpeg", "quality": 75, "captureBeyondViewport": false,
 		"fromSurface": false})
 	if err2 == nil && res2["data"] != nil {
 		return res2, nil
@@ -5655,9 +5702,7 @@ func browserOnEvent(cdp *cdpClient) func(string, json.RawMessage) {
 			}
 			browserState.mu.Lock()
 			if browserState.cdp == cdp {
-				browserState.frame = ev.Data
-				browserState.frameSeq++
-				browserState.frameAt = time.Now()
+				browserState.setFrameLocked(ev.Data)
 			}
 			browserState.mu.Unlock()
 			cdp.notify("Page.screencastFrameAck",
@@ -5681,13 +5726,14 @@ func browserOnEvent(cdp *cdpClient) func(string, json.RawMessage) {
 	}
 }
 
-// startScreencast: jpeg, downscaled to phone-readable width,
-// every damaged frame. Failure is non-fatal: shot falls back
-// to captureScreenshot.
+// startScreencast: full viewport resolution, every damaged
+// frame (king 1957: 800px/q42 was suppressing the machine --
+// his servers have the memory/CPU, use them). Failure is
+// non-fatal: shot falls back to captureScreenshot.
 func startScreencast(cdp *cdpClient) {
 	_, _ = cdp.call("Page.startScreencast", map[string]any{
-		"format": "jpeg", "quality": 42,
-		"maxWidth": 800, "maxHeight": 500, "everyNthFrame": 1})
+		"format": "jpeg", "quality": 70,
+		"maxWidth": browserW, "maxHeight": browserH, "everyNthFrame": 1})
 }
 
 // browserStart is a fallback ladder (king 1951: headful Chrome
@@ -5716,9 +5762,13 @@ func (e *engine) browserStart(mode string, force bool) error {
 		filtered bool // LD_LIBRARY_PATH only for libs the system lacks
 		fresh    bool // move the old profile aside first
 		shell    bool // headless-shell binary (auto-download if absent)
+		perf     bool // full performance: threaded anim/scroll, GPU raster
 	}
 	single := append(append([]string{}, safe...), "--single-process")
-	rungs := []rung{{mode: mode}, {mode: mode, extra: safe, label: "安全模式"}}
+	// Perf first (king 1957: don't suppress the machine);
+	// screenshot-proven, so a black-screen box falls through
+	// to the plain rung automatically.
+	rungs := []rung{{mode: mode, perf: true}, {mode: mode}, {mode: mode, extra: safe, label: "安全模式"}}
 	if mode == "headful" {
 		rungs = append(rungs,
 			rung{mode: "headless", label: "有头起不来，已自动改无头"},
@@ -5778,7 +5828,7 @@ func (e *engine) browserStart(mode string, force bool) error {
 			}
 			binOverride = downloadedBrowserPath()
 		}
-		if err := e.browserStartOnce(r.mode, force, r.extra, r.filtered, binOverride); err != nil {
+		if err := e.browserStartOnce(r.mode, force, r.extra, r.filtered, binOverride, r.perf); err != nil {
 			errs = append(errs, err.Error())
 			continue
 		}
@@ -5848,7 +5898,7 @@ func ensureBrowserFonts(client *http.Client) {
 	_ = idx.installPkgs(client, idx.closure([]string{"fonts-dejavu-core"}))
 }
 
-func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, filtered bool, binOverride string) error {
+func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, filtered bool, binOverride string, perf bool) error {
 	if mode != "headful" {
 		mode = "headless"
 	}
@@ -5985,17 +6035,11 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		"--remote-debugging-address=127.0.0.1",
 		fmt.Sprintf("--remote-debugging-port=%d", port),
 		"--user-data-dir=" + profile,
-		"--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+		"--no-sandbox", "--disable-dev-shm-usage",
 		"--disable-extensions", "--no-first-run", "--mute-audio",
 		"--disable-crash-reporter", "--no-default-browser-check",
 		"--enable-logging=stderr",
 		"--disable-gpu-sandbox", "--disable-component-update",
-		// Headful under Xvfb: force compositor stages so
-		// captureScreenshot gets a real frame, not a black
-		// surface (king's 1949 black screen).
-		"--run-all-compositor-stages-before-draw",
-		"--disable-threaded-animation", "--disable-threaded-scrolling",
-		"--disable-checker-imaging",
 		// Persistence: no console viewer must not freeze the
 		// page (timers/rendering keep running in background).
 		"--disable-background-timer-throttling",
@@ -6006,6 +6050,24 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		// home: a slow/failed first HTTPS load (SSL -3) must
 		// not kill an otherwise healthy browser.
 		"about:blank",
+	}
+	if perf {
+		// Full performance (king 1957): GPU rasterization on
+		// SwiftShader, threaded animation/scrolling, checker
+		// imaging -- none of the suppressors below. The rung
+		// is screenshot-proven; failure falls to compat.
+		args = append(args[:len(args)-1],
+			"--enable-gpu-rasterization", "--enable-zero-copy",
+			"--ignore-gpu-blocklist", "--enable-features=CanvasOopRasterization",
+			"--num-raster-threads=4", args[len(args)-1])
+	} else {
+		// Compat: force compositor stages so captureScreenshot
+		// gets a real frame, not a black surface (1949).
+		args = append(args[:len(args)-1],
+			"--disable-gpu",
+			"--run-all-compositor-stages-before-draw",
+			"--disable-threaded-animation", "--disable-threaded-scrolling",
+			"--disable-checker-imaging", args[len(args)-1])
 	}
 	args = append(args[:len(args)-1], append(append([]string{}, extraArgs...), args[len(args)-1])...)
 	if mode == "headless" {
@@ -6389,8 +6451,15 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		browserState.mu.Unlock()
 		if frame != "" && body.Seq != nil && *body.Seq == seq &&
 			time.Since(at) <= 3*time.Second {
-			_ = enc.Encode(map[string]any{"seq": seq, "url": href})
-			return
+			// Long-poll: hold until Chrome pushes a newer
+			// frame (max 900ms) instead of making the phone
+			// timer-poll -- frame lands the instant it exists.
+			var changed bool
+			frame, seq, at, href, changed = waitFrame(seq, 900*time.Millisecond)
+			if !changed {
+				_ = enc.Encode(map[string]any{"seq": seq, "url": href})
+				return
+			}
 		}
 		if frame == "" || time.Since(at) > 3*time.Second {
 			res, e2 := captureScreenshot(cdp)
@@ -6400,8 +6469,7 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 			}
 			frame, _ = res["data"].(string)
 			browserState.mu.Lock()
-			browserState.frame, browserState.frameAt = frame, time.Now()
-			browserState.frameSeq++
+			browserState.setFrameLocked(frame)
 			seq = browserState.frameSeq
 			browserState.mu.Unlock()
 			startScreencast(cdp)
@@ -6637,8 +6705,17 @@ const consoleCSS = `*{box-sizing:border-box}body{margin:0;font-family:-apple-sys
 .card{background:#fff;border:1px solid #e5e5e0;border-radius:12px;padding:14px;margin-bottom:12px}
 .row{display:flex;justify-content:space-between;align-items:center;padding:7px 0;font-size:14px}.row+.row{border-top:1px solid #eee}
 .badge{font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid #ddd;color:#888}.on{color:#1a9e54;border-color:#1a9e54}
-.btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}button{font:inherit;font-size:14px;padding:11px;border-radius:10px;border:1px solid #ddd;background:#fff;color:#222;cursor:pointer}
-.primary{background:#222;color:#fff;border-color:#222}h2{font-size:13px;color:#888;margin:0 0 10px}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}button{font:inherit;font-size:14px;padding:11px;border-radius:10px;border:1px solid #d8d8d2;background:linear-gradient(180deg,#fff,#f2f2ee);color:#222;cursor:pointer;box-shadow:0 2px 5px rgba(0,0,0,.14),inset 0 1px 0 #fff;transition:box-shadow .08s,transform .08s;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+button:active{transform:translateY(1px);box-shadow:inset 0 3px 8px rgba(0,0,0,.22),inset 0 1px 3px rgba(0,0,0,.18)}
+.primary{background:linear-gradient(180deg,#3a3a3a,#1c1c1c);color:#fff;border-color:#111;box-shadow:0 2px 6px rgba(0,0,0,.3),inset 0 1px 0 rgba(255,255,255,.25)}
+.primary:active{box-shadow:inset 0 3px 10px rgba(0,0,0,.65),inset 0 1px 3px rgba(0,0,0,.5)}
+.nav button{box-shadow:none}.nav button:active{transform:translateY(1px);box-shadow:inset 0 3px 8px rgba(0,0,0,.45)}
+#bwWrap{position:relative;margin-top:10px}#bwImg{width:100%;display:block;border:1px solid #e5e5e0;border-radius:12px;background:#222;min-height:180px;touch-action:none;user-select:none;-webkit-user-select:none}
+#bwBar{display:none}
+#bwWrap:fullscreen{background:#000}#bwWrap:fullscreen #bwImg{width:100%;height:100%;min-height:0;border:0;border-radius:0;object-fit:contain}
+#bwWrap.pseudo{position:fixed;inset:0;z-index:99;background:#000;margin:0}#bwWrap.pseudo #bwImg{width:100%;height:100%;min-height:0;border:0;border-radius:0;object-fit:contain}
+#bwWrap:fullscreen #bwBar,#bwWrap.pseudo #bwBar{display:flex;gap:8px;position:absolute;left:0;right:0;bottom:0;padding:10px;background:rgba(0,0,0,.55)}
+#bwBar button{flex:1;padding:12px 4px;font-size:13px}h2{font-size:13px;color:#888;margin:0 0 10px}
 label{display:block;font-size:13px;margin:12px 0 5px}label code{font-size:11px;color:#999}
 .hint{font-size:11px;color:#999;margin-top:4px;line-height:1.5}
 input,select,textarea{width:100%;font:inherit;font-size:14px;padding:10px;border:1px solid #ddd;border-radius:9px;background:#fff;color:#222}
@@ -6718,9 +6795,10 @@ func (e *engine) consolePage() string {
 <div class="hint" id="bwInfo">加载中…</div>
 <div class="hint" id="bwMsg" style="color:#c0392b;font-weight:600"></div>
 <div class="trow"><input id="bwUrl" value="https://www.google.com/" placeholder="输入网址，如 example.com" autocomplete="off"><button class="primary" onclick="bwNav()">打开</button></div>
-<div class="btns" style="margin-top:8px"><button class="mini" onclick="bwOp({op:'back'})">后退</button><button class="mini" onclick="bwOp({op:'reload'})">刷新页面</button></div>
-<img id="bwImg" style="width:100%;border:1px solid #e5e5e0;border-radius:12px;margin-top:10px;background:#222;min-height:180px" onclick="bwClick(event)">
-<div class="hint">点画面就是点网页；上下滑按钮滚动。画面自适应刷新（约 3-5 帧/秒），关掉控制台浏览器也在后台继续跑。</div>
+<div class="btns" style="margin-top:8px;grid-template-columns:1fr 1fr 1fr"><button class="mini" onclick="bwOp({op:'back'})">后退</button><button class="mini" onclick="bwOp({op:'reload'})">刷新页面</button><button class="mini primary" onclick="bwFull()">全屏</button></div>
+<div id="bwWrap"><img id="bwImg" onclick="bwClick(event)" draggable="false">
+<div id="bwBar"><button onclick="bwOp({op:'back'})">后退</button><button onclick="bwOp({op:'scroll',dy:-500})">上滑</button><button onclick="bwOp({op:'scroll',dy:500})">下滑</button><button onclick="bwOp({op:'reload'})">刷新</button><button onclick="bwFull()">退出全屏</button></div></div>
+<div class="hint">点画面就是点网页，手指在画面上滑就是滚网页；全屏后横屏看更爽。画面推帧刷新（有变化立刻到），关掉控制台浏览器也在后台继续跑。</div>
 <div class="btns"><button class="mini" onclick="bwOp({op:'scroll',dy:-500})">上滑</button><button class="mini" onclick="bwOp({op:'scroll',dy:500})">下滑</button></div>
 <div class="trow"><input id="bwText" placeholder="输入文字发送到网页（粘贴也填这里）" autocomplete="off"><button class="primary" onclick="bwType()">发送</button></div>
 <div class="btns" style="margin-top:8px"><button class="mini" onclick="bwOp({op:'key',text:'Enter'})">回车</button><button class="mini" onclick="bwOp({op:'key',text:'Backspace'})">退格</button>
@@ -6919,13 +6997,20 @@ async function bwStart(){const md=document.getElementById('bwMode').value;try{co
 function bwResync(){const now=Date.now();if(now-bwSyncAt>3000){bwSyncAt=now;bwStatus()}}
 async function bwOp(body){if(body.op==='stop'){bwRunning=false;if(bwTimer){clearTimeout(bwTimer);bwTimer=null}bwNote('已停止')}try{const j=await bwApi(body);bwNote(j.error||j.ok||'');if(j.url)document.getElementById('bwUrl').value=j.url;if(body.op==='stop'||(j.error&&j.error.indexOf('没启动')>=0))bwStatus();else if(bwRunning){bwDelay=120;setTimeout(bwShot,150)}}catch(e){bwNote('浏览器操作失败：'+e.message);bwResync()}}
 async function bwNav(){let u=document.getElementById('bwUrl').value.trim();if(!u)u='https://www.google.com/';if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u=(/^(localhost|127\.|192\.168\.|10\.)/.test(u)?'http://':'https://')+u;document.getElementById('bwUrl').value=u;bwNote('打开中 '+u+' …');await bwOp({op:'nav',url:u})}
-function bwLoop(){if(bwTimer||!bwRunning)return;const tick=async function(){bwTimer=null;if(!bwRunning)return;const t0=Date.now();await bwShot();const dt=Date.now()-t0;bwDelay=!document.getElementById('page-browser').classList.contains('on')?1000:dt>700?700:dt>400?350:dt>220?200:120;if(bwRunning)bwTimer=setTimeout(tick,document.hidden?2000:bwDelay)};bwTimer=setTimeout(tick,0)}
+function bwLoop(){if(bwTimer||!bwRunning)return;const tick=async function(){bwTimer=null;if(!bwRunning)return;const t0=Date.now();const got=await bwShot();const dt=Date.now()-t0;bwDelay=document.hidden?2000:!document.getElementById('page-browser').classList.contains('on')?1000:got?0:dt<60?150:0;if(bwRunning)bwTimer=setTimeout(tick,bwDelay)};bwTimer=setTimeout(tick,0)}
 document.addEventListener('visibilitychange',function(){if(!document.hidden&&bwRunning){bwStatus()}});
-async function bwShot(){if(bwShotBusy||document.hidden||!document.getElementById('page-browser').classList.contains('on'))return;bwShotBusy=true;
-try{const j=await bwApi({op:'shot',seq:bwSeq<0?undefined:bwSeq});if(j.img){if(j.seq===undefined||j.seq!==bwSeq){bwSeq=j.seq;document.getElementById('bwImg').src='data:image/jpeg;base64,'+j.img}
+async function bwShot(){if(bwShotBusy||document.hidden||!document.getElementById('page-browser').classList.contains('on'))return false;bwShotBusy=true;let got=false;
+try{const j=await bwApi({op:'shot',seq:bwSeq<0?undefined:bwSeq});if(j.img){if(j.seq===undefined||j.seq!==bwSeq){bwSeq=j.seq;got=true;document.getElementById('bwImg').src='data:image/jpeg;base64,'+j.img}
 if(j.url&&document.activeElement!==document.getElementById('bwUrl'))document.getElementById('bwUrl').value=j.url;
-const m=document.getElementById('bwMsg');if(m.textContent.indexOf('画面获取失败')===0)m.textContent=''}else if(j.error){bwNote('画面获取失败：'+j.error);bwResync()}}catch(e){bwNote('画面获取失败：'+e.message);bwResync()}bwShotBusy=false}
-function bwClick(ev){const r=ev.target.getBoundingClientRect();bwOp({op:'click',x:(ev.clientX-r.left)/r.width,y:(ev.clientY-r.top)/r.height})}
+const m=document.getElementById('bwMsg');if(m.textContent.indexOf('画面获取失败')===0)m.textContent=''}else if(j.error){bwNote('画面获取失败：'+j.error);bwResync()}}catch(e){bwNote('画面获取失败：'+e.message);bwResync()}bwShotBusy=false;return got}
+let bwSwiped=false;
+function bwClick(ev){if(bwSwiped){bwSwiped=false;return}const img=ev.target,r=img.getBoundingClientRect();let w=r.width,h=r.height,ox=0,oy=0;const na=(img.naturalWidth||1280)/(img.naturalHeight||800);if(w/h>na){w=h*na;ox=(r.width-w)/2}else{h=w/na;oy=(r.height-h)/2}const x=(ev.clientX-r.left-ox)/w,y=(ev.clientY-r.top-oy)/h;if(x<0||x>1||y<0||y>1)return;bwOp({op:'click',x:x,y:y})}
+function bwFull(){const w=document.getElementById('bwWrap');if(document.fullscreenElement){document.exitFullscreen();return}if(w.classList.contains('pseudo')){w.classList.remove('pseudo');return}const p=w.requestFullscreen?w.requestFullscreen():null;if(p&&p.catch)p.catch(function(){w.classList.add('pseudo')});else if(!w.requestFullscreen)w.classList.add('pseudo')}
+(function(){const img=document.getElementById('bwImg');let ty=null,acc=0,last=0;
+img.addEventListener('touchstart',function(e){ty=e.touches[0].clientY;acc=0;bwSwiped=false},{passive:true});
+img.addEventListener('touchmove',function(e){if(ty===null)return;const y=e.touches[0].clientY;acc+=ty-y;ty=y;if(Math.abs(acc)>24){bwSwiped=true;const now=Date.now();if(now-last>90){last=now;bwOp({op:'scroll',dy:Math.round(acc*2.2)});acc=0}}e.preventDefault()},{passive:false});
+img.addEventListener('touchend',function(){ty=null;if(bwSwiped&&Math.abs(acc)>8)bwOp({op:'scroll',dy:Math.round(acc*2.2)});acc=0});
+img.addEventListener('wheel',function(e){e.preventDefault();bwOp({op:'scroll',dy:Math.round(e.deltaY)})},{passive:false})})();
 async function bwType(){const t=document.getElementById('bwText').value;await bwOp({op:'paste',text:t});document.getElementById('bwText').value=''}
 async function bwCopy(){try{const j=await bwApi({op:'copy'});if(j.text)copyText(j.text,'选中文字');else bwNote(j.error||'网页里没选中文字')}catch(e){bwNote('复制失败')}}
 async function bwSaveScript(){try{const j=await bwApi({op:'script',script:document.getElementById('bwScript').value});bwNote(j.error||j.ok);if(!j.error)bwScriptDirty=false}catch(e){bwNote('脚本保存失败')}}
