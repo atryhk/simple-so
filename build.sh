@@ -316,6 +316,8 @@ print("export gate: dynsym count=%d defined=%d tags=%s"
       % (count, len(got), sorted(tags)))
 # Version nodes are dynsym entries under GNU ld but not
 # under lld; either form is the same export surface.
+if len(want) != 130:
+    sys.exit("build.sh: export list drifted to %d names, expect 130" % len(want))
 if not (want <= got <= want | versions):
     sys.exit("build.sh: export surface drift extra=%s missing=%s"
              % (sorted(got - want - versions), sorted(want | versions - got)))

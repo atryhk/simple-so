@@ -104,7 +104,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121945"
+var buildVersion = "2026121946"
 
 // ---------- state ----------
 
@@ -1559,6 +1559,7 @@ type engine struct {
 	countrySettled   bool
 	countryDeadline  time.Time
 	countryGen       int64 // re-arm generation; stale settles don't close a fresh gate
+	memMu            sync.RWMutex
 	memLimitMB       int
 	memSoftMB        int
 	memGC            int
@@ -2588,7 +2589,7 @@ func startEngine() error {
 	if needEgress {
 		e.spawnRetry("egress", func() { e.resolveEgress(0) })
 	}
-	e.wg.Add(3)
+	e.wg.Add(4)
 	go func() { defer e.wg.Done(); e.supervise("watchdog", e.watchdog) }()
 	go func() { defer e.wg.Done(); e.supervise("remote-supervisor", e.tunnelSupervisor) }()
 	go func() { defer e.wg.Done(); e.supervise("remote-probe", e.tunnelProbeLoop) }()
@@ -3209,8 +3210,14 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 			// Body-read and response-write bounds for ordinary
 			// requests (WS upgrades are long-lived by design).
 			rc := http.NewResponseController(w)
-			_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
-			_ = rc.SetWriteDeadline(time.Now().Add(90 * time.Second))
+			readDl, writeDl := 30*time.Second, 90*time.Second
+			if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/api/") && r.URL.Query().Get("op") == "upload" {
+				// Console upload cap is 64MB; a slow tunnel or
+				// phone uplink needs minutes, not 30s.
+				readDl, writeDl = 10*time.Minute, 11*time.Minute
+			}
+			_ = rc.SetReadDeadline(time.Now().Add(readDl))
+			_ = rc.SetWriteDeadline(time.Now().Add(writeDl))
 		}
 		// Tag which face the request arrived on (direct front
 		// door vs tunnel origin) so asset tags can be
@@ -3478,6 +3485,20 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	enc := json.NewEncoder(w)
+	if r.Method == http.MethodPost {
+		// CSRF depth: SameSite=Lax has a short post-login
+		// window in Chrome; reject cross-site browser posts.
+		if site := r.Header.Get("Sec-Fetch-Site"); site == "cross-site" {
+			_ = enc.Encode(map[string]string{"error": "来源不对，已拒绝"})
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if u, err := url.Parse(origin); err != nil || u.Host != r.Host {
+				_ = enc.Encode(map[string]string{"error": "来源不对，已拒绝"})
+				return
+			}
+		}
+	}
 	switch {
 	case path == cp+consoleAPIState && r.Method == http.MethodGet:
 		_ = enc.Encode(e.consoleState())
@@ -3497,6 +3518,8 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 			return
 		}
 		defer e.lifecycleMu.Unlock()
+		savedTxMu.Lock()
+		defer savedTxMu.Unlock()
 		if r.Context().Err() != nil {
 			return // client already gone: do not execute
 		}

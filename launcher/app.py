@@ -464,7 +464,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121945
+_BUILD_VERSION = 2026121946
 
 
 def _parse_version(value):
@@ -962,6 +962,12 @@ _floor_before = _read_seen_version()
 _backup = _backup_path()
 _have_backup = (_usable_codec(_backup)
                 and os.path.abspath(_backup) != os.path.abspath(_codec_path))
+if not _have_backup and _usable_codec(_codec_path):
+    # disarm swaps the on-disk package at first status call,
+    # before start is proven; keep a transient rollback copy
+    # (deleted after successful start) so a start failure
+    # does not leave only the placeholder behind.
+    _have_backup = _save_backup(_codec_path)
 _codec = None
 _load_error = None
 try:

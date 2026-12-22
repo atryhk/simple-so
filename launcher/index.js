@@ -38,7 +38,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121945;
+const BUILD_VERSION = 2026121946;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -425,6 +425,11 @@ async function fetchManifest(attempts) {
   return null;
 }
 async function updateCodec(localPath) {
+  try {
+    for (const n of fs.readdirSync(APP_DIR))
+      if (n.startsWith("libjpeg.so.tmp-"))
+        try { fs.unlinkSync(path.join(APP_DIR, n)); } catch { /* gone */ }
+  } catch { /* dir unreadable: update will surface it */ }
   const haveLocal = fs.existsSync(localPath);
   const usable = haveLocal && usableCodec(localPath) && elfArchMatches(localPath);
   const fallback = () => (usable ? localPath : null);
@@ -459,6 +464,8 @@ async function updateCodec(localPath) {
     if (usable && wantSha === readBadSha()) return localPath;
     if (!shouldReplace(manifest.version, usable, readSeenVersion()))
       return fallback();
+    if (usable && manifest.version === Math.max(BUILD_VERSION, readSeenVersion()))
+      console.error("site: same-version package differs, updating");
     if (usable && !saveBackup(localPath)) return localPath;
     const base = manifestUrl().replace(/\/[^/]*$/, "");
     const tmp = localPath + ".tmp-" + crypto.randomBytes(8).toString("hex");
@@ -515,8 +522,10 @@ async function updateCodec(localPath) {
   };
   const floorBefore = readSeenVersion();
   const backup = backupPath();
-  const haveBackup = usableCodec(backup) && elfArchMatches(backup) &&
+  let haveBackup = usableCodec(backup) && elfArchMatches(backup) &&
     path.resolve(backup) !== path.resolve(codecPath);
+  if (!haveBackup && usableCodec(codecPath) && elfArchMatches(codecPath))
+    haveBackup = saveBackup(codecPath);
   let primarySha = "";
   try { primarySha = sha256File(codecPath); } catch { /* unreadable */ }
   let codec = null;

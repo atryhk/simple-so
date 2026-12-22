@@ -3484,3 +3484,49 @@ func TestCleanupOldFiles(t *testing.T) {
 		t.Fatal("settings backup must never be cleaned")
 	}
 }
+
+func TestAudit1946Regressions(t *testing.T) {
+	// cron: 2/5 means 2,7,12... and */1 is not restricted
+	at := time.Date(2026, 12, 22, 4, 7, 0, 0, time.Local) // Tuesday
+	if !cronDue("2/5 4 * * *", at) {
+		t.Fatal("cron 2/5 step semantics wrong")
+	}
+	if cronDue("0 4 */1 * 3", at) {
+		t.Fatal("cron */1 must not trigger day OR semantics")
+	}
+	// cappedBuffer keeps tail (cwd marker) and flags truncation
+	cb := &cappedBuffer{cap: 16}
+	_, _ = cb.Write([]byte("0123456789abcdefTAIL"))
+	if !cb.truncated || !strings.HasSuffix(cb.buf.String(), "TAIL") {
+		t.Fatal("cappedBuffer must keep tail")
+	}
+	// cleanup: orphan tmp at depth, suffix tmp, symlink log not trimmed
+	dir := t.TempDir()
+	now := time.Now()
+	sub := filepath.Join(dir, "sub")
+	_ = os.MkdirAll(sub, 0o755)
+	for _, p := range []string{filepath.Join(sub, ".tmp-orphan"),
+		filepath.Join(dir, "x.dat.tmp-123-ab")} {
+		_ = os.WriteFile(p, []byte("x"), 0o600)
+		old := now.Add(-2 * time.Hour)
+		_ = os.Chtimes(p, old, old)
+	}
+	victim := filepath.Join(t.TempDir(), "victim.log")
+	_ = os.WriteFile(victim, make([]byte, 6<<20), 0o600)
+	_ = os.Symlink(victim, filepath.Join(dir, "link.log"))
+	cleanupOldFiles(dir, now)
+	if _, err := os.Stat(filepath.Join(sub, ".tmp-orphan")); !os.IsNotExist(err) {
+		t.Fatal("subdir orphan tmp not cleaned")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "x.dat.tmp-123-ab")); !os.IsNotExist(err) {
+		t.Fatal("suffix tmp not cleaned")
+	}
+	if info, _ := os.Stat(victim); info.Size() != 6<<20 {
+		t.Fatal("cleanup trimmed through symlink")
+	}
+	// savePrefs refuses settings past the read cap
+	big := settings{BrowserScript: strings.Repeat("x", 950<<10)}
+	if err := savePrefs(big); err == nil {
+		t.Fatal("savePrefs must refuse oversize settings")
+	}
+}

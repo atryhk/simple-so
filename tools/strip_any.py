@@ -55,6 +55,8 @@ def zero_comment(path):
         end = data.find(b"\0", str_off + name, str_off + str_size)
         if end < 0:
             return False
+        if data[str_off + name:end] == b".symtab":
+            return False  # unstripped outer: refuse, never ship symtab
         if data[str_off + name:end] == b".comment":
             if offset + size > len(data):
                 return False

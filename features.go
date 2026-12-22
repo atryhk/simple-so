@@ -446,9 +446,42 @@ func loadSettingsFile(name string) settings {
 	return settings{}
 }
 
+var prefsMu sync.Mutex
+
+// savedTxMu serializes whole settings transactions
+// (snapshot -> mutate -> savePrefs -> assign) across the
+// main save, cron, userscript and browser-mode paths, so
+// concurrent saves cannot lost-update each other.
+var savedTxMu sync.Mutex
+
+func (e *engine) updateSaved(fn func(*settings) error) error {
+	savedTxMu.Lock()
+	defer savedTxMu.Unlock()
+	e.mu.Lock()
+	next := e.saved
+	e.mu.Unlock()
+	if err := fn(&next); err != nil {
+		return err
+	}
+	if err := savePrefs(next); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.saved = next
+	e.mu.Unlock()
+	return nil
+}
+
 func savePrefs(s settings) error {
+	prefsMu.Lock()
+	defer prefsMu.Unlock()
 	s.MAC = settingsMAC(s)
 	raw, _ := json.Marshal(s)
+	if len(raw) > 900<<10 {
+		// loadSettingsFile caps reads at 1MB; writing past it
+		// would silently reset everything on next restart.
+		return errors.New("设置太大了（定时任务命令/油猴脚本太长），精简后再保存")
+	}
 	// Reuse the existing settings suffix so a save never
 	// orphans the current file; on a fresh deployment adopt a
 	// sibling suffix (launcher first) or mint one.
@@ -1239,8 +1272,10 @@ func (e *engine) manualMemLimitMB() int {
 // the console memory display (RSS / soft limit / cap).
 func (e *engine) refreshMemBudget() {
 	b, note := applyMemoryBudget(e.perfMode(), e.manualMemLimitMB())
+	e.memMu.Lock()
 	e.memLimitMB, e.memSoftMB, e.memGC = b.limitMB, b.softMB, b.gc
 	e.memMode, e.memSource, e.memNote = b.mode, b.source, note
+	e.memMu.Unlock()
 }
 
 // maxConn is the connection budget by panel size and perf
@@ -1263,6 +1298,18 @@ func memTierMB(limitMB int) int {
 	return 65536
 }
 
+func (e *engine) memLimit() int {
+	e.memMu.RLock()
+	defer e.memMu.RUnlock()
+	return e.memLimitMB
+}
+
+func (e *engine) memSnapshot() (limit, soft, gc int, mode, source, note string) {
+	e.memMu.RLock()
+	defer e.memMu.RUnlock()
+	return e.memLimitMB, e.memSoftMB, e.memGC, e.memMode, e.memSource, e.memNote
+}
+
 func (e *engine) maxConn() int {
 	if n, err := strconv.Atoi(e.cfg("max_conn")); err == nil && n > 0 {
 		return n
@@ -1271,11 +1318,11 @@ func (e *engine) maxConn() int {
 	// 128MB->128, 256MB->512, 512MB->1024, 1G->2048,
 	// 2G->4096, 4G+->8192 (capped; per-source governor
 	// still bounds any single source).
-	base := memTierMB(e.memLimitMB) * 2
+	base := memTierMB(e.memLimit()) * 2
 	if base < 128 {
 		base = 128
 	}
-	if e.memLimitMB > 0 && e.memLimitMB <= 160 {
+	if ml := e.memLimit(); ml > 0 && ml <= 160 {
 		base = 128
 	}
 	if base > 8192 {
@@ -2881,8 +2928,7 @@ func beginLoginSpecs(specs []loginKeySpec) bool {
 			if len(loginBuckets) >= loginBucketCap {
 				return false
 			}
-			b = &loginBucket{}
-			loginBuckets[spec.key] = b
+			continue // create only after every spec passes
 		}
 		buckets[i] = b
 		if now.Before(b.lockedUntil) {
@@ -2900,9 +2946,13 @@ func beginLoginSpecs(specs []loginKeySpec) bool {
 			return false
 		}
 	}
-	for _, b := range buckets {
-		b.inflight++
-		b.last = now
+	for i, spec := range specs {
+		if buckets[i] == nil {
+			buckets[i] = &loginBucket{}
+			loginBuckets[spec.key] = buckets[i]
+		}
+		buckets[i].inflight++
+		buckets[i].last = now
 	}
 	return true
 }
@@ -2934,6 +2984,8 @@ func finishLoginSpecs(specs []loginKeySpec, success bool) {
 				} else {
 					b.fails, b.level = 0, 0
 				}
+			} else if b.fails > 0 {
+				b.fails /= 2 // prefix bucket decays on success
 			}
 			continue
 		}
@@ -3014,9 +3066,9 @@ func (e *engine) monitorState() map[string]any {
 	monMu.Lock()
 	if !monPrevAt.IsZero() {
 		if dt := now.Sub(monPrevAt).Seconds(); dt > 0.2 {
-			if ct > monPrevCPU[0] {
+			if ct > monPrevCPU[0] && ci >= monPrevCPU[1] {
 				busy := float64((ct-monPrevCPU[0])-(ci-monPrevCPU[1])) / float64(ct-monPrevCPU[0])
-				monCPU = busy * 100
+				monCPU = min(100, max(0, busy*100))
 			}
 			if rx >= monPrevNet[0] {
 				monRxRate = float64(rx-monPrevNet[0]) / dt
@@ -3032,8 +3084,8 @@ func (e *engine) monitorState() map[string]any {
 	// instead of restarting the sparkline from empty.
 	if monHistAt.IsZero() || now.Sub(monHistAt) >= 4*time.Second {
 		memPct := 0
-		if e.memLimitMB > 0 {
-			memPct = min(100, rssMB()*100/e.memLimitMB)
+		if ml := e.memLimit(); ml > 0 {
+			memPct = min(100, rssMB()*100/ml)
 		}
 		monHist = append(monHist, [2]int{int(cpu + 0.5), memPct})
 		if len(monHist) > 180 {
@@ -3111,7 +3163,7 @@ func resolveConsolePath(rel string) (string, string, error) {
 	}
 	out := filepath.Join(real, tail)
 	relOut, err := filepath.Rel(root, out)
-	if err != nil || strings.HasPrefix(relOut, "..") {
+	if err != nil || relOut == ".." || strings.HasPrefix(relOut, ".."+string(filepath.Separator)) {
 		return "", "", errors.New("路径超出工作目录")
 	}
 	if relOut == "." {
@@ -3135,9 +3187,6 @@ func consoleFileList(full, rel string) (map[string]any, error) {
 	}
 	items := []item{}
 	for _, en := range entries {
-		if len(items) >= 500 {
-			break
-		}
 		it := item{Name: en.Name(), Dir: en.IsDir()}
 		if info, err := en.Info(); err == nil {
 			it.Size, it.Mtime = info.Size(), info.ModTime().Unix()
@@ -3151,6 +3200,9 @@ func consoleFileList(full, rel string) (map[string]any, error) {
 		}
 		return items[i].Name < items[j].Name
 	})
+	if len(items) > 500 {
+		items = items[:500]
+	}
 	parent := ""
 	if rel != "" {
 		parent = filepath.ToSlash(filepath.Dir(rel))
@@ -3297,17 +3349,21 @@ func consoleUpload(r *http.Request, dirFull string) (int, int64, error) {
 }
 
 type cappedBuffer struct {
-	buf bytes.Buffer
-	cap int
+	buf       bytes.Buffer
+	cap       int
+	truncated bool
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
-	if room := c.cap - c.buf.Len(); room > 0 {
-		if len(p) > room {
-			c.buf.Write(p[:room])
-		} else {
-			c.buf.Write(p)
-		}
+	// Keep the tail: the cwd/rc marker rides at the end, and
+	// the newest output is what the owner reads first.
+	c.buf.Write(p)
+	if c.buf.Len() > c.cap {
+		c.truncated = true
+		b := c.buf.Bytes()
+		keep := append([]byte{}, b[len(b)-c.cap:]...)
+		c.buf.Reset()
+		c.buf.Write(keep)
 	}
 	return len(p), nil
 }
@@ -3348,6 +3404,9 @@ func runShell(cmd, cwd string, timeout time.Duration, sem chan struct{}) map[str
 	c.Stdout, c.Stderr = out, out
 	err := c.Run()
 	text := out.buf.String()
+	if out.truncated {
+		text = "[输出太长，只显示最后 64KB]\n" + text
+	}
 	rc, newCwd := 0, dir
 	if i := strings.LastIndex(text, "\x1eCWD:"); i >= 0 {
 		tail := text[i+5:]
@@ -3381,9 +3440,10 @@ type cronJob struct {
 }
 
 var (
-	cronSem  = make(chan struct{}, 2)
-	cronMu   sync.Mutex
-	cronLast = map[string]map[string]any{}
+	cronSem     = make(chan struct{}, 2)
+	cronMu      sync.Mutex
+	cronLast    = map[string]map[string]any{}
+	cronRunning = map[string]bool{}
 )
 
 func cronFieldMatch(field string, val, lo, hi int) bool {
@@ -3412,6 +3472,9 @@ func cronFieldMatch(field string, val, lo, hi int) bool {
 					return false
 				}
 				a, b = n, n
+				if step > 1 {
+					b = hi // standard cron: 2/5 means 2-max/5
+				}
 			}
 		}
 		if a < lo || b > hi || a > b {
@@ -3456,8 +3519,9 @@ func cronDue(expr string, t time.Time) bool {
 		(t.Weekday() == time.Sunday && cronFieldMatch(f[4], 7, 0, 7))
 	// Standard cron: when both day fields are restricted,
 	// either matching fires; otherwise both must match.
+	restricted := func(f string) bool { return f != "*" && f != "*/1" }
 	dayOK := dom && dow
-	if f[2] != "*" && f[4] != "*" {
+	if restricted(f[2]) && restricted(f[4]) {
 		dayOK = dom || dow
 	}
 	return cronFieldMatch(f[0], t.Minute(), 0, 59) &&
@@ -3479,6 +3543,18 @@ func (e *engine) cronJobs() []cronJob {
 }
 
 func (e *engine) runCronJob(j cronJob) {
+	cronMu.Lock()
+	if cronRunning[j.ID] {
+		cronMu.Unlock()
+		return // same job never overlaps itself
+	}
+	cronRunning[j.ID] = true
+	cronMu.Unlock()
+	defer func() {
+		cronMu.Lock()
+		delete(cronRunning, j.ID)
+		cronMu.Unlock()
+	}()
 	res := runShell(j.Cmd, "", 300*time.Second, cronSem)
 	cronMu.Lock()
 	cronLast[j.ID] = map[string]any{"at": time.Now().Format("01-02 15:04"), "out": res["out"], "rc": res["rc"]}
@@ -3496,10 +3572,6 @@ func (e *engine) runCronJob(j cronJob) {
 // never touched. Runs at startup and every 6 hours from
 // cronLoop; failures are silent best-effort.
 func cleanupOldFiles(dir string, now time.Time) int {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0
-	}
 	type cand struct {
 		path string
 		mt   time.Time
@@ -3514,25 +3586,55 @@ func cleanupOldFiles(dir string, now time.Time) int {
 		}
 		_ = os.WriteFile(path, raw, 0o600)
 	}
-	for _, en := range entries {
-		if en.IsDir() {
-			continue
-		}
-		info, err := en.Info()
+	browserState.mu.Lock()
+	browserBusy := browserState.dlBusy
+	browserState.mu.Unlock()
+	_ = filepath.WalkDir(dir, func(path string, en os.DirEntry, err error) error {
 		if err != nil {
-			continue
+			return nil
 		}
-		name, path := en.Name(), filepath.Join(dir, en.Name())
+		name := en.Name()
+		if en.IsDir() {
+			if path != dir && (name == browserDlDir || name == browserProfileDir) {
+				return filepath.SkipDir
+			}
+			if name == ".tmp-browser-new" && !browserBusy {
+				if info, err := en.Info(); err == nil && now.Sub(info.ModTime()) > time.Hour {
+					if os.RemoveAll(path) == nil {
+						removed++
+					}
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		info, err := en.Info() // lstat: symlinks report their own size
+		if err != nil {
+			return nil
+		}
 		age := now.Sub(info.ModTime())
+		isLink := info.Mode()&os.ModeSymlink != 0
 		switch {
 		case strings.Contains(name, ".bad-"):
 			bads = append(bads, cand{path, info.ModTime(), info.Size()})
-		case name == "misc-diag.dat":
+		case name == "misc-diag.dat" && !isLink:
 			if info.Size() > 512<<10 {
+				diagMu.Lock()
 				trimTail(path, 64<<10)
+				diagMu.Unlock()
 			}
-		case strings.HasPrefix(name, ".tmp-"):
-			if age > time.Hour && os.Remove(path) == nil {
+		case strings.HasPrefix(name, ".tmp-") || strings.Contains(name, ".tmp-"):
+			// Editor/upload/atomic-write leftovers, any depth.
+			// The browser zip gets a longer leash and is never
+			// touched while a download is running.
+			limit := time.Hour
+			if name == ".tmp-browser-dl.zip" {
+				if browserBusy {
+					return nil
+				}
+				limit = 2 * time.Hour
+			}
+			if age > limit && os.Remove(path) == nil {
 				removed++
 			}
 		case strings.HasSuffix(name, ".log"):
@@ -3540,11 +3642,12 @@ func cleanupOldFiles(dir string, now time.Time) int {
 				if os.Remove(path) == nil {
 					removed++
 				}
-			} else if info.Size() > 5<<20 {
+			} else if info.Size() > 5<<20 && !isLink {
 				trimTail(path, 1<<20)
 			}
 		}
-	}
+		return nil
+	})
 	sort.Slice(bads, func(i, j int) bool { return bads[i].mt.After(bads[j].mt) })
 	for i, b := range bads {
 		if i >= 5 && now.Sub(b.mt) > 7*24*time.Hour {
@@ -3558,7 +3661,7 @@ func cleanupOldFiles(dir string, now time.Time) int {
 
 // cronLoop ticks each minute; jobs run in the working dir.
 func (e *engine) cronLoop() {
-	lastMin := -1
+	lastMin := ""
 	lastClean := time.Time{}
 	for {
 		select {
@@ -3572,10 +3675,11 @@ func (e *engine) cronLoop() {
 			lastClean = now
 			cleanupOldFiles(consoleFileRoot(), now)
 		}
-		if now.Minute() == lastMin {
+		if key := now.Format("2006-01-02 15:04"); key == lastMin {
 			continue
+		} else {
+			lastMin = key
 		}
-		lastMin = now.Minute()
 		for _, j := range e.cronJobs() {
 			if j.On && cronDue(j.Expr, now) {
 				job := j
@@ -3626,6 +3730,7 @@ func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *j
 		return
 	}
 	defer e.lifecycleMu.Unlock()
+	jobs = e.cronJobs() // re-read under lock: concurrent adds must not lost-update
 	switch body.Op {
 	case "add":
 		if strings.TrimSpace(body.Cmd) == "" || !cronValid(body.Expr) {
@@ -3640,8 +3745,11 @@ func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *j
 		if name == "" {
 			name = "任务"
 		}
-		jobs = append(jobs, cronJob{ID: randomHex(4), Name: name, Expr: strings.Join(strings.Fields(body.Expr), " "), Cmd: body.Cmd, On: true})
+		jobs = append(jobs, cronJob{ID: randomHex(8), Name: name, Expr: strings.Join(strings.Fields(body.Expr), " "), Cmd: body.Cmd, On: true})
 	case "delete":
+		cronMu.Lock()
+		delete(cronLast, body.ID)
+		cronMu.Unlock()
 		out := jobs[:0]
 		for _, j := range jobs {
 			if j.ID != body.ID {
@@ -3660,17 +3768,13 @@ func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *j
 		return
 	}
 	rawJobs, _ := json.Marshal(jobs)
-	e.mu.Lock()
-	next := e.saved
-	next.CronJobs = string(rawJobs)
-	e.mu.Unlock()
-	if err := savePrefs(next); err != nil {
+	if err := e.updateSaved(func(next *settings) error {
+		next.CronJobs = string(rawJobs)
+		return nil
+	}); err != nil {
 		_ = enc.Encode(map[string]string{"error": "保存落盘失败"})
 		return
 	}
-	e.mu.Lock()
-	e.saved = next
-	e.mu.Unlock()
 	_ = enc.Encode(map[string]string{"ok": "已保存"})
 }
 
@@ -3790,7 +3894,7 @@ func (c *cdpClient) readLoop() {
 			}
 			n = int64(binary.BigEndian.Uint64(b))
 		}
-		if n > 32<<20 {
+		if n < 0 || n > 32<<20 {
 			return
 		}
 		payload := make([]byte, n)
@@ -3804,6 +3908,9 @@ func (c *cdpClient) readLoop() {
 		case 8:
 			return
 		case 0, 1, 2:
+			if len(frag)+len(payload) > 32<<20 {
+				return
+			}
 			frag = append(frag, payload...)
 			if !fin {
 				continue
@@ -3834,7 +3941,13 @@ func (c *cdpClient) call(method string, params map[string]any) (map[string]any, 
 	c.pend[id] = ch
 	c.mu.Unlock()
 	raw, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	drop := func() {
+		c.mu.Lock()
+		delete(c.pend, id)
+		c.mu.Unlock()
+	}
 	if err := c.writeFrame(1, raw); err != nil {
+		drop()
 		return nil, err
 	}
 	select {
@@ -3851,8 +3964,10 @@ func (c *cdpClient) call(method string, params map[string]any) (map[string]any, 
 		}
 		return out.Result, nil
 	case <-c.done:
+		drop()
 		return nil, errors.New("browser connection closed")
 	case <-time.After(15 * time.Second):
+		drop()
 		return nil, errors.New("browser timeout")
 	}
 }
@@ -3863,6 +3978,14 @@ func (c *cdpClient) eval(expr string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ex, ok := res["exceptionDetails"].(map[string]any); ok {
+		if exc, ok := ex["exception"].(map[string]any); ok {
+			if d, _ := exc["description"].(string); d != "" {
+				return nil, errors.New(d)
+			}
+		}
+		return nil, errors.New("页面脚本执行出错")
+	}
 	if inner, ok := res["result"].(map[string]any); ok {
 		return inner["value"], nil
 	}
@@ -3870,15 +3993,17 @@ func (c *cdpClient) eval(expr string) (any, error) {
 }
 
 type browserMgr struct {
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	xvfb   *exec.Cmd
-	cdp    *cdpClient
-	mode   string
+	mu       sync.Mutex
+	cmd      *exec.Cmd
+	xvfb     *exec.Cmd
+	cdp      *cdpClient
+	mode     string
 	dlBusy   bool
 	starting bool // dlBusy held by a start (lib-fill + launch), not a download
 	dlPct    int
 	dlMsg    string
+	disp     string // Xvfb display, for lock cleanup
+	scriptID string // Page.addScriptToEvaluateOnNewDocument id
 }
 
 var browserState browserMgr
@@ -3971,7 +4096,7 @@ func unzipBrowser(zipPath, dest string) error {
 	var total int64
 	for _, f := range zr.File {
 		clean := filepath.Clean(f.Name)
-		if clean == "." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+		if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
 			return fmt.Errorf("压缩包路径不合规: %s", f.Name)
 		}
 		target := filepath.Join(dest, clean)
@@ -4001,7 +4126,11 @@ func unzipBrowser(zipPath, dest string) error {
 			rc.Close()
 			return err
 		}
-		_, err = io.Copy(out, io.LimitReader(rc, 800<<20))
+		var copied int64
+		copied, err = io.Copy(out, io.LimitReader(rc, (800<<20)-total+1))
+		if err == nil && total+copied > 800<<20 {
+			err = errors.New("解压体积超限，已中止")
+		}
 		rc.Close()
 		if cerr := out.Close(); err == nil {
 			err = cerr
@@ -4013,7 +4142,29 @@ func unzipBrowser(zipPath, dest string) error {
 	return nil
 }
 
+var dirSizeCache struct {
+	sync.Mutex
+	at   time.Time
+	root string
+	mb   int
+}
+
 func dirSizeMB(root string) int {
+	dirSizeCache.Lock()
+	if dirSizeCache.root == root && time.Since(dirSizeCache.at) < 10*time.Second {
+		mb := dirSizeCache.mb
+		dirSizeCache.Unlock()
+		return mb
+	}
+	dirSizeCache.Unlock()
+	mb := dirSizeMBUncached(root)
+	dirSizeCache.Lock()
+	dirSizeCache.at, dirSizeCache.root, dirSizeCache.mb = time.Now(), root, mb
+	dirSizeCache.Unlock()
+	return mb
+}
+
+func dirSizeMBUncached(root string) int {
 	var total int64
 	_ = filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
 		if err == nil && !info.IsDir() {
@@ -4277,7 +4428,7 @@ func extractDebLibs(deb []byte, libDir, fontDir string) error {
 		hdr := deb[off : off+60]
 		name := strings.TrimSpace(string(hdr[0:16]))
 		size, err := strconv.Atoi(strings.TrimSpace(string(hdr[48:58])))
-		if err != nil || off+60+size > len(deb) {
+		if err != nil || size < 0 || off+60+size > len(deb) {
 			return errors.New("deb 结构损坏")
 		}
 		if strings.HasPrefix(name, "data.tar") {
@@ -4335,7 +4486,7 @@ func extractDebLibs(deb []byte, libDir, fontDir string) error {
 		case tar.TypeSymlink:
 			_ = os.Remove(target)
 			_ = os.Symlink(filepath.Base(h.Linkname), target)
-		case tar.TypeReg:
+		case tar.TypeReg, tar.TypeRegA:
 			_ = os.Remove(target)
 			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 			if err != nil {
@@ -4497,13 +4648,30 @@ func ensureBrowserLibs(bin, root string, client *http.Client) (string, error) {
 	return "", fmt.Errorf("补库轮次超限，最后输出：%s", out)
 }
 
+// browserHTTPClient only follows redirects to official
+// hosts over https: a hijacked redirect must not swap the
+// browser zip or deb payloads.
+func browserHTTPClient() *http.Client {
+	return &http.Client{Timeout: 15 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 || req.URL.Scheme != "https" {
+			return errors.New("下载重定向不合规，已拒绝")
+		}
+		switch req.URL.Host {
+		case "googlechromelabs.github.io", "storage.googleapis.com",
+			"archive.ubuntu.com", "ports.ubuntu.com":
+			return nil
+		}
+		return errors.New("下载重定向不合规，已拒绝")
+	}}
+}
+
 func downloadHeadlessBrowser() error {
 	platform := browserDlPlatform(runtime.GOARCH)
 	if platform == "" {
 		return fmt.Errorf("这个架构（%s）没有官方无头浏览器包", runtime.GOARCH)
 	}
 	root := consoleFileRoot()
-	client := &http.Client{Timeout: 15 * time.Minute}
+	client := browserHTTPClient()
 	// Already downloaded (e.g. 1942 without libs): just run
 	// the check-and-fill loop, don't pull 132MB again.
 	if bin := downloadedBrowserPath(); bin != "" {
@@ -4658,14 +4826,20 @@ func (m *browserMgr) stopLocked() {
 			_ = c.Wait()
 		}
 	}
-	m.cmd, m.xvfb, m.mode = nil, nil, ""
+	m.cmd, m.xvfb, m.mode, m.scriptID = nil, nil, "", ""
+	if m.disp != "" {
+		n := strings.TrimPrefix(m.disp, ":")
+		_ = os.Remove("/tmp/.X" + n + "-lock")
+		_ = os.Remove("/tmp/.X11-unix/X" + n)
+		m.disp = ""
+	}
 }
 
 func (e *engine) browserStart(mode string, force bool) error {
 	if mode != "headful" {
 		mode = "headless"
 	}
-	if msg := browserGate(mode, e.memLimitMB, force); msg != "" {
+	if msg := browserGate(mode, e.memLimit(), force); msg != "" {
 		return errors.New(msg)
 	}
 	bin := findBrowserBinary()
@@ -4679,14 +4853,30 @@ func (e *engine) browserStart(mode string, force bool) error {
 	// so a 1942 install without libs heals on first start too.
 	if bin == downloadedBrowserPath() {
 		if _, err := ensureBrowserLibs(bin, consoleFileRoot(),
-			&http.Client{Timeout: 15 * time.Minute}); err != nil {
+			browserHTTPClient()); err != nil {
 			return err
 		}
 	}
 	browserState.mu.Lock()
-	defer browserState.mu.Unlock()
 	browserState.stopLocked()
+	browserState.mu.Unlock()
 	root := consoleFileRoot()
+	var xvfbCmd *exec.Cmd
+	disp := ""
+	fail := func(err error) error {
+		for _, c := range []*exec.Cmd{xvfbCmd} {
+			if c != nil && c.Process != nil {
+				_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+				_ = c.Wait()
+			}
+		}
+		if disp != "" {
+			n := strings.TrimPrefix(disp, ":")
+			_ = os.Remove("/tmp/.X" + n + "-lock")
+			_ = os.Remove("/tmp/.X11-unix/X" + n)
+		}
+		return err
+	}
 	profile := filepath.Join(root, browserProfileDir)
 	_ = os.MkdirAll(profile, 0o700)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -4704,12 +4894,20 @@ func (e *engine) browserStart(mode string, force bool) error {
 			}
 			xpath = "/usr/bin/Xvfb"
 		}
-		disp := ""
 		for n := 99; n < 120; n++ {
-			if _, err := os.Stat(fmt.Sprintf("/tmp/.X%d-lock", n)); err != nil {
-				disp = fmt.Sprintf(":%d", n)
-				break
+			lock := fmt.Sprintf("/tmp/.X%d-lock", n)
+			if raw, err := os.ReadFile(lock); err == nil {
+				// Stale lock from a SIGKILLed Xvfb: reclaim
+				// when its pid is gone, else displays burn out.
+				pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+				if pid > 0 && syscall.Kill(pid, 0) == nil {
+					continue
+				}
+				_ = os.Remove(lock)
+				_ = os.Remove(fmt.Sprintf("/tmp/.X11-unix/X%d", n))
 			}
+			disp = fmt.Sprintf(":%d", n)
+			break
 		}
 		if disp == "" {
 			return errors.New("没有空闲虚拟显示器")
@@ -4720,7 +4918,7 @@ func (e *engine) browserStart(mode string, force bool) error {
 		if err := xc.Start(); err != nil {
 			return fmt.Errorf("Xvfb 启动失败: %v", err)
 		}
-		browserState.xvfb = xc
+		xvfbCmd = xc
 		env = append(env, "DISPLAY="+disp)
 		time.Sleep(400 * time.Millisecond)
 	}
@@ -4741,10 +4939,8 @@ func (e *engine) browserStart(mode string, force bool) error {
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
-		browserState.stopLocked()
-		return fmt.Errorf("浏览器启动失败: %v", err)
+		return fail(fmt.Errorf("浏览器启动失败: %v", err))
 	}
-	browserState.cmd = cmd
 	// Poll the CDP target list until the page target answers.
 	deadline := time.Now().Add(20 * time.Second)
 	var wsURL string
@@ -4766,16 +4962,32 @@ func (e *engine) browserStart(mode string, force bool) error {
 		time.Sleep(300 * time.Millisecond)
 	}
 	if wsURL == "" {
-		browserState.stopLocked()
-		return errors.New("浏览器起来了但调试端口没应答（内存不够或二进制不兼容）")
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		return fail(errors.New("浏览器起来了但调试端口没应答（内存不够或二进制不兼容）"))
 	}
 	cdp, err := wsDial(wsURL)
 	if err != nil {
-		browserState.stopLocked()
-		return err
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		return fail(err)
 	}
+	browserState.mu.Lock()
+	browserState.cmd, browserState.xvfb, browserState.disp = cmd, xvfbCmd, disp
 	browserState.cdp = cdp
 	browserState.mode = mode
+	browserState.mu.Unlock()
+	// Crash watch: a dead Chromium must not leave the console
+	// claiming "running" with a zombie process.
+	spawn("browser-watch", func() {
+		_ = cmd.Wait()
+		browserState.mu.Lock()
+		if browserState.cmd == cmd {
+			browserState.stopLocked()
+			browserState.dlMsg = "浏览器已退出（崩溃或被系统杀掉），可重新启动"
+		}
+		browserState.mu.Unlock()
+	})
 	_, _ = cdp.call("Page.enable", nil)
 	_, _ = cdp.call("Runtime.enable", nil)
 	_, _ = cdp.call("Emulation.setDeviceMetricsOverride", map[string]any{
@@ -4784,7 +4996,11 @@ func (e *engine) browserStart(mode string, force bool) error {
 	script := e.saved.BrowserScript
 	e.mu.Unlock()
 	if strings.TrimSpace(script) != "" {
-		_, _ = cdp.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": script})
+		if res, err := cdp.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": script}); err == nil {
+			browserState.mu.Lock()
+			browserState.scriptID, _ = res["identifier"].(string)
+			browserState.mu.Unlock()
+		}
 	}
 	return nil
 }
@@ -4816,7 +5032,7 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		e.mu.Unlock()
 		return map[string]any{"running": running, "mode": mode,
 			"saved_mode": savedMode, "script": script,
-			"binary": findBrowserBinary(), "mem_limit_mb": e.memLimitMB,
+			"binary": findBrowserBinary(), "mem_limit_mb": e.memLimit(),
 			"dl_busy": dlBusy, "dl_pct": dlPct, "dl_msg": dlMsg,
 			"dl_installed_mb": dirSizeMB(filepath.Join(consoleFileRoot(), browserDlDir))}
 	}
@@ -4850,21 +5066,25 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 			// boot), only after a successful start. Merge the
 			// one field back so a concurrent console save made
 			// during the launch is not clobbered in memory.
-			e.mu.Lock()
-			next := e.saved
-			next.BrowserMode = map[bool]string{true: "headful", false: "headless"}[mode == "headful"]
-			e.mu.Unlock()
-			if savePrefs(next) == nil {
-				e.mu.Lock()
-				e.saved.BrowserMode = next.BrowserMode
-				e.mu.Unlock()
-			}
+			_ = e.updateSaved(func(next *settings) error {
+				next.BrowserMode = map[bool]string{true: "headful", false: "headless"}[mode == "headful"]
+				return nil
+			})
 			done = true
 			browserState.finishBusy("浏览器已启动")
 		})
 		_ = enc.Encode(status())
 		return
 	case "install":
+		if msg := browserGate("headless", e.memLimit(), body.Force); msg != "" {
+			_ = enc.Encode(map[string]string{"error": msg})
+			return
+		}
+		var st syscall.Statfs_t
+		if syscall.Statfs(consoleFileRoot(), &st) == nil && st.Bavail*uint64(st.Bsize) < 600<<20 {
+			_ = enc.Encode(map[string]string{"error": "磁盘剩余不足 600MB，先清空间再下载浏览器"})
+			return
+		}
 		if !browserState.claimBusy(false, "准备下载…") {
 			_ = enc.Encode(map[string]string{"error": "正在下载/补库/启动，别重复点"})
 			return
@@ -4886,16 +5106,15 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		_ = enc.Encode(status())
 		return
 	case "uninstall":
-		browserState.mu.Lock()
-		if browserState.dlBusy {
-			browserState.mu.Unlock()
+		if !browserState.claimBusy(false, "删除已下载浏览器…") {
 			_ = enc.Encode(map[string]string{"error": "正在下载/补库/启动，等它完或失败再删"})
 			return
 		}
+		browserState.mu.Lock()
 		browserState.stopLocked()
-		browserState.dlMsg = ""
 		browserState.mu.Unlock()
 		_ = os.RemoveAll(filepath.Join(consoleFileRoot(), browserDlDir))
+		browserState.finishBusy("")
 		_ = enc.Encode(status())
 		return
 	case "stop":
@@ -4910,15 +5129,15 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		_ = enc.Encode(status())
 		return
 	case "wipe":
-		browserState.mu.Lock()
-		if browserState.starting {
-			browserState.mu.Unlock()
-			_ = enc.Encode(map[string]string{"error": "正在启动/补库，等它完再清"})
+		if !browserState.claimBusy(false, "清除浏览器数据…") {
+			_ = enc.Encode(map[string]string{"error": "正在下载/启动/补库，等它完再清"})
 			return
 		}
+		browserState.mu.Lock()
 		browserState.stopLocked()
 		browserState.mu.Unlock()
 		_ = os.RemoveAll(filepath.Join(consoleFileRoot(), browserProfileDir))
+		browserState.finishBusy("")
 		_ = enc.Encode(map[string]string{"ok": "浏览器数据已清除"})
 		return
 	case "script":
@@ -4926,23 +5145,29 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 			_ = enc.Encode(map[string]string{"error": "油猴脚本太长，最多 128KB"})
 			return
 		}
-		e.mu.Lock()
-		next := e.saved
-		next.BrowserScript = body.Script
-		e.mu.Unlock()
-		if err := savePrefs(next); err != nil {
+		if err := e.updateSaved(func(next *settings) error {
+			next.BrowserScript = body.Script
+			return nil
+		}); err != nil {
 			_ = enc.Encode(map[string]string{"error": "保存落盘失败"})
 			return
 		}
-		e.mu.Lock()
-		e.saved.BrowserScript = next.BrowserScript
-		e.mu.Unlock()
 		browserState.mu.Lock()
-		cdp := browserState.cdp
+		cdp, oldID := browserState.cdp, browserState.scriptID
+		browserState.scriptID = ""
 		browserState.mu.Unlock()
-		if cdp != nil && strings.TrimSpace(body.Script) != "" {
-			_, _ = cdp.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": body.Script})
-			_, _ = cdp.eval(body.Script)
+		if cdp != nil {
+			if oldID != "" {
+				_, _ = cdp.call("Page.removeScriptToEvaluateOnNewDocument", map[string]any{"identifier": oldID})
+			}
+			if strings.TrimSpace(body.Script) != "" {
+				if res, err := cdp.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": body.Script}); err == nil {
+					browserState.mu.Lock()
+					browserState.scriptID, _ = res["identifier"].(string)
+					browserState.mu.Unlock()
+				}
+				_, _ = cdp.eval(body.Script)
+			}
 		}
 		_ = enc.Encode(map[string]string{"ok": "油猴脚本已保存并注入（新页面自动生效）"})
 		return
@@ -4968,7 +5193,13 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		_ = enc.Encode(map[string]any{"img": res["data"], "url": href, "title": title})
 		return
 	case "nav":
-		_, err = cdp.call("Page.navigate", map[string]any{"url": normalizeBrowserURL(body.URL)})
+		var res map[string]any
+		res, err = cdp.call("Page.navigate", map[string]any{"url": normalizeBrowserURL(body.URL)})
+		if err == nil {
+			if et, _ := res["errorText"].(string); et != "" {
+				err = errors.New("打不开这个网址：" + et)
+			}
+		}
 	case "back":
 		_, err = cdp.eval("history.back()")
 	case "reload":
@@ -5064,7 +5295,11 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 		r.Body = http.MaxBytesReader(w, r.Body, consoleUploadCap+(1<<20))
 		n, total, err := consoleUpload(r, full)
 		if err != nil {
-			_ = enc.Encode(map[string]string{"error": err.Error()})
+			msg := err.Error()
+			if n > 0 {
+				msg = fmt.Sprintf("已上传 %d 个后失败：%s", n, msg)
+			}
+			_ = enc.Encode(map[string]any{"error": msg, "count": n})
 			return true
 		}
 		where := rel
@@ -5101,6 +5336,12 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 			}
 			_ = enc.Encode(map[string]string{"ok": "已建目录 " + rel})
 		case "delete":
+			// Deleting a symlink deletes the link itself, not
+			// its (resolved) target.
+			rawFull := filepath.Join(consoleFileRoot(), filepath.Clean("/"+body.Path))
+			if info, err := os.Lstat(rawFull); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				full = rawFull
+			}
 			if err := os.Remove(full); err != nil {
 				_ = enc.Encode(map[string]string{"error": "删除失败（目录须为空）"})
 				return true
@@ -5209,7 +5450,7 @@ func (e *engine) consolePage() string {
 <label>时间规则 <code>分 时 日 月 周</code></label><input id="cronExpr" placeholder="0 4 * * *">
 <label>命令</label><input id="cronCmd" placeholder="python3 task.py / node task.js / bash backup.sh">
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="addCron()">添加任务</button><button onclick="loadCron()">刷新</button></div>
-<div class="hint">到点在工作目录执行，最长 5 分钟；结果显示在任务下方。面板是什么环境就能跑什么：Python 面板填 python3 脚本.py，Node 面板填 node 脚本.js，也可 bash 脚本.sh。推送走已有 TG 通知。</div></div>
+<div class="hint">按服务器时间执行（面板多为 UTC，与北京时间差 8 小时，如每天北京时间 4 点填 0 20 * * *）。到点在工作目录执行，最长 5 分钟；结果显示在任务下方。面板是什么环境就能跑什么：Python 面板填 python3 脚本.py，Node 面板填 node 脚本.js，也可 bash 脚本.sh。推送走已有 TG 通知。</div></div>
 </section><section class="page" id="page-browser"><div class="card"><h2>浏览器（可选，默认关）</h2>
 <div class="row"><span>模式</span><select id="bwMode"><option value="headless">无头（512MB+）</option><option value="headful">有头 Xvfb（768MB+）</option></select></div>
 <div class="row"><span>强制开启（内存不够也硬开）</span><input type="checkbox" id="bwForce" style="width:auto"></div>
@@ -5279,6 +5520,7 @@ func (e *engine) consolePage() string {
 </div>
 </section><section class="page" id="page-log"><div class="card"><h2>日志</h2><div class="log" id="log"></div></div>
 </section></main></div>
+<div id="toast" style="display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:86px;z-index:50;background:#20242c;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;max-width:92vw;text-align:center"></div>
 <div class="bar" style="display:none"><div id="msg"></div><div class="in"><button onclick="load()">刷新状态</button>
 <button class="primary" id="saveBtn" onclick="save()">保存并生效</button></div></div>
 <script>
@@ -5289,11 +5531,12 @@ document.querySelector('.bar').style.display=id==='settings'?'block':'none';
 if(id==='dash')drawSpark();if(id==='files')loadFiles(curDir);if(id==='cron')loadCron();if(id==='browser')bwStatus();window.scrollTo(0,0)}
 const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferred','sub_path','bot_token','chat_id','prefix','console_pass','hy2_up','hy2_down','hy2_obfs','sni','fp','dns','max_conn','mem_limit_mb'];
 const S=['tunnel_enable','tg_enable','early_data','tunnel_protocol','tunnel_probe','perf_mode'];
-function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none'}
-function esc(t){const d=document.createElement('span');d.textContent=t==null?'':String(t);return d.innerHTML}
+let msgTimer=null;function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none';const toast=document.getElementById('toast');toast.textContent=t||'';toast.style.display=t?'block':'none';clearTimeout(msgTimer);if(t)msgTimer=setTimeout(()=>{toast.style.display='none'},4000)}
+function esc(t){const d=document.createElement('span');d.textContent=t==null?'':String(t);return d.innerHTML.replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
+function tSignal(ms){try{return tSignal(ms)}catch(e){const c=new AbortController();setTimeout(()=>c.abort(),ms);return c.signal}}
 function copyFallback(s){const ta=document.createElement('textarea');ta.value=s;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.left='0';ta.style.opacity='0';ta.style.fontSize='16px';document.body.appendChild(ta);try{ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);return document.execCommand('copy')}catch(e){return false}finally{ta.remove()}}
 async function copyText(t,name){const s=t||'';if(!s){msg(name+'暂不可用（等公网地址/隧道注册）');return}try{if(window.isSecureContext&&navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(s)}else if(!copyFallback(s)){throw 0}msg(name+'已复制')}catch(e){if(copyFallback(s))msg(name+'已复制');else msg('复制失败，请长按手动复制')}}
-async function load(n){n=n||0;let r;try{r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)})}catch(e){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
+async function load(n){n=n||0;let r;try{r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:tSignal(10000)})}catch(e){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
 if(!r.ok){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
 state=await r.json();msg('');
 const tloc=(state.tunnel_locations&&state.tunnel_locations.length)?' · 节点 '+state.tunnel_locations.join('/'):'';
@@ -5311,16 +5554,22 @@ F.forEach(k=>{if(state.values[k]!==undefined)document.getElementById(k).value=st
 S.forEach(k=>{document.getElementById(k).value=state.values[k]||''});renderMonitor(state);}
 async function save(){const btn=document.getElementById('saveBtn');btn.disabled=true;btn.textContent='保存中…';msg('');
 const body={};F.forEach(k=>body[k]=document.getElementById(k).value.trim());S.forEach(k=>body[k]=document.getElementById(k).value);
-try{const r=await fetch(location.pathname+'/api/'+'sa'+'ve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});
+try{const r=await fetch(location.pathname+'/api/'+'sa'+'ve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:tSignal(30000)});
 const j=await r.json();if(!r.ok||j.error){msg(j.error||'保存失败')}else{btn.textContent='已保存，生效中…';await pollApply(j.apply_seq);btn.textContent='保存并生效';load()}}
-catch(e){msg('保存请求失败，配置未改动')}btn.disabled=false;if(btn.textContent==='保存中…')btn.textContent='保存并生效';}
-async function pollApply(seq){for(let i=0;i<40;i++){await new Promise(r=>setTimeout(r,1500));try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)});if(!r.ok)continue;const s=await r.json();if(s.apply_seq!==seq)continue;if(s.apply_status==='ok'){msg('已保存并生效 ✓');return}if(s.apply_status==='failed'){msg(s.apply_msg||'生效失败，已回滚');return}}catch(e){}}msg('已保存，生效结果请刷新状态确认')}
+catch(e){msg('保存请求失败，结果不确定，刷新状态确认')}btn.disabled=false;if(btn.textContent==='保存中…')btn.textContent='保存并生效';}
+async function pollApply(seq){for(let i=0;i<40;i++){await new Promise(r=>setTimeout(r,1500));try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:tSignal(10000)});if(!r.ok)continue;const s=await r.json();if(s.apply_seq!==seq)continue;if(s.apply_status==='ok'){msg('已保存并生效 ✓');return}if(s.apply_status==='failed'){msg(s.apply_msg||'生效失败，已回滚');return}}catch(e){}}msg('已保存，生效结果请刷新状态确认')}
 let restartArm=0;function forceRestart(b){const now=Date.now();if(now-restartArm>5000){restartArm=now;b.textContent='再点一次确认重启';setTimeout(()=>{if(Date.now()-restartArm>=5000)b.textContent='强制重启'},5100);return}restartArm=0;b.disabled=true;b.textContent='重启中…';act('restart')}
-async function act(a){msg('处理中…');try{const r=await fetch(location.pathname+'/api/'+a,{method:'POST',signal:AbortSignal.timeout(15000)});const j=await r.json();
+async function act(a){msg('处理中…');try{const r=await fetch(location.pathname+'/api/'+a,{method:'POST',signal:tSignal(15000)});const j=await r.json();
 if(j.chat_id){document.getElementById('chat_id').value=j.chat_id;msg('Chat ID 已填入，记得保存')}else{msg(j.error||j.ok||'完成');if(a==='refresh')setTimeout(load,4000)}}
 catch(e){msg('请求失败')}}
 function memText(s){return '内存 RSS '+(s.mem_rss_mb||0)+' / 软上限 '+(s.mem_soft_mb||'-')+' / 上限 '+(s.mem_limit_mb||'-')+' MB（'+(s.mem_mode_label||'自动')+' · '+(s.mem_source_label||'')+' · GC '+(s.mem_gc||'-')+'）'}
-async function refreshMem(){try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:AbortSignal.timeout(10000)});if(!r.ok)return;const s=await r.json();const el=document.getElementById('memInfo');if(el)el.textContent='当前 '+memText(s)+'（每 5 秒刷新）';renderMonitor(s)}catch(e){}}
+async function refreshMem(){try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:tSignal(10000)});if(!r.ok)return;const s=await r.json();state=s;const el=document.getElementById('memInfo');if(el)el.textContent='当前 '+memText(s)+'（每 5 秒刷新）';
+const tloc=(s.tunnel_locations&&s.tunnel_locations.length)?' · 节点 '+s.tunnel_locations.join('/'):'';
+document.getElementById('sub').textContent='运行 '+s.uptime+' · '+memText(s)+' · '+(s.tunnel_up?'隧道已注册'+tloc:(s.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册'));
+document.getElementById('nodes').innerHTML=s.node_names.length?s.node_names.map(n=>'<div class="row"><span>'+esc(n)+'</span><span class="badge on">已公布</span></div>').join(''):'<div class="row"><span>暂无可公布节点（等公网地址/隧道注册）</span></div>';
+document.getElementById('thost').textContent=s.tunnel_host||'未注册';
+document.getElementById('warn').textContent=(s.warnings||[]).join(' ');
+document.getElementById('log').textContent=(s.logs||[]).join('\n');renderMonitor(s)}catch(e){}}
 let hist=[];function fmtRate(b){if(!b)return '0';if(b<1024)return b+' B/s';if(b<1048576)return (b/1024).toFixed(1)+' KB/s';return (b/1048576).toFixed(2)+' MB/s'}
 function fmtFileSize(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';if(b<1073741824)return (b/1048576).toFixed(2)+' MB';return (b/1073741824).toFixed(2)+' GB'}
 function fmtSize(b){if(!b)return '-';if(b<1073741824)return (b/1048576).toFixed(0)+' MB';return (b/1073741824).toFixed(1)+' GB'}
@@ -5340,20 +5589,22 @@ async function loadFiles(p){try{const r=await fetch(location.pathname+'/api/'+'f
 if(j.error){msg(j.error);return}if(!j.dir){curFile=j.path;document.getElementById('editor').style.display='block';
 document.getElementById('edName').textContent=j.path;document.getElementById('edText').value=j.content;return}
 curDir=j.path;curItems=j.items||[];document.getElementById('crumb').textContent='/'+curDir;
-let h='';if(curDir)h+='<div class="frow" onclick="loadFiles(\''+esc(j.parent).replace(/'/g,"\\'")+'\')"><span>↩ 上级</span></div>';
-h+=j.items.map(function(it){const full=(curDir?curDir+'/':'')+it.name;const q=esc(full).replace(/'/g,"\\'");
-return '<div class="frow" onclick="loadFiles(\''+q+'\')"><span class="fname">'+(it.dir?'▸ ':'')+esc(it.name)+'</span><small class="fmeta"><span>'+(it.dir?'目录':fmtFileSize(it.size))+'</span><a class="fdel" href="#" onclick="event.stopPropagation();delFile(\''+q+'\');return false">删</a></small></div>'}).join('');
+let h='';if(curDir)h+='<div class="frow" onclick="loadFiles(decodeURIComponent(\''+encodeURIComponent(j.parent)+'\'))"><span>↩ 上级</span></div>';
+h+=j.items.map(function(it){const full=(curDir?curDir+'/':'')+it.name;const q=encodeURIComponent(full);
+return '<div class="frow" onclick="loadFiles(decodeURIComponent(\''+q+'\'))"><span class="fname">'+(it.dir?'▸ ':'')+esc(it.name)+'</span><small class="fmeta"><span>'+(it.dir?'目录':fmtFileSize(it.size))+'</span><a class="fdel" href="#" onclick="event.stopPropagation();delFile(decodeURIComponent(\''+q+'\'));return false">删</a></small></div>'}).join('');
 document.getElementById('flist').innerHTML=h||'<div class="hint">空目录</div>'}catch(e){msg('文件列表获取失败')}}
 function closeEditor(){document.getElementById('editor').style.display='none';curFile=''}
 async function fileOp(op,path,content){const r=await fetch(location.pathname+'/api/'+'fi'+'le',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:op,path:path,content:content||''})});return await r.json()}
 async function saveFile(){if(!curFile)return;const j=await fileOp('save',curFile,document.getElementById('edText').value);msg(j.error||j.ok);if(!j.error)loadFiles(curDir)}
-async function newFile(){const n=prompt('新文件名');if(!n)return;const p=(curDir?curDir+'/':'')+n;const j=await fileOp('save',p,'');msg(j.error||j.ok);if(!j.error){loadFiles(curDir);loadFiles(p)}}
+async function newFile(){const n=prompt('新文件名');if(!n)return;if(curItems.some(it=>it.name===n)&&!confirm(n+' 已存在，覆盖会清空原内容，继续？'))return;const p=(curDir?curDir+'/':'')+n;const j=await fileOp('save',p,'');msg(j.error||j.ok);if(!j.error){loadFiles(curDir);loadFiles(p)}}
 async function newDir(){const n=prompt('新目录名');if(!n)return;const j=await fileOp('mkdir',(curDir?curDir+'/':'')+n);msg(j.error||j.ok);if(!j.error)loadFiles(curDir)}
 async function delFile(p){if(!confirm('删除 '+p+' ？'))return;const j=await fileOp('delete',p);msg(j.error||j.ok);if(!j.error){closeEditor();loadFiles(curDir)}}
 function uploadFiles(inp){const files=[...inp.files];inp.value='';if(!files.length)return;
 if(files.length>20){msg('一次最多 20 个文件');return}
 let total=0;for(const f of files)total+=f.size;
 if(total>64*1024*1024){msg('合计超过 64MB，分批上传');return}
+const seen={},dups=[];for(const f of files){if(seen[f.name])dups.push(f.name);seen[f.name]=1}
+if(dups.length&&!confirm('同批有重名文件，后者会覆盖前者：\n'+dups.join('\n')))return;
 const exist=files.filter(f=>curItems.some(it=>it.name===f.name)).map(f=>f.name);
 if(exist.length&&!confirm('以下文件已存在，将覆盖：\n'+exist.join('\n')))return;
 const fd=new FormData();for(const f of files)fd.append('file',f);
@@ -5361,14 +5612,14 @@ const info=document.getElementById('upInfo');info.textContent='上传中 0%';
 const xhr=new XMLHttpRequest();
 xhr.open('POST',location.pathname+'/api/'+'fi'+'le?op=upload&dir='+encodeURIComponent(curDir));
 xhr.upload.onprogress=function(e){if(e.lengthComputable)info.textContent='上传中 '+Math.round(e.loaded*100/e.total)+'%'};
-xhr.onload=function(){info.textContent='';try{const j=JSON.parse(xhr.responseText);msg(j.error||j.ok);if(!j.error)loadFiles(curDir)}catch(e){msg('上传失败')}};
+xhr.onload=function(){info.textContent='';try{const j=JSON.parse(xhr.responseText);msg(j.error||j.ok);loadFiles(curDir)}catch(e){msg('上传失败')}};
 xhr.onerror=function(){info.textContent='';msg('上传失败（网络）')};
 xhr.send(fd)}
 let termCwd='',termHist=[],termIdx=0;
 async function runTerm(){const inp=document.getElementById('termIn');const cmd=inp.value.trim();if(!cmd)return;
 termHist.push(cmd);termIdx=termHist.length;inp.value='';const out=document.getElementById('termOut');
 out.textContent+='\n$ '+cmd+'\n';out.scrollTop=out.scrollHeight;
-try{const r=await fetch(location.pathname+'/api/'+'te'+'rm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd,cwd:termCwd}),signal:AbortSignal.timeout(30000)});
+try{const r=await fetch(location.pathname+'/api/'+'te'+'rm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd,cwd:termCwd}),signal:tSignal(30000)});
 const j=await r.json();if(j.error){out.textContent+=j.error+'\n'}else{termCwd=j.cwd||termCwd;
 out.textContent+=(j.out?j.out+'\n':'')+(j.rc?'[退出码 '+j.rc+']\n':'');
 document.getElementById('termCwd').textContent='当前目录 '+termCwd}}catch(e){out.textContent+='请求失败\n'}
@@ -5384,18 +5635,20 @@ const last=j.last&&j.last[t.id];return '<div class="row"><span>'+esc(t.name)+' <
 '</span><span><button class="mini" onclick="cronOp(\'toggle\',\''+t.id+'\')">'+(t.on?'开':'关')+'</button> '+
 '<button class="mini" onclick="cronOp(\'run\',\''+t.id+'\')">执行</button> '+
 '<button class="mini" onclick="cronOp(\'delete\',\''+t.id+'\')">删</button></span></div>'}).join(''):'<div class="hint">暂无任务</div>'}catch(e){msg('任务获取失败')}}
-async function cronOp(op,id){const r=await fetch(location.pathname+'/api/'+'cr'+'on',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:op,id:id})});
-const j=await r.json();msg(j.error||j.ok);setTimeout(loadCron,op==='run'?3000:300)}
-async function addCron(){const body={op:'add',name:document.getElementById('cronName').value,expr:document.getElementById('cronExpr').value,cmd:document.getElementById('cronCmd').value};
+async function cronOp(op,id){try{const r=await fetch(location.pathname+'/api/'+'cr'+'on',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:op,id:id})});
+const j=await r.json();msg(j.error||j.ok);setTimeout(loadCron,op==='run'?3000:300)}catch(e){msg('任务操作失败')}}
+async function addCron(){try{const body={op:'add',name:document.getElementById('cronName').value,expr:document.getElementById('cronExpr').value,cmd:document.getElementById('cronCmd').value};
 const r=await fetch(location.pathname+'/api/'+'cr'+'on',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-const j=await r.json();msg(j.error||j.ok);if(!j.error)loadCron()}
+const j=await r.json();msg(j.error||j.ok);if(!j.error)loadCron()}catch(e){msg('添加任务失败')}}
 
-let bwRunning=false,bwTimer=null,bwPoll=false,bwRetry=0;
-async function bwApi(body){const r=await fetch(location.pathname+'/api/'+'bro'+'wser',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});return await r.json()}
+let bwRunning=false,bwTimer=null,bwPoll=false,bwRetry=0,bwShotBusy=false,bwModeDirty=false,bwScriptDirty=false;
+document.getElementById('bwMode').addEventListener('change',function(){bwModeDirty=true});
+document.getElementById('bwScript').addEventListener('input',function(){bwScriptDirty=true});
+async function bwApi(body){const r=await fetch(location.pathname+'/api/'+'bro'+'wser',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:tSignal(30000)});return await r.json()}
 function bwNote(t){document.getElementById('bwMsg').textContent=t||''}
 async function bwStatus(){try{const j=await bwApi({op:'status'});bwRetry=0;bwRunning=!!j.running;
-if(j.saved_mode)document.getElementById('bwMode').value=j.saved_mode;
-if(document.getElementById('bwScript').value===''&&j.script)document.getElementById('bwScript').value=j.script;
+if(j.saved_mode&&!bwModeDirty)document.getElementById('bwMode').value=j.saved_mode;
+if(!bwScriptDirty&&document.getElementById('bwScript').value===''&&j.script)document.getElementById('bwScript').value=j.script;
 document.getElementById('bwInfo').textContent=(j.running?'运行中（'+(j.mode==='headful'?'有头':'无头')+'）':'未启动')+' · 内存上限 '+(j.mem_limit_mb||'?')+'MB · 浏览器本体 '+(j.binary||'没找到，点一键下载')+(j.dl_installed_mb?' · 已下载占盘 '+j.dl_installed_mb+'MB':'')+(j.dl_busy?' · 处理中'+(j.dl_pct>0?' '+j.dl_pct+'%':''):'')+(j.dl_msg?' · '+j.dl_msg:'');
 if(j.dl_busy&&!bwPoll){bwPoll=true;setTimeout(function(){bwPoll=false;bwStatus()},2000)}
 if(bwRunning&&!bwTimer)bwTimer=setInterval(bwShot,900);if(!bwRunning&&bwTimer){clearInterval(bwTimer);bwTimer=null}
@@ -5403,15 +5656,15 @@ if(bwRunning)bwShot()}catch(e){bwNote('浏览器状态获取失败');if(bwRetry<
 async function bwInstall(){if(!confirm('从官方下载无头浏览器？下载约 132MB、占盘约 270MB，可一键删除。'))return;try{const j=await bwApi({op:'install'});bwNote(j.error||'开始下载，进度看上面状态行')}catch(e){bwNote('下载请求失败，看上面状态行')}bwStatus()}
 async function bwUninstall(){if(!confirm('删除已下载的浏览器本体（约 270MB）？浏览数据 cache-profile 不动。'))return;try{const j=await bwApi({op:'uninstall'});bwNote(j.error||'已删除')}catch(e){bwNote('删除请求失败，看上面状态行')}bwStatus()}
 async function bwStart(){try{const j=await bwApi({op:'start',mode:document.getElementById('bwMode').value,force:document.getElementById('bwForce').checked});bwNote(j.error||'启动中，进度看上面状态行')}catch(e){bwNote('启动请求失败，看上面状态行')}bwStatus()}
-async function bwOp(body){const j=await bwApi(body);bwNote(j.error||'');if(body.op==='stop')bwStatus();else if(bwRunning)setTimeout(bwShot,400)}
+async function bwOp(body){try{const j=await bwApi(body);bwNote(j.error||'');if(body.op==='stop')bwStatus();else if(bwRunning)setTimeout(bwShot,400)}catch(e){bwNote('浏览器操作失败')}}
 async function bwNav(){await bwOp({op:'nav',url:document.getElementById('bwUrl').value})}
-async function bwShot(){if(!document.getElementById('page-browser').classList.contains('on'))return;
+async function bwShot(){if(bwShotBusy||!document.getElementById('page-browser').classList.contains('on'))return;bwShotBusy=true;
 try{const j=await bwApi({op:'shot'});if(j.img){document.getElementById('bwImg').src='data:image/jpeg;base64,'+j.img;
-if(j.url&&document.activeElement!==document.getElementById('bwUrl'))document.getElementById('bwUrl').value=j.url}}catch(e){}}
+if(j.url&&document.activeElement!==document.getElementById('bwUrl'))document.getElementById('bwUrl').value=j.url}}catch(e){}bwShotBusy=false}
 function bwClick(ev){const r=ev.target.getBoundingClientRect();bwOp({op:'click',x:(ev.clientX-r.left)/r.width,y:(ev.clientY-r.top)/r.height})}
 async function bwType(){const t=document.getElementById('bwText').value;await bwOp({op:'paste',text:t});document.getElementById('bwText').value=''}
-async function bwCopy(){const j=await bwApi({op:'copy'});if(j.text)copyText(j.text,'选中文字');else bwNote(j.error||'网页里没选中文字')}
-async function bwSaveScript(){const j=await bwApi({op:'script',script:document.getElementById('bwScript').value});bwNote(j.error||j.ok)}
+async function bwCopy(){try{const j=await bwApi({op:'copy'});if(j.text)copyText(j.text,'选中文字');else bwNote(j.error||'网页里没选中文字')}catch(e){bwNote('复制失败')}}
+async function bwSaveScript(){try{const j=await bwApi({op:'script',script:document.getElementById('bwScript').value});bwNote(j.error||j.ok);if(!j.error)bwScriptDirty=false}catch(e){bwNote('脚本保存失败')}}
 async function bwWipe(){if(!confirm('清除浏览器数据（登录状态全没）？'))return;try{const j=await bwApi({op:'wipe'});bwNote(j.error||j.ok)}catch(e){bwNote('清除请求失败，看上面状态行')}bwStatus()}
 document.getElementById('bwUrl').addEventListener('keydown',function(e){if(e.key==='Enter')bwNav()});
 document.getElementById('bwText').addEventListener('keydown',function(e){if(e.key==='Enter')bwType()});
@@ -5466,7 +5719,7 @@ func (e *engine) consoleState() map[string]any {
 		"argo_auth": "", "node_host": saved.NodeHost, "node_port": saved.NodePort,
 		"preferred": saved.Preferred, "sub_path": saved.SubPath,
 		"bot_token": "", "chat_id": saved.ChatID, "prefix": saved.Prefix,
-		"console_pass": "", "hy2_up": saved.HY2Up, "hy2_down": saved.HY2Down, "hy2_obfs": saved.HY2Obfs,
+		"console_pass": "", "hy2_up": saved.HY2Up, "hy2_down": saved.HY2Down, "hy2_obfs": "",
 		"sni": saved.SNI, "fp": saved.FP, "dns": saved.DNS, "max_conn": saved.MaxConn,
 		"tunnel_enable": boolStr(saved.TunnelEnable), "tg_enable": boolStr(saved.TGEnable),
 		"early_data":      boolStr(saved.EarlyData),
@@ -5507,8 +5760,9 @@ func (e *engine) consoleState() map[string]any {
 	if fixedDegraded {
 		warnings = append(warnings, "固定隧道上次未注册成功，已降级为临时隧道；改固定域名/密钥/协议后保存会自动重试固定。")
 	}
-	if e.memNote != "" {
-		warnings = append(warnings, e.memNote)
+	memLimitMB, memSoftMB, memGC, memMode, memSource, memNote := e.memSnapshot()
+	if memNote != "" {
+		warnings = append(warnings, memNote)
 	}
 	e.mu.Lock()
 	tgErr, applySeq, applyStatus, applyMsg := e.tgLastError, e.applySeq, e.applyStatus, e.applyMsg
@@ -5547,13 +5801,13 @@ func (e *engine) consoleState() map[string]any {
 	return map[string]any{
 		"uptime": fmt.Sprintf("%d 小时 %d 分", int(uptime.Hours()), int(uptime.Minutes())%60),
 		"mem_mb": rss, "mem_rss_mb": rss,
-		"mem_limit_mb": e.memLimitMB, "mem_soft_mb": e.memSoftMB,
-		"mem_gc": e.memGC, "mem_mode": e.memMode,
+		"mem_limit_mb": memLimitMB, "mem_soft_mb": memSoftMB,
+		"mem_gc": memGC, "mem_mode": memMode,
 		"mem_mode_label": map[string]string{"auto": "自动", "eco": "省电",
-			"balanced": "均衡", "full": "全速"}[e.memMode],
-		"mem_source": e.memSource,
+			"balanced": "均衡", "full": "全速"}[memMode],
+		"mem_source": memSource,
 		"mem_source_label": map[string]string{"cgroup": "系统探测", "panel": "面板上报",
-			"meminfo": "系统总量", "manual": "手动设置", "fallback": "保守假设"}[e.memSource],
+			"meminfo": "系统总量", "manual": "手动设置", "fallback": "保守假设"}[memSource],
 		"tunnel_up": snap.tunnelUp, "tunnel_registered": snap.tunnelRegistered, "tunnel_host": snap.tunnelHost,
 		"apply_seq": applySeq, "apply_status": applyStatus, "apply_msg": applyMsg,
 		"tunnel_locations": e.tunnelLocationsList(),
@@ -5869,7 +6123,7 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 			e.spawnRetry("egress", func() { e.resolveEgress(gen) })
 		}
 	}
-	if n, err := strconv.Atoi(next.NodePort); err == nil && n > 0 {
+	if n, err := strconv.Atoi(next.NodePort); err == nil && n >= 1 && n <= 65535 {
 		e.mu.Lock()
 		e.publishPort = n
 		e.mu.Unlock()
@@ -5900,9 +6154,16 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 			// memory) would silently lose it. The later
 			// apply runs after this one (seq order) and
 			// settles host/port from its own values.
+			savedTxMu.Lock()
 			e.mu.Lock()
-			stillCurrent := e.applySeq == seq && e.saved == next
+			stillCurrent := e.applySeq == seq
 			if stillCurrent {
+				// Preserve non-core fields written since the
+				// save (cron/script/browser mode) instead of
+				// letting them veto the rollback.
+				old.CronJobs = e.saved.CronJobs
+				old.BrowserScript = e.saved.BrowserScript
+				old.BrowserMode = e.saved.BrowserMode
 				e.saved = old
 				e.nodeHost, e.hostSource, e.publishPort = prevNodeHost, prevHostSource, prevPublishPort
 				e.hostGen++
@@ -5916,6 +6177,7 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 					logf("%s: settings rollback could not be saved", currentLogPrefix())
 				}
 			}
+			savedTxMu.Unlock()
 			if err := e.rebuildCore(); err != nil {
 				logf("%s: settings rollback rebuild failed", currentLogPrefix())
 			}
