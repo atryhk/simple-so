@@ -1120,3 +1120,33 @@ func TestConsoleUpload(t *testing.T) {
 		}
 	}
 }
+
+// 1948 regression: status claimed running while shot said not
+// started after the browser died mute. One running verdict,
+// stderr tail kept, orphan profile match exact.
+func TestBrowserRunningVerdict1948(t *testing.T) {
+	var m browserMgr
+	if m.runningLocked() {
+		t.Fatal("no cdp must not be running")
+	}
+	c := &cdpClient{done: make(chan struct{})}
+	m.cdp = c
+	if !m.runningLocked() {
+		t.Fatal("live cdp must be running")
+	}
+	close(c.done)
+	if m.runningLocked() {
+		t.Fatal("closed cdp must not be running")
+	}
+	tb := &tailBuffer{}
+	_, _ = tb.Write([]byte("noise\nFATAL:gpu process crashed\n"))
+	if tb.tail() != "FATAL:gpu process crashed" {
+		t.Fatalf("tail=%q", tb.tail())
+	}
+	if !browserCmdlineMatch("chrome --user-data-dir=/home/container/cache-profile about:blank", "/home/container/cache-profile") {
+		t.Fatal("orphan match")
+	}
+	if browserCmdlineMatch("chrome --user-data-dir=/other", "/home/container/cache-profile") {
+		t.Fatal("orphan false match")
+	}
+}

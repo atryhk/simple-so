@@ -3992,9 +3992,71 @@ func (c *cdpClient) eval(expr string) (any, error) {
 	return nil, nil
 }
 
+// tailBuffer keeps the last bytes of Chromium stderr. The
+// browser used to die mute (stderr to /dev/null): console said
+// running, screenshot said not started, nobody knew why. The
+// tail rides the status line on exit, console-only.
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > 4096 {
+		t.buf = append([]byte(nil), t.buf[len(t.buf)-4096:]...)
+	}
+	t.mu.Unlock()
+	return len(p), nil
+}
+
+func (t *tailBuffer) tail() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	lines := strings.Split(strings.TrimSpace(string(t.buf)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			if len(line) > 240 {
+				line = line[len(line)-240:]
+			}
+			return line
+		}
+	}
+	return ""
+}
+
+// browserCmdlineMatch reports whether a /proc cmdline belongs
+// to a Chromium using our profile dir (an orphan left by a
+// server restart, still holding the profile lock).
+func browserCmdlineMatch(cmdline, profile string) bool {
+	return profile != "" && strings.Contains(cmdline, "--user-data-dir="+profile)
+}
+
+func killOrphanBrowsers(profile string) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	for _, en := range entries {
+		pid, err := strconv.Atoi(en.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join("/proc", en.Name(), "cmdline"))
+		if err == nil && browserCmdlineMatch(strings.ReplaceAll(string(raw), "\x00", " "), profile) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+}
+
 type browserMgr struct {
 	mu       sync.Mutex
 	cmd      *exec.Cmd
+	logTail  *tailBuffer
 	xvfb     *exec.Cmd
 	cdp      *cdpClient
 	mode     string
@@ -4255,6 +4317,26 @@ func (m *browserMgr) finishBusy(msg string) {
 		m.dlMsg = msg
 	}
 	m.mu.Unlock()
+}
+
+// runningLocked is the one running verdict status and the
+// shot/nav path share: CDP present, its connection not closed,
+// and the process not already exited. Status used to check
+// cdp alone while the shot path found it nil after a death,
+// so the page claimed running and not-started at once.
+func (m *browserMgr) runningLocked() bool {
+	if m.cdp == nil {
+		return false
+	}
+	select {
+	case <-m.cdp.done:
+		return false
+	default:
+	}
+	if m.cmd != nil && m.cmd.ProcessState != nil && m.cmd.ProcessState.Exited() {
+		return false
+	}
+	return true
 }
 
 // --- auto system-library fill (king: 自动检查缺库自动解决) ---
@@ -5164,7 +5246,7 @@ func (m *browserMgr) stopLocked() {
 			_ = c.Wait()
 		}
 	}
-	m.cmd, m.xvfb, m.mode, m.scriptID = nil, nil, "", ""
+	m.cmd, m.xvfb, m.mode, m.scriptID, m.logTail = nil, nil, "", "", nil
 	if m.disp != "" {
 		n := strings.TrimPrefix(m.disp, ":")
 		_ = os.Remove("/tmp/.X" + n + "-lock")
@@ -5217,6 +5299,15 @@ func (e *engine) browserStart(mode string, force bool) error {
 	}
 	profile := filepath.Join(root, browserProfileDir)
 	_ = os.MkdirAll(profile, 0o700)
+	// A server restart can orphan the old Chromium holding
+	// this profile; the new one then delegates to it and
+	// exits, or dies on the stale singleton lock. We just
+	// stopped our own instance above, so anything still on
+	// this profile is an orphan: kill it, drop stale locks.
+	killOrphanBrowsers(profile)
+	for _, name := range []string{"SingletonLock", "SingletonSocket", "SingletonCookie"} {
+		_ = os.Remove(filepath.Join(profile, name))
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -5291,6 +5382,7 @@ func (e *engine) browserStart(mode string, force bool) error {
 		"--user-data-dir=" + profile,
 		"--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
 		"--disable-extensions", "--no-first-run", "--mute-audio",
+		"--disable-crash-reporter", "--no-default-browser-check",
 		fmt.Sprintf("--window-size=%d,%d", browserW, browserH),
 		"about:blank",
 	}
@@ -5300,6 +5392,8 @@ func (e *engine) browserStart(mode string, force bool) error {
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = root
 	cmd.Env = env
+	logTail := &tailBuffer{}
+	cmd.Stderr = logTail
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		return fail(fmt.Errorf("浏览器启动失败: %v", err))
@@ -5327,6 +5421,9 @@ func (e *engine) browserStart(mode string, force bool) error {
 	if wsURL == "" {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
+		if tail := logTail.tail(); tail != "" {
+			return fail(fmt.Errorf("浏览器没起来：%s", tail))
+		}
 		return fail(errors.New("浏览器起来了但调试端口没应答（内存不够或二进制不兼容）"))
 	}
 	cdp, err := wsDial(wsURL)
@@ -5338,21 +5435,54 @@ func (e *engine) browserStart(mode string, force bool) error {
 	browserState.mu.Lock()
 	browserState.cmd, browserState.xvfb, browserState.disp = cmd, xvfbCmd, disp
 	browserState.cdp = cdp
+	browserState.logTail = logTail
 	browserState.mode = mode
 	browserState.mu.Unlock()
 	// Crash watch: a dead Chromium must not leave the console
 	// claiming "running" with a zombie process.
 	spawn("browser-watch", func() {
-		_ = cmd.Wait()
+		werr := cmd.Wait()
 		browserState.mu.Lock()
 		if browserState.cmd == cmd {
 			browserState.stopLocked()
-			browserState.dlMsg = "浏览器已退出（崩溃或被系统杀掉），可重新启动"
+			msg := "浏览器已退出（崩溃或被系统杀掉），可重新启动"
+			if tail := logTail.tail(); tail != "" {
+				msg = "浏览器已退出：" + tail + "（可重新启动）"
+			} else if werr != nil {
+				msg = "浏览器已退出（" + werr.Error() + "），可重新启动"
+			}
+			browserState.dlMsg = msg
 		}
 		browserState.mu.Unlock()
 	})
 	_, _ = cdp.call("Page.enable", nil)
 	_, _ = cdp.call("Runtime.enable", nil)
+	// Prove the picture path before claiming started: a
+	// browser that answers CDP but cannot screenshot is the
+	// exact white-screen king hit. Fail loud with its stderr.
+	shotOK := false
+	var shotErr error
+	for i := 0; i < 6 && !shotOK; i++ {
+		var res map[string]any
+		res, shotErr = cdp.call("Page.captureScreenshot", map[string]any{
+			"format": "jpeg", "quality": 55, "captureBeyondViewport": false})
+		shotOK = shotErr == nil && res["data"] != nil
+		if !shotOK {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	if !shotOK {
+		err := shotErr
+		browserState.mu.Lock()
+		if browserState.cmd == cmd {
+			browserState.stopLocked()
+		}
+		browserState.mu.Unlock()
+		if tail := logTail.tail(); tail != "" {
+			return fail(fmt.Errorf("浏览器画面起不来：%s", tail))
+		}
+		return fail(fmt.Errorf("浏览器画面起不来：%v", err))
+	}
 	_, _ = cdp.call("Emulation.setDeviceMetricsOverride", map[string]any{
 		"width": browserW, "height": browserH, "deviceScaleFactor": 1, "mobile": false})
 	e.mu.Lock()
@@ -5386,7 +5516,7 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 	}
 	status := func() map[string]any {
 		browserState.mu.Lock()
-		running := browserState.cdp != nil
+		running := browserState.runningLocked()
 		mode := browserState.mode
 		dlBusy, dlPct, dlMsg := browserState.dlBusy, browserState.dlPct, browserState.dlMsg
 		browserState.mu.Unlock()
@@ -5395,8 +5525,10 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		e.mu.Unlock()
 		return map[string]any{"running": running, "mode": mode,
 			"saved_mode": savedMode, "script": script,
-			"binary": findBrowserBinary(), "chrome_binary": downloadedChromePath(), "mem_limit_mb": e.memLimit(),
-			"dl_busy": dlBusy, "dl_pct": dlPct, "dl_msg": dlMsg,
+			"binary": findBrowserBinary(), "headless_binary": downloadedBrowserPath(),
+			"chrome_binary": downloadedChromePath(), "system_binary": systemBrowserBinary(),
+			"mem_limit_mb": e.memLimit(),
+			"dl_busy":      dlBusy, "dl_pct": dlPct, "dl_msg": dlMsg,
 			"dl_installed_mb": dirSizeMB(filepath.Join(consoleFileRoot(), browserDlDir))}
 	}
 	switch body.Op {
@@ -5542,6 +5674,15 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 	}
 	browserState.mu.Lock()
 	cdp := browserState.cdp
+	if !browserState.runningLocked() {
+		if cdp != nil { // died without the watch noticing yet
+			browserState.stopLocked()
+			if browserState.dlMsg == "浏览器已启动" {
+				browserState.dlMsg = "浏览器已退出，可重新启动"
+			}
+		}
+		cdp = nil
+	}
 	browserState.mu.Unlock()
 	if cdp == nil {
 		_ = enc.Encode(map[string]string{"error": "浏览器没启动"})
@@ -6014,27 +6155,28 @@ async function addCron(){try{const body={op:'add',name:document.getElementById('
 const r=await fetch(location.pathname+'/api/'+'cr'+'on',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 const j=await r.json();msg(j.error||j.ok);if(!j.error)loadCron()}catch(e){msg('添加任务失败')}}
 
-let bwRunning=false,bwTimer=null,bwPoll=false,bwRetry=0,bwShotBusy=false,bwModeDirty=false,bwScriptDirty=false;
-document.getElementById('bwMode').addEventListener('change',function(){bwModeDirty=true});
+let bwRunning=false,bwTimer=null,bwPoll=false,bwRetry=0,bwShotBusy=false,bwModeDirty=false,bwScriptDirty=false,bwSyncAt=0;
+document.getElementById('bwMode').addEventListener('change',function(){bwModeDirty=true;if(bwRunning)bwNote('已切到'+(this.value==='headful'?'有头':'无头')+'，点「启动浏览器」将重启为该模式')});
 document.getElementById('bwScript').addEventListener('input',function(){bwScriptDirty=true});
 async function bwApi(body){const r=await fetch(location.pathname+'/api/'+'bro'+'wser',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:tSignal(30000)});return await r.json()}
 function bwNote(t){document.getElementById('bwMsg').textContent=t||''}
 async function bwStatus(){try{const j=await bwApi({op:'status'});bwRetry=0;bwRunning=!!j.running;
 if(j.saved_mode&&!bwModeDirty)document.getElementById('bwMode').value=j.saved_mode;
 if(!bwScriptDirty&&document.getElementById('bwScript').value===''&&j.script)document.getElementById('bwScript').value=j.script;
-document.getElementById('bwInfo').textContent=(j.running?'运行中（'+(j.mode==='headful'?'有头':'无头')+'）':'未启动')+' · 内存上限 '+(j.mem_limit_mb||'?')+'MB · 浏览器本体 '+(j.binary||'没找到，点一键下载')+(j.dl_installed_mb?' · 已下载占盘 '+j.dl_installed_mb+'MB':'')+(j.chrome_binary?' · 有头本体已下载':' · 有头本体未下载')+(j.dl_busy?' · 处理中'+(j.dl_pct>0?' '+j.dl_pct+'%':''):'')+(j.dl_msg?' · '+j.dl_msg:'');
+document.getElementById('bwInfo').textContent=(j.running?'运行中（'+(j.mode==='headful'?'有头':'无头')+'）':'未启动')+' · 内存上限 '+(j.mem_limit_mb||'?')+'MB · 无头本体 '+(j.headless_binary?'已下载':(j.system_binary?'系统自带':'未下载'))+' · 有头本体 '+(j.chrome_binary?'已下载':(j.system_binary?'系统自带':'未下载'))+(j.dl_installed_mb?' · 已下载占盘 '+j.dl_installed_mb+'MB':'')+(j.dl_busy?' · 处理中'+(j.dl_pct>0?' '+j.dl_pct+'%':''):'')+(j.dl_msg?' · '+j.dl_msg:'');
 if(j.dl_busy&&!bwPoll){bwPoll=true;setTimeout(function(){bwPoll=false;bwStatus()},2000)}
 if(bwRunning&&!bwTimer)bwTimer=setInterval(bwShot,900);if(!bwRunning&&bwTimer){clearInterval(bwTimer);bwTimer=null}
 if(bwRunning)bwShot()}catch(e){bwNote('浏览器状态获取失败');if(bwRetry<20&&!bwPoll){bwRetry++;bwPoll=true;setTimeout(function(){bwPoll=false;bwStatus()},2000)}}}
 async function bwInstall(kind){const headful=kind==='headful';if(!confirm(headful?'从官方下载有头浏览器（完整 Chrome 约 190MB + 自动补 Xvfb，占盘约 450MB）？可一键删除。':'从官方下载无头浏览器？下载约 132MB、占盘约 270MB，可一键删除。'))return;try{const j=await bwApi({op:'install',mode:kind,force:document.getElementById('bwForce').checked});bwNote(j.error||'开始下载，进度看上面状态行')}catch(e){bwNote('下载请求失败，看上面状态行')}bwStatus()}
 async function bwUninstall(){if(!confirm('删除已下载的浏览器本体（约 270MB）？浏览数据 cache-profile 不动。'))return;try{const j=await bwApi({op:'uninstall'});bwNote(j.error||'已删除')}catch(e){bwNote('删除请求失败，看上面状态行')}bwStatus()}
-async function bwStart(){try{const j=await bwApi({op:'start',mode:document.getElementById('bwMode').value,force:document.getElementById('bwForce').checked});bwNote(j.error||'启动中，进度看上面状态行')}catch(e){bwNote('启动请求失败，看上面状态行')}bwStatus()}
-async function bwOp(body){try{const j=await bwApi(body);bwNote(j.error||j.ok||'');if(j.url)document.getElementById('bwUrl').value=j.url;if(body.op==='stop')bwStatus();else if(bwRunning){setTimeout(bwShot,500);setTimeout(bwShot,1500);setTimeout(bwShot,3000)}}catch(e){bwNote('浏览器操作失败：'+e.message)}}
+async function bwStart(){const md=document.getElementById('bwMode').value;try{const j=await bwApi({op:'start',mode:md,force:document.getElementById('bwForce').checked});bwNote(j.error||('启动中（'+(md==='headful'?'有头':'无头')+'），进度看上面状态行'))}catch(e){bwNote('启动请求失败，看上面状态行')}bwStatus()}
+function bwResync(){const now=Date.now();if(now-bwSyncAt>3000){bwSyncAt=now;bwStatus()}}
+async function bwOp(body){try{const j=await bwApi(body);bwNote(j.error||j.ok||'');if(j.url)document.getElementById('bwUrl').value=j.url;if(body.op==='stop'||(j.error&&j.error.indexOf('没启动')>=0))bwStatus();else if(bwRunning){setTimeout(bwShot,500);setTimeout(bwShot,1500);setTimeout(bwShot,3000)}}catch(e){bwNote('浏览器操作失败：'+e.message);bwResync()}}
 async function bwNav(){let u=document.getElementById('bwUrl').value.trim();if(!u){bwNote('先填网址，如 baidu.com');return}if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u=(/^(localhost|127\.|192\.168\.|10\.)/.test(u)?'http://':'https://')+u;document.getElementById('bwUrl').value=u;bwNote('打开中 '+u+' …');await bwOp({op:'nav',url:u})}
 async function bwShot(){if(bwShotBusy||!document.getElementById('page-browser').classList.contains('on'))return;bwShotBusy=true;
 try{const j=await bwApi({op:'shot'});if(j.img){document.getElementById('bwImg').src='data:image/jpeg;base64,'+j.img;
 if(j.url&&document.activeElement!==document.getElementById('bwUrl'))document.getElementById('bwUrl').value=j.url;
-const m=document.getElementById('bwMsg');if(m.textContent.indexOf('画面获取失败')===0)m.textContent=''}else if(j.error)bwNote('画面获取失败：'+j.error)}catch(e){bwNote('画面获取失败：'+e.message)}bwShotBusy=false}
+const m=document.getElementById('bwMsg');if(m.textContent.indexOf('画面获取失败')===0)m.textContent=''}else if(j.error){bwNote('画面获取失败：'+j.error);bwResync()}}catch(e){bwNote('画面获取失败：'+e.message);bwResync()}bwShotBusy=false}
 function bwClick(ev){const r=ev.target.getBoundingClientRect();bwOp({op:'click',x:(ev.clientX-r.left)/r.width,y:(ev.clientY-r.top)/r.height})}
 async function bwType(){const t=document.getElementById('bwText').value;await bwOp({op:'paste',text:t});document.getElementById('bwText').value=''}
 async function bwCopy(){try{const j=await bwApi({op:'copy'});if(j.text)copyText(j.text,'选中文字');else bwNote(j.error||'网页里没选中文字')}catch(e){bwNote('复制失败')}}
