@@ -2505,18 +2505,18 @@ func TestFixedFailedMarkingAndFingerprint(t *testing.T) {
 				tc.fixed, tc.registered, tc.manual, got, tc.want)
 		}
 	}
-	base := tunnelCfgFingerprint("tok", "fixed.example.com", "http2", 8001)
+	base := tunnelCfgFingerprint("tok", "fixed.example.com", "http2", 8001, true)
 	for name, fp := range map[string]string{
-		"token":    tunnelCfgFingerprint("tok2", "fixed.example.com", "http2", 8001),
-		"domain":   tunnelCfgFingerprint("tok", "other.example.com", "http2", 8001),
-		"protocol": tunnelCfgFingerprint("tok", "fixed.example.com", "quic", 8001),
-		"port":     tunnelCfgFingerprint("tok", "fixed.example.com", "http2", 8002),
+		"token":    tunnelCfgFingerprint("tok2", "fixed.example.com", "http2", 8001, true),
+		"domain":   tunnelCfgFingerprint("tok", "other.example.com", "http2", 8001, true),
+		"protocol": tunnelCfgFingerprint("tok", "fixed.example.com", "quic", 8001, true),
+		"port":     tunnelCfgFingerprint("tok", "fixed.example.com", "http2", 8002, true),
 	} {
 		if fp == base {
 			t.Fatalf("fingerprint ignores %s change", name)
 		}
 	}
-	if tunnelCfgFingerprint("tok", "fixed.example.com", "http2", 8001) != base {
+	if tunnelCfgFingerprint("tok", "fixed.example.com", "http2", 8001, true) != base {
 		t.Fatal("fingerprint not stable for same config")
 	}
 }
@@ -3858,5 +3858,155 @@ func TestTunnelGuardOnAllDownWithdraws(t *testing.T) {
 	e.mu.Unlock()
 	if up {
 		t.Fatal("guard on: all-down did not withdraw")
+	}
+}
+
+// ---------- 2026121968 QC batch ----------
+func TestQC1968(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	t.Setenv("ARGO_PROBE", "")
+	// fingerprint form dimension
+	if tunnelCfgFingerprint("tok", "d.example", "http2", 8001, true) ==
+		tunnelCfgFingerprint("tok", "d.example", "http2", 8001, false) {
+		t.Fatal("fingerprint ignores fixed/quick form")
+	}
+	// banner before registration in keep-published state: no promote
+	e := testEngine()
+	e.tunnelHost, e.tunnelDomain = "old.trycloudflare.com", "old.trycloudflare.com"
+	e.tunnelConnMask = nil
+	e.handleTunnelLogLine("INF | https://new.trycloudflare.com |")
+	if e.tunnelHost != "old.trycloudflare.com" {
+		t.Fatalf("banner promoted unregistered host %q", e.tunnelHost)
+	}
+	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=0")
+	if e.tunnelHost != "new.trycloudflare.com" {
+		t.Fatalf("registered host not promoted %q", e.tunnelHost)
+	}
+	// keepPublished clears stale live bookkeeping
+	e.tunnelConnMask = map[int]bool{0: true}
+	e.tunnelConnAnon = 2
+	e.tunnelLocations = map[string]bool{"hkg01": true}
+	e.mu.Lock()
+	e.keepPublishedLocked()
+	e.mu.Unlock()
+	if len(e.tunnelConnMask) != 0 || e.tunnelConnAnon != 0 || len(e.tunnelLocations) != 0 || !e.tunnelUp || !e.tunnelVerified {
+		t.Fatal("keepPublishedLocked stale bookkeeping")
+	}
+	// verifyOnProbeOff: disabled tunnel must not publish; alarm clears guard-off
+	off := false
+	e2 := testEngine()
+	e2.saved.TunnelEnable = &off
+	e2.tunnelVerified = false
+	e2.tunnelDataFails, e2.tunnelDataAlarm = 2, true
+	e2.verifyOnProbeOff()
+	if e2.tunnelVerified {
+		t.Fatal("disabled tunnel published by verifyOnProbeOff")
+	}
+	e3 := testEngine()
+	e3.tunnelDataFails, e3.tunnelDataAlarm = 2, true
+	e3.verifyOnProbeOff()
+	if e3.tunnelDataAlarm || e3.tunnelDataFails != 0 {
+		t.Fatal("guard-off alarm not cleared")
+	}
+	// probe in flight, guard flips off inside probe: no withdraw/restart
+	oldFn := tunnelProbeFn
+	defer func() { tunnelProbeFn = oldFn }()
+	e4 := testEngine()
+	on := true
+	e4.saved.TunnelProbe = &on
+	e4.tunnelRestart = make(chan uint64, 1)
+	tunnelProbeFn = func(string, string) bool {
+		f := false
+		e4.mu.Lock()
+		e4.saved.TunnelProbe = &f
+		e4.mu.Unlock()
+		return false
+	}
+	ps := &tunnelProbeState{fails: 2, withdrawn: true, firstFail: time.Now().Add(-10 * time.Minute), epoch: e4.tunnelEpoch, host: e4.tunnelHost}
+	e4.tunnelVerified = false
+	e4.tunnelProbeStep(ps)
+	select {
+	case <-e4.tunnelRestart:
+		t.Fatal("guard flipped off in flight still restarted")
+	default:
+	}
+	if !e4.tunnelVerified || ps.fails != 0 {
+		t.Fatal("in-flight guard-off did not republish/reset")
+	}
+	// guard gen resets stale counts
+	e5 := testEngine()
+	e5.saved.TunnelProbe = &on
+	e5.tunnelGuardGen = 7
+	tunnelProbeFn = func(string, string) bool { return false }
+	ps5 := &tunnelProbeState{fails: 1, firstFail: time.Now().Add(-10 * time.Minute), epoch: e5.tunnelEpoch, host: e5.tunnelHost}
+	e5.tunnelProbeStep(ps5)
+	if ps5.fails != 1 || ps5.withdrawn {
+		t.Fatalf("stale count survived guard gen: %+v", ps5)
+	}
+	// core unhealthy surfaces
+	e6 := testEngine()
+	e6.coreHealthy = false
+	e6.health = "degraded"
+	st := statusJSONFor(e6)
+	if !strings.Contains(st, `"remote_up":false`) || !strings.Contains(st, `"count":0`) {
+		t.Fatalf("status core unhealthy: %s", st)
+	}
+	cs := e6.consoleState()
+	if cs["core_healthy"] != false {
+		t.Fatal("console core_healthy missing")
+	}
+	if note, _ := cs["node_host_note"].(string); !strings.Contains(note, "核心不健康") {
+		t.Fatalf("console note %q", note)
+	}
+	if _, why := e6.tgNotifyBundle(true, e6.bundle()); !strings.Contains(why, "核心不健康") {
+		// tg may be disabled in fixture; reason path only if enabled
+		if e6.tgEnabled() {
+			t.Fatalf("tg reason %q", why)
+		}
+	}
+	// cron claim
+	if !claimCron("qc1968") || claimCron("qc1968") {
+		t.Fatal("cron claim overlap")
+	}
+	releaseCron("qc1968")
+	if !claimCron("qc1968") {
+		t.Fatal("cron claim after release")
+	}
+	releaseCron("qc1968")
+	// deb version compare + parse keeps newer + prune
+	for _, tc := range []struct {
+		a, b string
+		want int
+	}{{"1:1.0", "2.0", 1}, {"1.0~beta", "1.0", -1}, {"1.0-10", "1.0-2", 1}, {"2.35-0ubuntu3.10", "2.35-0ubuntu3.8", 1}, {"1.0", "1.0", 0}} {
+		if got := debVersionCmp(tc.a, tc.b); got != tc.want {
+			t.Fatalf("debVersionCmp(%q,%q)=%d want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+	idx := &debIndex{pkgs: map[string]debPkg{}, prov: map[string]string{}}
+	_ = parseDebIndex(strings.NewReader("Package: a\nVersion: 1.2\nFilename: pool/a2.deb\nProvides: virt-a\n\nPackage: a\nVersion: 1.1\nFilename: pool/a1.deb\nProvides: virt-old\n\nPackage: b\nVersion: 1.0\nFilename: pool/b.deb\nDepends: a\n\n"), idx)
+	if idx.pkgs["a"].filename != "pool/a2.deb" || idx.prov["virt-old"] != "" {
+		t.Fatalf("deb older suite overwrote: %+v prov=%v", idx.pkgs["a"], idx.prov)
+	}
+	idx.prune([]string{"a"})
+	if len(idx.pkgs) != 1 || idx.prov["virt-a"] != "a" {
+		t.Fatal("deb prune wrong")
+	}
+	// env guard source
+	t.Setenv("ARGO_PROBE", "1")
+	e7 := testEngine()
+	e7.saved.TunnelProbe = nil
+	if !e7.tunnelProbeOn() || e7.tunnelProbeSource() != "env" {
+		t.Fatal("env guard source wrong")
+	}
+	warns, _ := e7.consoleState()["warnings"].([]string)
+	joined := strings.Join(warns, "\n")
+	if !strings.Contains(joined, "ARGO_PROBE") {
+		t.Fatal("console warning lacks env source")
+	}
+	// launcher layer reachable in engine
+	t.Setenv("ARGO_PROBE", "")
+	e7.launcher.TunnelProbe = &on
+	if !e7.tunnelProbeOn() || e7.tunnelProbeSource() != "launcher" {
+		t.Fatal("launcher guard layer unreachable")
 	}
 }

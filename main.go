@@ -105,7 +105,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121967"
+var buildVersion = "2026121968"
 
 // ---------- state ----------
 
@@ -1648,6 +1648,7 @@ type engine struct {
 	jsonConfigUsed bool
 	earlyData      bool // decided once at startup; node+inbound pair
 	tunnelRestarts int
+	tunnelGuardGen uint64 // bumped on guard on/off transition; stale probe counts reset
 	tunnelEpoch    uint64 // bumped per connector round and on every withdraw; late log lines from older rounds are dropped
 	lastProblemLog time.Time
 	healCount      int
@@ -5079,6 +5080,7 @@ type tunnelProbeState struct {
 	host       string
 	withdrawn  bool // nodes withdrawn at fails==2, awaiting recovery/restart
 	unverified int  // verify rounds started without ever succeeding
+	guardGen   uint64
 }
 
 func (ps *tunnelProbeState) reset() { *ps = tunnelProbeState{} }
@@ -5124,6 +5126,13 @@ func (e *engine) clearTunnelDataAlarm() {
 }
 
 func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
+	e.mu.Lock()
+	gen := e.tunnelGuardGen
+	e.mu.Unlock()
+	if ps.guardGen != gen {
+		ps.reset()
+		ps.guardGen = gen
+	}
 	if !e.tunnelEnabled() {
 		ps.reset()
 		return
@@ -5157,7 +5166,7 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 		// Publish gate still closed: run the verify
 		// sequence (single-flight via tunnelVerifyKey).
 		e.mu.Lock()
-		vh, ve, spawnVerify := e.maybeVerifyTunnelLocked(true)
+		vh, ve, spawnVerify := e.maybeVerifyTunnelLocked()
 		e.mu.Unlock()
 		if spawnVerify {
 			// A new verify round means the previous ones
@@ -5165,8 +5174,16 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 			// not stay that way forever.
 			if ps.unverified >= maxUnverifiedRounds {
 				e.mu.Lock()
-				e.tunnelVerifyKey = ""
+				stillOn := e.tunnelProbeOnLocked() && e.tunnelEnabledLocked() && e.tunnelGuardGen == gen
+				if stillOn {
+					e.tunnelVerifyKey = ""
+				}
 				e.mu.Unlock()
+				if !stillOn {
+					ps.reset()
+					ps.guardGen = gen
+					return
+				}
 				ps.reset()
 				e.noteTunnelDataDeath()
 				logf("site: remote connection unavailable, retrying")
@@ -5186,8 +5203,21 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 	// must not count against (or for) the new one.
 	e.mu.Lock()
 	current := epoch == e.tunnelEpoch && host == e.tunnelHost && e.tunnelUp
+	guardOff := !e.tunnelProbeOnLocked()
+	enabled := e.tunnelEnabledLocked()
+	sameGen := e.tunnelGuardGen == gen
 	e.mu.Unlock()
 	if !current {
+		return
+	}
+	if guardOff || !enabled || !sameGen {
+		// Guard switched while probe in flight: result
+		// must not withdraw/restart under new mode.
+		ps.reset()
+		ps.guardGen = gen
+		if guardOff && enabled {
+			e.verifyOnProbeOff()
+		}
 		return
 	}
 	if ok {
@@ -5348,6 +5378,9 @@ func (e *engine) verifyTunnel(host string, epoch uint64) {
 			case <-time.After(time.Duration(1<<uint(attempt-1)) * time.Second):
 			}
 		}
+		if !e.tunnelProbeOn() || !e.tunnelEnabled() {
+			return
+		}
 		e.mu.Lock()
 		current := epoch == e.tunnelEpoch && host == e.tunnelHost && e.tunnelUp
 		e.mu.Unlock()
@@ -5381,11 +5414,11 @@ func (e *engine) verifyTunnel(host string, epoch uint64) {
 // Caller holds e.mu; returns a verify job to spawn after
 // unlocking, or nil. Probe disabled by the owner publishes on
 // registration exactly as before.
-func (e *engine) maybeVerifyTunnelLocked(probeOn bool) (host string, epoch uint64, spawnVerify bool) {
+func (e *engine) maybeVerifyTunnelLocked() (host string, epoch uint64, spawnVerify bool) {
 	if !e.tunnelUp || e.tunnelHost == "" {
 		return "", 0, false
 	}
-	if !probeOn {
+	if !e.tunnelProbeOnLocked() {
 		e.tunnelVerified = true
 		return "", 0, false
 	}
@@ -5407,15 +5440,14 @@ func (e *engine) maybeVerifyTunnelLocked(probeOn bool) (host string, epoch uint6
 // fresh registration. No-op while the probe is on, the tunnel
 // is down, or it is already verified.
 func (e *engine) verifyOnProbeOff() {
-	if e.tunnelProbeOn() {
+	e.mu.Lock()
+	if e.tunnelProbeOnLocked() || !e.tunnelEnabledLocked() {
+		e.mu.Unlock()
 		return
 	}
-	e.mu.Lock()
-	// tunnelHost is only ever set by a registration (or kept
-	// across a guard-off round), so a known host means the
-	// tunnel registered: publish it even if strict mode had
-	// withdrawn it or every edge connection is currently
-	// down and the official connector is reconnecting.
+	// Guard off: fixed data-plane alarm episode is over;
+	// nodes publish on registration, warning must not linger.
+	e.tunnelDataFails, e.tunnelDataAlarm = 0, false
 	if e.tunnelHost == "" || (e.tunnelUp && e.tunnelVerified) {
 		e.mu.Unlock()
 		return
@@ -5424,6 +5456,16 @@ func (e *engine) verifyOnProbeOff() {
 	e.tunnelVerifyKey = ""
 	e.mu.Unlock()
 	e.publishNodes()
+}
+
+// keepPublishedLocked: guard-off round keeps published host,
+// but live-connection bookkeeping belongs to dead round.
+func (e *engine) keepPublishedLocked() {
+	e.tunnelUp, e.tunnelVerified = true, true
+	e.tunnelConnMask = nil
+	e.tunnelConnAnon = 0
+	e.tunnelVerifyKey = ""
+	e.clearTunnelLocationsLocked()
 }
 
 // tunnelSupervisor restarts the connector with backoff until Stop.
@@ -5463,6 +5505,7 @@ func (e *engine) tunnelSupervisor() {
 		wasUp := e.tunnelUp
 		keepPublished := !e.tunnelProbeOnLocked() && e.tunnelHost != "" && e.tunnelEnabledLocked()
 		if keepPublished {
+			e.keepPublishedLocked()
 			// Guard off: a connector round ending is
 			// registration supervision's to retry; the
 			// published hostname stays until a new
@@ -5471,7 +5514,6 @@ func (e *engine) tunnelSupervisor() {
 			// Config fingerprint is kept too, so the
 			// next round recognises the same config and
 			// preserves the host (see runTunnel).
-			e.tunnelUp, e.tunnelVerified = true, true
 		} else {
 			e.withdrawTunnelLocked()
 			e.tunnelCfgFP = ""
@@ -5995,7 +6037,6 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 	if stale {
 		return false
 	}
-	probeOn := e.tunnelProbeOn()
 	if host := quickURLRe.FindString(line); host != "" {
 		e.mu.Lock()
 		if epoch != e.tunnelEpoch {
@@ -6011,7 +6052,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 		// up, promote the late hostname now instead of waiting
 		// for a reconnect that may never come. A new hostname
 		// is unverified until its own data plane answers.
-		promote := e.tunnelUp && e.tunnelHost != host
+		promote := e.tunnelUp && e.tunnelHost != host && e.tunnelLiveLocked() > 0
 		var vh string
 		var ve uint64
 		spawnVerify := false
@@ -6019,7 +6060,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			e.tunnelHost = host
 			e.tunnelVerified = false
 			e.tunnelVerifyKey = ""
-			vh, ve, spawnVerify = e.maybeVerifyTunnelLocked(probeOn)
+			vh, ve, spawnVerify = e.maybeVerifyTunnelLocked()
 		}
 		e.mu.Unlock()
 		if spawnVerify {
@@ -6059,7 +6100,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			e.tunnelHost = e.tunnelDomain
 		}
 		hostChanged := e.tunnelHost != prevHost
-		vh, ve, spawnVerify := e.maybeVerifyTunnelLocked(probeOn)
+		vh, ve, spawnVerify := e.maybeVerifyTunnelLocked()
 		e.mu.Unlock()
 		if spawnVerify {
 			spawn("remote-verify", func() { e.verifyTunnel(vh, ve) })
@@ -6108,7 +6149,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			e.mu.Unlock()
 			return false
 		}
-		if !probeOn && e.tunnelHost != "" {
+		if !e.tunnelProbeOnLocked() && e.tunnelHost != "" {
 			// Guard off (hands-off default): every edge
 			// connection dropping is the official
 			// connector's to heal by reconnecting under
@@ -6195,8 +6236,12 @@ func resetTunnelMetricsRegistry() {
 // tunnelCfgFingerprint identifies one tunnel configuration
 // (credentials, domain, protocol, origin port) without
 // exposing any of it.
-func tunnelCfgFingerprint(token, domain, proto string, argoPort int) string {
-	sum := sha256.Sum256([]byte(token + "\x00" + domain + "\x00" +
+func tunnelCfgFingerprint(token, domain, proto string, argoPort int, fixed bool) string {
+	form := "quick"
+	if fixed {
+		form = "fixed"
+	}
+	sum := sha256.Sum256([]byte(token + "\x00" + domain + "\x00" + form + "\x00" +
 		proto + "\x00" + strconv.Itoa(argoPort)))
 	return fmt.Sprintf("%x", sum[:8])
 }
@@ -6224,6 +6269,13 @@ func nextFixedRetry(prev time.Duration) time.Duration {
 	return prev * 2
 }
 
+// markFixedFailedLocked records degrade and grows retry delay
+// for every failure shape, config-write included. Caller holds mu.
+func (e *engine) markFixedFailedLocked(fp string) {
+	e.fixedFailed, e.fixedFailedFP = true, fp
+	e.fixedRetryDelay = nextFixedRetry(e.fixedRetryDelay)
+}
+
 func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 	e.mu.Lock()
 	startGen := e.tunnelRestartGen
@@ -6237,7 +6289,7 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 	// one token/domain/protocol/port must not block a changed
 	// pair, and must keep blocking the same dead pair instead
 	// of alternating fixed/quick rounds forever.
-	fixedFP := tunnelCfgFingerprint(token, domain, protoFixed, argoPort)
+	fixedFP := tunnelCfgFingerprint(token, domain, protoFixed, argoPort, true)
 	e.mu.Lock()
 	e.tunnelEpoch++
 	epoch := e.tunnelEpoch
@@ -6260,7 +6312,7 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 	if fixed {
 		proto = protoFixed
 	}
-	fp := tunnelCfgFingerprint(token, domain, proto, argoPort)
+	fp := tunnelCfgFingerprint(token, domain, proto, argoPort, fixed)
 	sameCfg := fp == e.tunnelCfgFP
 	// Guard off + same config: keep the published hostname
 	// across this registration round until a new hostname
@@ -6270,7 +6322,7 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 	// keeps the old withdraw-first behaviour.
 	keepPublished := !e.tunnelProbeOnLocked() && sameCfg && e.tunnelHost != ""
 	if keepPublished {
-		e.tunnelUp, e.tunnelVerified = true, true
+		e.keepPublishedLocked()
 	} else {
 		e.withdrawTunnelLocked()
 		e.tunnelDomain = ""
@@ -6295,7 +6347,7 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 		if err != nil {
 			e.mu.Lock()
 			e.tunnelErr = redact(err.Error())
-			e.fixedFailed, e.fixedFailedFP = true, fixedFP
+			e.markFixedFailedLocked(fixedFP)
 			e.mu.Unlock()
 			logf("site: remote connection unavailable, retrying")
 			return false, false
@@ -6326,7 +6378,7 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 				e.mu.Lock()
 				e.tunnelErr = redact(err.Error())
 				if fixed {
-					e.fixedFailed, e.fixedFailedFP = true, fixedFP
+					e.markFixedFailedLocked(fixedFP)
 				}
 				e.mu.Unlock()
 				logf("site: remote connection unavailable, retrying")
@@ -6480,8 +6532,7 @@ loop:
 		// manual/save restart before registration is not a
 		// failure and must not degrade the next round.
 		e.mu.Lock()
-		e.fixedFailed, e.fixedFailedFP = true, fixedFP
-		e.fixedRetryDelay = nextFixedRetry(e.fixedRetryDelay)
+		e.markFixedFailedLocked(fixedFP)
 		e.mu.Unlock()
 	} else if fixed && everRegistered {
 		e.mu.Lock()
@@ -6505,6 +6556,7 @@ type publishSnapshot struct {
 	// tunnelRegistered is the raw registration claim, for the
 	// console line only; it never gates publishing.
 	tunnelRegistered bool
+	coreHealthy      bool
 	tunnelHost       string
 	publishPort      int
 	subPath          string
@@ -6566,8 +6618,8 @@ func (e *engine) snapshot() publishSnapshot {
 		// sets verified at registration). Raw registration is
 		// console-only via tunnelRegistered.
 		tunnelOn: e.tunnelEnabledLocked(), tunnelUp: e.tunnelUp && e.tunnelVerified && e.coreHealthy,
-		tunnelRegistered: e.tunnelUp,
-		tunnelHost:       e.tunnelHost, publishPort: port,
+		tunnelRegistered: e.tunnelUp, coreHealthy: e.coreHealthy,
+		tunnelHost: e.tunnelHost, publishPort: port,
 		subPath: sub, prefix: prefix, country: e.country,
 		countryPending: cfgPrefix == "" && e.country == "" &&
 			!e.countrySettled && !e.countryDeadline.IsZero() &&
@@ -7000,8 +7052,11 @@ func (e *engine) publishNodes() {
 	if s.nodeReady {
 		fmt.Fprintf(&b, "subscription (direct): http://%s%s\n", hostPort(s.nodeHost, s.publishPort), s.subPath)
 		fmt.Fprintf(&b, "console (direct): http://%s%s\n", hostPort(s.nodeHost, s.publishPort), consoleBase)
-	} else {
+	} else if !publishableHost(s.nodeHost) {
 		b.WriteString("# direct address pending (public host not confirmed yet)\n")
+	}
+	if !s.coreHealthy {
+		b.WriteString("# core unhealthy, nodes temporarily withdrawn (self-heal in progress)\n")
 	}
 	if s.tunnelUp && s.tunnelHost != "" {
 		fmt.Fprintf(&b, "subscription (tunnel): https://%s%s\n", s.tunnelHost, s.subPath)
@@ -7143,7 +7198,7 @@ func statusJSONFor(e *engine) string {
 		return string(raw)
 	}
 	e.mu.Lock()
-	hostKnown, terr, up := e.tunnelHost != "", e.tunnelErr, e.tunnelUp && e.tunnelVerified
+	hostKnown, terr, up := e.tunnelHost != "", e.tunnelErr, e.tunnelUp && e.tunnelVerified && e.coreHealthy
 	health, heals, trestarts, last := e.health, e.healCount, e.tunnelRestarts, e.lastCheck
 	e.mu.Unlock()
 	// Count what nodes() would actually publish right now, so

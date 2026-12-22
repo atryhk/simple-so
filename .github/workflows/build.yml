@@ -162,6 +162,13 @@ jobs:
         run: |
           set -uo pipefail
           local_v="$(tr -d ' \n' < version.txt)"
+          # Head gate: rerun of an old run (same version) must
+          # not clobber newer same-version content.
+          head_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha 2>/dev/null || true)"
+          if [ -z "$head_sha" ] || [ "$head_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::main has moved past this run ($GITHUB_SHA != ${head_sha:-unreadable}); refusing to publish stale content"
+            exit 1
+          fi
           check() {
             remote_v="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$1" 2>/dev/null || true)"
             case "$remote_v" in

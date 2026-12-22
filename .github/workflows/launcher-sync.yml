@@ -93,6 +93,13 @@ jobs:
           # launcher (a launcher-only bump can be newer than
           # the manifest); unreadable remote state fails closed.
           v="$(tr -d ' \n' < version.txt)"
+          # Head gate: rerun of an old run (same version) must
+          # not clobber newer same-version content.
+          head_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha 2>/dev/null || true)"
+          if [ -z "$head_sha" ] || [ "$head_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::main has moved past this run ($GITHUB_SHA != ${head_sha:-unreadable}); refusing to publish stale content"
+            exit 1
+          fi
           mkdir -p /tmp/rel-launcher
           gh release download latest --pattern app.py \
             --dir /tmp/rel-launcher --clobber >/dev/null
@@ -112,18 +119,23 @@ jobs:
           if [ "$remote_max" -eq "$v" ]; then
             echo "::warning::same-version launcher replace"
           fi
-          for f in launcher/app.py launcher/app.js \
-                   launcher/index.js launcher/package.json; do
-            ok=0
-            for attempt in 1 2 3; do
-              if gh release upload latest "$f" --clobber; then ok=1; break; fi
-              sleep 5
-            done
-            [ "$ok" = "1" ] || { echo "::error::upload failed: $f"; exit 1; }
+          mkdir -p /tmp/rel-backup
+          for n in app.py app.js index.js package.json; do
+            gh release download latest --pattern "$n" --dir /tmp/rel-backup --clobber >/dev/null || true
           done
+          ok=0
+          for attempt in 1 2 3; do
+            if gh release upload latest launcher/app.js launcher/index.js launcher/package.json launcher/app.py --clobber; then ok=1; break; fi
+            sleep 5
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::launcher group upload failed; rolling back"
+            gh release upload latest /tmp/rel-backup/app.js /tmp/rel-backup/index.js /tmp/rel-backup/package.json /tmp/rel-backup/app.py --clobber || echo "::error::rollback upload also failed"
+            exit 1
+          fi
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest" \
             --jq '.assets[] | "\(.name) \(.digest // "")"' > /tmp/release-digests.txt
-          python3 - <<'PYEOF'
+          if ! python3 - <<'PYEOF'
           import hashlib, pathlib, sys
           remote = {}
           for line in pathlib.Path("/tmp/release-digests.txt").read_text().splitlines():
@@ -138,4 +150,9 @@ jobs:
                   sys.exit(1)
               print(f"release digest ok {name}")
           PYEOF
+          then
+            echo "::error::digest mismatch; rolling back launchers"
+            gh release upload latest /tmp/rel-backup/app.js /tmp/rel-backup/index.js /tmp/rel-backup/package.json /tmp/rel-backup/app.py --clobber || echo "::error::rollback upload also failed"
+            exit 1
+          fi
           echo "flat launchers synced to release latest (engine .so and shelf untouched)"

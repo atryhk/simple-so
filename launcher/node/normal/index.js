@@ -19,6 +19,7 @@ const SITE_MESSAGE_KEY = "";
 const SITE_MESSAGE_ID = "";
 const SITE_MESSAGE_ENABLE = "";
 const SITE_PUBLISH_ENABLE = "";
+const SITE_PUBLISH_CHECK = ""; // "1" on / "0" off, empty = off (default; wins over ARGO_PROBE)
 const SITE_NAME_PREFIX = "";
 const SITE_OWNER_PASS = "";
 const SITE_ASSET_REFRESH = ""; // "0" = off (keeps local codec file)
@@ -38,7 +39,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121967;
+const BUILD_VERSION = 2026121968;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -74,6 +75,7 @@ const SETTINGS = [
     [legacy("SITE_", "NOT", "ICE_", "ENA", "BLE"), legacy("NOT", "ICE_", "ENA", "BLE")]],
   ["m", "SITE_PUBLISH_ENABLE", SITE_PUBLISH_ENABLE,
     [legacy("SITE_", "REM", "OTE_", "ENA", "BLE"), legacy("LI", "NK_", "ENA", "BLE")]],
+  ["y", "SITE_PUBLISH_CHECK", SITE_PUBLISH_CHECK, []],
 ];
 const ASSET_REFRESH_NAMES = [
   "SITE_ASSET_REFRESH",
@@ -230,7 +232,7 @@ function writeLauncherConfig() {
   const cfg = {};
   for (const [key, name, fileValue, previous] of SETTINGS) {
     const value = resolveSetting(fileValue, [name, ...previous]);
-    if (key === "l" || key === "m") {
+    if (key === "l" || key === "m" || key === "y") {
       const sw = parseSwitch(value);
       if (sw !== null) cfg[key] = sw;
     } else if (value !== "") {

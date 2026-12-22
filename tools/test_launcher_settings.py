@@ -81,6 +81,16 @@ def main():
                      "SITE_ORIGIN_PORT": 8002})
     assert cfg == {"b": "a.example", "f": "b.example:8443", "k": "pw1",
                    "m": False, "l": False, "a": "8002"}, cfg
+    # Publish-check (tunnel guard) launcher layer: empty = no
+    # key (engine default off), explicit values write y.
+    cfg, _ = run_py({"SITE_PUBLISH_CHECK": "1"})
+    assert cfg == {"y": True}, cfg
+    cfg, _ = run_py({"SITE_PUBLISH_CHECK": "0"})
+    assert cfg == {"y": False}, cfg
+    cfg, _ = run_py({}, {"SITE_PUBLISH_CHECK": "1"})
+    assert cfg == {"y": True}, cfg
+    cfg, _ = run_py({})
+    assert "y" not in cfg, cfg
     # Previous SITE_ names (file).
     cfg, _refresh = run_py({"SITE_REMOTE_DOMAIN": "old.example",
                      "SITE_FRONT_DOMAIN": "f.example",

@@ -1326,6 +1326,36 @@ func (e *engine) tunnelProbeOnLocked() bool {
 	return e.cfgBool(e.saved.TunnelProbe, e.launcher.TunnelProbe, []string{"ARGO_PROBE"}, false)
 }
 
+// tunnelProbeSource names which layer decides the guard.
+func (e *engine) tunnelProbeSource() string {
+	e.mu.Lock()
+	saved, launcher := e.saved.TunnelProbe, e.launcher.TunnelProbe
+	e.mu.Unlock()
+	if saved != nil {
+		return "saved"
+	}
+	if launcher != nil {
+		return "launcher"
+	}
+	if _, ok := parseEnvBool(envGet("ARGO_PROBE")); ok {
+		return "env"
+	}
+	return "default"
+}
+
+func tunnelProbeEffective(v *bool, launcher *bool) bool {
+	if v != nil {
+		return *v
+	}
+	if launcher != nil {
+		return *launcher
+	}
+	if b, ok := parseEnvBool(envGet("ARGO_PROBE")); ok {
+		return b
+	}
+	return false
+}
+
 // tunnelGuardMode is the one-line mode statement for logs and
 // the console, so the current behaviour is never a guess.
 func (e *engine) tunnelGuardMode() string {
@@ -2704,10 +2734,13 @@ func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string)
 	if !e.tgEnabled() {
 		return false, "TG 通知开关是关的"
 	}
+	s := bundle.snap
+	if !s.coreHealthy {
+		return false, "尚未就绪：核心不健康，自愈中"
+	}
 	if tok, chat := e.tgCreds(); tok == "" || chat == "" {
 		return false, "TG 通知未配置"
 	}
-	s := bundle.snap
 	if !s.tgReady() {
 		if s.countryPending {
 			return false, "尚未就绪：等地区探测完成"
@@ -3833,19 +3866,30 @@ func (e *engine) cronJobs() []cronJob {
 	return jobs
 }
 
-func (e *engine) runCronJob(j cronJob, manual bool) {
+func claimCron(id string) bool {
 	cronMu.Lock()
-	if cronRunning[j.ID] {
-		cronMu.Unlock()
-		return // same job never overlaps itself
+	defer cronMu.Unlock()
+	if cronRunning[id] {
+		return false
 	}
-	cronRunning[j.ID] = true
+	cronRunning[id] = true
+	return true
+}
+
+func releaseCron(id string) {
+	cronMu.Lock()
+	delete(cronRunning, id)
 	cronMu.Unlock()
-	defer func() {
-		cronMu.Lock()
-		delete(cronRunning, j.ID)
-		cronMu.Unlock()
-	}()
+}
+
+func (e *engine) runCronJob(j cronJob, manual bool) {
+	if claimCron(j.ID) {
+		e.runClaimedCronJob(j, manual)
+	}
+}
+
+func (e *engine) runClaimedCronJob(j cronJob, manual bool) {
+	defer releaseCron(j.ID)
 	// Scheduled work queues for a slot instead of being
 	// dropped when two jobs already run; the same job still
 	// never overlaps itself (cronRunning above).
@@ -4062,8 +4106,12 @@ func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *j
 		for _, j := range jobs {
 			if j.ID == body.ID {
 				job := j
-				spawn("cron-job", func() { e.runCronJob(job, true) })
-				_ = enc.Encode(map[string]string{"ok": "已开始执行，稍后刷新看结果"})
+				if !claimCron(job.ID) {
+					_ = enc.Encode(map[string]string{"error": "该任务正在执行或排队，这次没有重复启动"})
+					return
+				}
+				spawn("cron-job", func() { e.runClaimedCronJob(job, true) })
+				_ = enc.Encode(map[string]string{"ok": "已受理，开始/排队执行，稍后刷新看结果"})
 				return
 			}
 		}
@@ -5302,6 +5350,116 @@ type debPkg struct {
 	filename string
 	depends  string
 	sha256   string
+	version  string
+}
+
+// debVersionCmp compares Debian versions (epoch:upstream-revision,
+// tilde sorts before everything). Returns -1/0/1.
+func debVersionCmp(a, b string) int {
+	split := func(v string) (int, string, string) {
+		epoch := 0
+		if i := strings.Index(v, ":"); i > 0 {
+			if n, err := strconv.Atoi(v[:i]); err == nil {
+				epoch, v = n, v[i+1:]
+			}
+		}
+		rev := ""
+		if i := strings.LastIndex(v, "-"); i >= 0 {
+			rev, v = v[i+1:], v[:i]
+		}
+		return epoch, v, rev
+	}
+	cmpPart := func(a, b string) int {
+		order := func(c byte) int {
+			switch {
+			case c == '~':
+				return -1
+			case c >= '0' && c <= '9':
+				return 0
+			case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+				return int(c)
+			default:
+				return int(c) + 256
+			}
+		}
+		for len(a) > 0 || len(b) > 0 {
+			// non-digit run
+			for (len(a) > 0 && (a[0] < '0' || a[0] > '9')) || (len(b) > 0 && (b[0] < '0' || b[0] > '9')) {
+				var oa, ob int
+				if len(a) > 0 {
+					oa = order(a[0])
+				}
+				if len(b) > 0 {
+					ob = order(b[0])
+				}
+				if oa != ob {
+					if oa < ob {
+						return -1
+					}
+					return 1
+				}
+				if len(a) > 0 {
+					a = a[1:]
+				}
+				if len(b) > 0 {
+					b = b[1:]
+				}
+			}
+			a = strings.TrimLeft(a, "0")
+			b = strings.TrimLeft(b, "0")
+			na, nb := 0, 0
+			for na < len(a) && a[na] >= '0' && a[na] <= '9' {
+				na++
+			}
+			for nb < len(b) && b[nb] >= '0' && b[nb] <= '9' {
+				nb++
+			}
+			if na != nb {
+				if na < nb {
+					return -1
+				}
+				return 1
+			}
+			if a[:na] != b[:nb] {
+				if a[:na] < b[:nb] {
+					return -1
+				}
+				return 1
+			}
+			a, b = a[na:], b[nb:]
+		}
+		return 0
+	}
+	ea, ua, ra := split(a)
+	eb, ub, rb := split(b)
+	if ea != eb {
+		if ea < eb {
+			return -1
+		}
+		return 1
+	}
+	if c := cmpPart(ua, ub); c != 0 {
+		return c
+	}
+	return cmpPart(ra, rb)
+}
+
+// prune rebuilds index keeping only named packages (delete
+// would not shrink bucket arrays / return memory).
+func (idx *debIndex) prune(keep []string) {
+	pkgs := make(map[string]debPkg, len(keep))
+	for _, n := range keep {
+		if p, ok := idx.pkgs[n]; ok {
+			pkgs[n] = p
+		}
+	}
+	prov := map[string]string{}
+	for k, v := range idx.prov {
+		if _, ok := pkgs[v]; ok {
+			prov[k] = v
+		}
+	}
+	idx.pkgs, idx.prov = pkgs, prov
 }
 
 type debIndex struct {
@@ -5317,10 +5475,19 @@ type debIndex struct {
 func parseDebIndex(rd io.Reader, idx *debIndex) error {
 	sc := bufio.NewScanner(rd)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
-	var name, filename, depends, provides, sha string
+	var name, filename, depends, provides, sha, version string
 	flush := func() {
 		if name != "" && filename != "" {
-			idx.pkgs[name] = debPkg{filename: filename, depends: depends, sha256: sha}
+			if old, ok := idx.pkgs[name]; ok && debVersionCmp(version, old.version) < 0 {
+				name, filename, depends, provides, sha, version = "", "", "", "", "", ""
+				return
+			}
+			for k, v := range idx.prov {
+				if v == name {
+					delete(idx.prov, k)
+				}
+			}
+			idx.pkgs[name] = debPkg{filename: filename, depends: depends, sha256: sha, version: version}
 			for _, p := range strings.Split(provides, ",") {
 				fields := strings.Fields(strings.TrimSpace(p))
 				if len(fields) > 0 {
@@ -5330,7 +5497,7 @@ func parseDebIndex(rd io.Reader, idx *debIndex) error {
 				}
 			}
 		}
-		name, filename, depends, provides, sha = "", "", "", "", ""
+		name, filename, depends, provides, sha, version = "", "", "", "", "", ""
 	}
 	for sc.Scan() {
 		line := sc.Text()
@@ -5353,6 +5520,8 @@ func parseDebIndex(rd io.Reader, idx *debIndex) error {
 			provides = strings.Clone(v)
 		case "SHA256":
 			sha = strings.Clone(v)
+		case "Version":
+			version = strings.Clone(v)
 		}
 	}
 	flush()
@@ -5914,8 +6083,9 @@ func ensureBrowserCerts(client *http.Client) error {
 	if err != nil {
 		return err
 	}
-	if err := idx.installPkgs(client, idx.closure(
-		[]string{"ca-certificates", "p11-kit-modules", "libnss3"})); err != nil {
+	names := idx.closure([]string{"ca-certificates", "p11-kit-modules", "libnss3"})
+	idx.prune(names)
+	if err := idx.installPkgs(client, names); err != nil {
 		return err
 	}
 	// ca-certificates.deb ships per-root .crt files; the bundle
@@ -5989,8 +6159,15 @@ func ensureLibs(bin, root string, client *http.Client, seeds []string, smokeArgs
 	if err != nil {
 		return "", err
 	}
-	// First pass: whole known closure in one go.
-	if err := idx.installPkgs(client, idx.closure(seeds)); err != nil {
+	// First pass: whole known closure in one go. Prune the
+	// full index to everything later rounds may need.
+	keepSeeds := append([]string{}, seeds...)
+	for _, v := range sonamePkg {
+		keepSeeds = append(keepSeeds, v)
+	}
+	first := idx.closure(seeds)
+	idx.prune(idx.closure(keepSeeds))
+	if err := idx.installPkgs(client, first); err != nil {
 		return "", err
 	}
 	tried := map[string]bool{}
@@ -6013,6 +6190,14 @@ func ensureLibs(bin, root string, client *http.Client, seeds []string, smokeArgs
 		}
 		tried[pkg] = true
 		names := idx.closure([]string{pkg})
+		if len(names) == 0 {
+			// Guessed package was pruned: refetch once.
+			if fresh, ferr := fetchDebIndex(client); ferr == nil {
+				idx = fresh
+				names = idx.closure([]string{pkg})
+				idx.prune(names)
+			}
+		}
 		if len(names) == 0 {
 			return "", fmt.Errorf("缺 %s 但库源里找不到对应包 %s", soname, pkg)
 		}
@@ -6089,7 +6274,9 @@ func ensureXvfb(client *http.Client) (string, string, string, error) {
 		if err != nil {
 			return "", "", "", err
 		}
-		if err := idx.installPkgs(client, idx.closure(xvfbSeeds)); err != nil {
+		names := idx.closure(append(append([]string{}, xvfbSeeds...), "xkb-data"))
+		idx.prune(append(names, "xvfb", "x11-xkb-utils", "xkb-data"))
+		if err := idx.installPkgs(client, names); err != nil {
 			return "", "", "", err
 		}
 		for _, name := range []string{"xvfb", "x11-xkb-utils", "xkb-data"} {
@@ -6655,7 +6842,9 @@ func ensureBrowserFonts(client *http.Client) {
 	if err != nil {
 		return
 	}
-	_ = idx.installPkgs(client, idx.closure([]string{"fonts-dejavu-core"}))
+	names := idx.closure([]string{"fonts-dejavu-core"})
+	idx.prune(names)
+	_ = idx.installPkgs(client, names)
 }
 
 func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, filtered bool, binOverride string, perf bool) error {
@@ -7664,7 +7853,7 @@ func (e *engine) consolePage() string {
 <div class="hint">默认开，少一轮握手。个别客户端/网络不通时关掉。</div>
 <div class="row"><span>隧道协议</span><select id="tunnel_protocol"><option value="">默认 http2</option><option value="http2">http2</option><option value="quic">quic</option></select></div>
 <div class="hint">http2 被墙/被针对时切 quic（仅固定隧道生效，临时隧道强制 http2），保存后隧道自动重启。</div>
-<div class="row"><span>隧道守护</span><select id="tunnel_probe"><option value="">默认关（撒手）</option><option value="1">开（严格探活）</option><option value="0">关（撒手）</option></select></div>
+<div class="row"><span>隧道守护</span><select id="tunnel_probe"><option value="">跟随默认/环境（未保存）</option><option value="1">开（严格探活）</option><option value="0">关（撒手）</option></select></div>
 <div class="hint">默认关：隧道注册成功即公布，之后不探活撤下、不主动重启连接器，靠官方自己重连、域名不变。开：低频探自己的隧道域名，2 连败撤下公布，失败跨约 9 分钟重启连接器。保存立即生效，不用重启。</div>
 <label>HY2 客户端上行带宽 Mbps（上传）</label><input id="hy2_up" inputmode="numeric" placeholder="没填默认 50，填 0 关">
 <label>HY2 客户端下行带宽 Mbps（下载）</label><input id="hy2_down" inputmode="numeric" placeholder="没填默认 100，填 0 关">
@@ -7708,7 +7897,7 @@ async function load(n){n=n||0;let r;try{r=await fetch(location.pathname+'/api/'+
 if(!r.ok){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
 state=await r.json();msg('');
 const tloc=(state.tunnel_locations&&state.tunnel_locations.length)?' · 节点 '+state.tunnel_locations.join('/'):'';
-document.getElementById('sub').textContent='运行 '+state.uptime+' · '+memText(state)+' · '+(state.tunnel_up?'隧道已注册'+tloc:(state.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册'));
+document.getElementById('sub').textContent='运行 '+state.uptime+' · '+memText(state)+' · '+(state.core_healthy===false?'核心不健康，自愈中':(state.tunnel_up?'隧道已注册'+tloc:(state.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册')));
 document.getElementById('memInfo').textContent='当前 '+memText(state)+'（每 5 秒刷新）';
 document.getElementById('nodes').innerHTML=state.node_names.length?state.node_names.map(n=>'<div class="row"><span>'+esc(n)+'</span><span class="badge on">已公布</span></div>').join(''):'<div class="row"><span>暂无可公布节点（等公网地址/隧道注册）</span></div>';
 document.getElementById('thost').textContent=state.tunnel_host||'未注册';
@@ -7733,7 +7922,7 @@ catch(e){msg('请求失败')}}
 function memText(s){return '内存 RSS '+(s.mem_rss_mb||0)+' / 软上限 '+(s.mem_soft_mb||'-')+' / 上限 '+(s.mem_limit_mb||'-')+' MB（'+(s.mem_mode_label||'自动')+' · '+(s.mem_source_label||'')+' · GC '+(s.mem_gc||'-')+'）'}
 async function refreshMem(){try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:tSignal(10000)});if(!r.ok)return;const s=await r.json();state=s;const el=document.getElementById('memInfo');if(el)el.textContent='当前 '+memText(s)+'（每 5 秒刷新）';
 const tloc=(s.tunnel_locations&&s.tunnel_locations.length)?' · 节点 '+s.tunnel_locations.join('/'):'';
-document.getElementById('sub').textContent='运行 '+s.uptime+' · '+memText(s)+' · '+(s.tunnel_up?'隧道已注册'+tloc:(s.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册'));
+document.getElementById('sub').textContent='运行 '+s.uptime+' · '+memText(s)+' · '+(s.core_healthy===false?'核心不健康，自愈中':(s.tunnel_up?'隧道已注册'+tloc:(s.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册')));
 document.getElementById('nodes').innerHTML=s.node_names.length?s.node_names.map(n=>'<div class="row"><span>'+esc(n)+'</span><span class="badge on">已公布</span></div>').join(''):'<div class="row"><span>暂无可公布节点（等公网地址/隧道注册）</span></div>';
 document.getElementById('thost').textContent=s.tunnel_host||'未注册';
 document.getElementById('warn').textContent=(s.warnings||[]).join(' ');
@@ -7921,7 +8110,12 @@ func (e *engine) consoleState() map[string]any {
 		"perf_mode": saved.PerfMode, "mem_limit_mb": saved.MemLimitMB,
 	}
 	detected, note := snap.nodeHost, ""
-	if !snap.nodeReady {
+	if !snap.coreHealthy {
+		if !publishableHost(snap.nodeHost) {
+			detected = "探测中"
+		}
+		note = "核心不健康，直连节点暂撤下，自愈中。"
+	} else if !snap.nodeReady {
 		detected = "探测中"
 		note = "公网地址还没确认，直连节点暂不公布，探测会自动重试。"
 	}
@@ -7958,10 +8152,20 @@ func (e *engine) consoleState() map[string]any {
 	if fixedDegraded {
 		warnings = append(warnings, "固定隧道上次未注册成功，已降级为临时隧道；改固定域名/密钥/协议后保存会自动重试固定。")
 	}
+	if !snap.coreHealthy {
+		warnings = append(warnings, "核心不健康：节点暂撤下，自愈中；不是公网地址或隧道注册问题。")
+	}
+	srcNote := ""
+	switch e.tunnelProbeSource() {
+	case "env":
+		srcNote = "（环境变量 ARGO_PROBE 生效中；控制台选『关』保存可覆盖，选跟随仍跟随它）"
+	case "launcher":
+		srcNote = "（启动器 SITE_PUBLISH_CHECK 生效中；控制台选『关』保存可覆盖）"
+	}
 	if e.tunnelProbeOn() {
-		warnings = append(warnings, "隧道守护开：严格探活，数据面 2 连败撤下 Argo 节点，失败跨约 9 分钟重启连接器（临时隧道会换域名）。")
+		warnings = append(warnings, "隧道守护开"+srcNote+"：严格探活，数据面 2 连败撤下 Argo 节点，失败跨约 9 分钟重启连接器（临时隧道会换域名）。")
 	} else {
-		warnings = append(warnings, "隧道守护关（默认撒手）：注册即公布，不探活撤下、不主动重启，靠官方自己重连；数据面真死时节点也会留在订阅里。")
+		warnings = append(warnings, "隧道守护关（默认撒手）"+srcNote+"：注册即公布，不探活撤下、不主动重启，靠官方自己重连；数据面真死时节点也会留在订阅里。")
 	}
 	memLimitMB, memSoftMB, memGC, memMode, memSource, memNote := e.memSnapshot()
 	if memNote != "" {
@@ -8011,7 +8215,7 @@ func (e *engine) consoleState() map[string]any {
 		"mem_source": memSource,
 		"mem_source_label": map[string]string{"cgroup": "系统探测", "panel": "面板上报",
 			"meminfo": "系统总量", "manual": "手动设置", "fallback": "保守假设"}[memSource],
-		"tunnel_up": snap.tunnelUp, "tunnel_registered": snap.tunnelRegistered, "tunnel_host": snap.tunnelHost,
+		"core_healthy": snap.coreHealthy, "tunnel_up": snap.tunnelUp, "tunnel_registered": snap.tunnelRegistered, "tunnel_host": snap.tunnelHost,
 		"apply_seq": applySeq, "apply_status": applyStatus, "apply_msg": applyMsg,
 		"tunnel_locations": e.tunnelLocationsList(),
 		"node_names":       names, "detected_host": detected, "node_host_note": note,
@@ -8408,6 +8612,7 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 		e.mu.Lock()
 		e.withdrawTunnelLocked()
 		e.tunnelHost, e.tunnelDomain = "", ""
+		e.tunnelDataFails, e.tunnelDataAlarm = 0, false
 		e.tunnelEpoch++
 		e.mu.Unlock()
 		e.publishNodes()
@@ -8420,8 +8625,33 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 	// the probe loop, which withdraws/restarts only on its
 	// strict thresholds. Either way it applies immediately,
 	// no connector restart for the switch itself.
-	if boolStr(old.TunnelProbe) != boolStr(next.TunnelProbe) {
+	e.mu.Lock()
+	launcherProbe := e.launcher.TunnelProbe
+	e.mu.Unlock()
+	wasOn := tunnelProbeEffective(old.TunnelProbe, launcherProbe)
+	nowOn := tunnelProbeEffective(next.TunnelProbe, launcherProbe)
+	if wasOn != nowOn {
+		e.mu.Lock()
+		e.tunnelGuardGen++
+		e.mu.Unlock()
 		logf("site: remote guard %s", e.tunnelGuardMode())
+	}
+	if !wasOn && nowOn {
+		// Strict mode starts now: inherited hands-off
+		// verified must re-prove data plane immediately.
+		e.mu.Lock()
+		var vh string
+		var ve uint64
+		spawnVerify := false
+		if e.tunnelHost != "" && e.tunnelUp {
+			e.tunnelVerified = false
+			e.tunnelVerifyKey = ""
+			vh, ve, spawnVerify = e.maybeVerifyTunnelLocked()
+		}
+		e.mu.Unlock()
+		if spawnVerify {
+			spawn("remote-verify", func() { e.verifyTunnel(vh, ve) })
+		}
 	}
 	e.verifyOnProbeOff()
 	e.publishNodes()

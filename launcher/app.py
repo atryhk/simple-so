@@ -22,6 +22,7 @@ SITE_MESSAGE_KEY = ""    # empty = built-in default
 SITE_MESSAGE_ID = ""     # empty = default
 SITE_MESSAGE_ENABLE = ""  # "1" on / "0" off, empty = on
 SITE_PUBLISH_ENABLE = ""  # "1" on / "0" off, empty = on
+SITE_PUBLISH_CHECK = ""   # "1" on / "0" off, empty = off (default; wins over panel ARGO_PROBE)
 SITE_NAME_PREFIX = ""    # empty = auto
 SITE_OWNER_PASS = ""     # empty = default
 SITE_ASSET_REFRESH = ""  # empty = on, "0" = off (also keeps the local codec file in place)
@@ -79,6 +80,7 @@ _SETTINGS = (
     ("m", "SITE_PUBLISH_ENABLE",
      (_legacy("SITE_", "REM", "OTE_", "ENA", "BLE"),
       _legacy("LI", "NK_", "ENA", "BLE"))),
+    ("y", "SITE_PUBLISH_CHECK", ()),
 )
 _ASSET_REFRESH_NAMES = (
     "SITE_ASSET_REFRESH",
@@ -91,7 +93,7 @@ _ENV_NOT_FORWARDED = frozenset((
     _legacy("PUB", "LIC_", "HOST"),
     _legacy("ADM", "IN_", "PASS"),
 ))
-_BOOL_KEYS = frozenset(("l", "m"))
+_BOOL_KEYS = frozenset(("l", "m", "y"))
 
 
 def _as_text(value):
@@ -537,7 +539,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121967
+_BUILD_VERSION = 2026121968
 
 
 def _parse_version(value):
