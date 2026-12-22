@@ -1496,3 +1496,25 @@ func TestBrowserLongPoll1957(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvNearMissDiag(t *testing.T) {
+	logMu.Lock()
+	logRing = nil
+	logMu.Unlock()
+	envNearMissDiag([]string{"ARGO_PROT0COL", "ARGO_PROTOCOL", "PATH", "PTERODACTYL_X", "HY2_UP_MBP"})
+	logMu.Lock()
+	joined := strings.Join(logRing, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joined, "ARGO_PROT0COL") || !strings.Contains(joined, "ARGO_PROTOCOL?") {
+		t.Fatalf("near-miss not named: %q", joined)
+	}
+	if !strings.Contains(joined, "HY2_UP_MBP") {
+		t.Fatalf("hy2 near-miss not named: %q", joined)
+	}
+	if strings.Contains(joined, "PTERODACTYL") || strings.Contains(joined, "unknown key PATH") {
+		t.Fatalf("panel variables must not raise noise: %q", joined)
+	}
+	if !editDistanceLE2("ARGO_PROBE", "ARGO_PROBE") || editDistanceLE2("ARGO_PORT", "HY2_UP_MBPS") {
+		t.Fatal("edit distance bounds wrong")
+	}
+}

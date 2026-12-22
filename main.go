@@ -105,7 +105,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121960"
+var buildVersion = "2026121961"
 
 // ---------- state ----------
 
@@ -509,6 +509,16 @@ func ordinaryEnvName(k string) bool {
 		}
 	}
 	return false
+}
+
+func envSnapKeys() []string {
+	envSnapMu.Lock()
+	defer envSnapMu.Unlock()
+	keys := make([]string, 0, len(envSnap))
+	for k := range envSnap {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 func envGet(name string) string {
@@ -2536,6 +2546,7 @@ func startEngine() error {
 	e.refreshMemBudget()
 	e.guardFlags = guardFlags
 	loadPrevDiag()
+	envNearMissDiag(envSnapKeys())
 	if e.memNote != "" {
 		recordConsoleDiag("memory limit unreadable, conservative budget in use")
 		logf("site: memory limit unknown, using conservative budget")
@@ -6899,6 +6910,7 @@ func engineStop() {
 		return
 	}
 	close(g.quit)
+	shutdownBrowser()
 	g.mu.Lock()
 	frontLn, frontSrv, frontCL := g.frontLn, g.frontSrv, g.frontCL
 	httpSrv, box, tgTimer := g.httpSrv, g.box, g.tgTimer

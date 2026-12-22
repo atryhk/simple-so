@@ -885,11 +885,105 @@ func (e *engine) cfgBool(savedV, launcherV *bool, envNames []string, def bool) b
 		return *launcherV
 	}
 	for _, n := range envNames {
-		if v, ok := parseEnvBool(envGet(n)); ok {
+		raw := envGet(n)
+		if v, ok := parseEnvBool(raw); ok {
 			return v
+		}
+		if strings.TrimSpace(raw) != "" {
+			// A garbage boolean used to fall through silently
+			// to the default (eooce config-diagnostic layer):
+			// name it once in the console diag, never panel log.
+			if _, seen := envDiagSeen.LoadOrStore("bool:"+n, true); !seen {
+				recordConsoleDiag("config: " + n + " is not a boolean (1/0/true/false/yes/no/on/off), ignored")
+			}
 		}
 	}
 	return def
+}
+
+var envDiagSeen sync.Map
+
+// knownEnvKeys is the registry the near-miss scan checks
+// against: a typo'd family key (ARGO_PROT0COL) used to be
+// silently ignored while the owner believed it was set.
+var knownEnvKeys = []string{
+	"ARGO_PORT", "ARGO_PROBE", "ARGO_PROTOCOL", "ARGO_DOMAIN",
+	"ARGO_AUTH", "CF_DOMAIN", "CF_PREFERRED", "CFIP", "CFPORT",
+	"HY2_UP_MBPS", "HY2_DOWN_MBPS", "HY2_OBFS_PASSWORD",
+	"EARLY_DATA", "UUID", "NODE_HOST", "STATE_DIR",
+	"SERVER_MEMORY", "MEM_LIMIT_MB", "MAX_CONN_PER_IP",
+	"SITE_GATE", "TG_ENABLE", "NOTIFY_ENABLE",
+	"NODE_PORT", "SUB_PATH", "MAX_CONN", "PERF_MODE",
+	"DNS_SERVER", "REALITY_SNI", "CHAT_ID", "NODE_PREFIX",
+}
+
+func editDistanceLE2(a, b string) bool {
+	la, lb := len(a), len(b)
+	if la-lb > 2 || lb-la > 2 {
+		return false
+	}
+	prev := make([]int, lb+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		cur := make([]int, lb+1)
+		cur[0] = i
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = min3(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev = cur
+	}
+	return prev[lb] <= 2
+}
+
+func min3(a, b, c int) int {
+	if a < b {
+		if a < c {
+			return a
+		}
+		return c
+	}
+	if b < c {
+		return b
+	}
+	return c
+}
+
+// envNearMissDiag names unknown env keys that look like typos
+// of known ones. Only family-prefixed keys are considered, so
+// ordinary panel variables never raise noise; output goes to
+// the authenticated console diag only.
+func envNearMissDiag(keys []string) {
+	known := map[string]bool{}
+	for _, k := range knownEnvKeys {
+		known[k] = true
+	}
+	for _, k := range keys {
+		if known[k] {
+			continue
+		}
+		family := false
+		for _, p := range []string{"ARGO_", "CF_", "HY2_", "TG_", "SITE_"} {
+			if strings.HasPrefix(k, p) {
+				family = true
+				break
+			}
+		}
+		if !family {
+			continue
+		}
+		for _, want := range knownEnvKeys {
+			if editDistanceLE2(k, want) {
+				recordConsoleDiag("config: unknown key " + k + " ignored (did you mean " + want + "?)")
+				break
+			}
+		}
+	}
 }
 
 func (e *engine) tunnelEnabled() bool {
@@ -5725,6 +5819,17 @@ func (m *browserMgr) stopLocked() {
 	}
 }
 
+// shutdownBrowser is the engine-stop edge of the closing
+// graph (eooce lifecycle layer): a same-process stop/start
+// used to leave Chromium+Xvfb orphaned, holding the profile
+// lock and memory while the new engine claimed a clean start.
+func shutdownBrowser() {
+	browserState.mu.Lock()
+	browserState.stopReq = true
+	browserState.stopLocked()
+	browserState.mu.Unlock()
+}
+
 // captureScreenshot tries the surface capture first, then
 // the plain viewport capture: fromSurface can hang/error on
 // software-rendered headful surfaces while the plain path
@@ -7072,6 +7177,7 @@ async function bwOp(body){if(body.op==='stop'){bwRunning=false;if(bwTimer){clear
 async function bwNav(){let u=document.getElementById('bwUrl').value.trim();if(!u)u='https://www.google.com/';if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u=(/^(localhost|127\.|192\.168\.|10\.)/.test(u)?'http://':'https://')+u;document.getElementById('bwUrl').value=u;bwNote('打开中 '+u+' …');await bwOp({op:'nav',url:u})}
 function bwLoop(){if(bwTimer||!bwRunning)return;const tick=async function(){bwTimer=null;if(!bwRunning)return;const t0=Date.now();const got=await bwShot();const dt=Date.now()-t0;bwDelay=document.hidden?2000:!document.getElementById('page-browser').classList.contains('on')?1000:got?0:dt<60?150:0;if(bwRunning)bwTimer=setTimeout(tick,bwDelay)};bwTimer=setTimeout(tick,0)}
 document.addEventListener('visibilitychange',function(){if(!document.hidden&&bwRunning){bwStatus()}});
+window.addEventListener('pageshow',function(e){if(e.persisted){load()}});
 async function bwShot(){if(bwShotBusy||document.hidden||!document.getElementById('page-browser').classList.contains('on'))return false;bwShotBusy=true;let got=false;
 try{const j=await bwApi({op:'shot',seq:bwSeq<0?undefined:bwSeq});if(j.img){if(j.seq===undefined||j.seq!==bwSeq){bwSeq=j.seq;got=true;document.getElementById('bwImg').src='data:image/jpeg;base64,'+j.img}
 if(j.url&&document.activeElement!==document.getElementById('bwUrl'))document.getElementById('bwUrl').value=j.url;
