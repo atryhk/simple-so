@@ -142,7 +142,13 @@ def main():
         ns["_recover_crashed_update"]()
         assert ns["_read_bad_sha"]() == crasher, "good package blacklisted"
         assert ns["_read_seen_state"]().get("trial") == good_new
-        # Second death: rollback + blacklist.
+        # Second proven death (second force restart): forgiven.
+        ns["_mark_trial_started"]()
+        ns["_recover_crashed_update"]()
+        assert ns["_read_bad_sha"]() == crasher, "second force restart blacklisted"
+        assert ns["_read_seen_state"]().get("trial") == good_new
+        # Third proven death: rollback + blacklist (true crasher).
+        ns["_mark_trial_started"]()
         ns["_recover_crashed_update"]()
         assert ns["_read_bad_sha"]() == good_new
         assert open(target, "rb").read() == b"good jpeg_status"
@@ -292,6 +298,20 @@ def main():
         assert "markTrialStarted" in app_js, js_name
         assert "wantSha === readBadSha()) return fallback()" in app_js, js_name
         assert "if (!onProbation) recordSeenVersion(runningVersion)" in app_js, js_name
+
+    # Insecure manifest = update skipped = keep codec env on
+    # both launchers (no disarm placeholder / .prev deletion).
+    assert 'not _secure_url(_manifest_url())' in app_py
+    assert app_py.count('os.environ["IMGKIT_KEEP_CODEC"] = "1"') >= 2
+    # Manual below-floor swap runs, fetched one refused.
+    assert "_primary_sha == _fetched_sha" in app_py
+    for js_name in ("app.js", "index.js"):
+        app_js = open(os.path.join(HERE, "..", "launcher", js_name)).read()
+        assert "IMGKIT_KEEP_CODEC" in app_js, js_name
+        assert "primarySha === fetchedSha" in app_js, js_name
+        assert "findCodec" in app_js, js_name
+        assert "elfArchMatches(backupPath())" in app_js, js_name
+        assert "(state.tdeath || 0) < 2" in app_js, js_name
 
     # Scrub neighbour set: standalone prose is scrubbed, but
     # host:port / user@host / key=value functional forms stay.

@@ -105,7 +105,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121968"
+var buildVersion = "2026121969"
 
 // ---------- state ----------
 
@@ -1606,6 +1606,9 @@ type engine struct {
 	tgPending    bool
 	tgPendingFrc bool
 	tgTimer      *time.Timer
+	tgTimerForce bool // a forced test notice rides the retry timer
+	tgChunkKey   string // multi-chunk resume: text hash + sent count
+	tgChunkSent  int
 	tgRetryNext  time.Duration
 	tgLastError  string // console-only last permanent delivery failure
 	applySeq     int64
@@ -1642,6 +1645,7 @@ type engine struct {
 	fixedFailed             bool          // fixed attempt truly failed unregistered: degrade to quick
 	fixedFailedFP           string        // config fingerprint that failed; a change clears the degrade
 	fixedRetryDelay         time.Duration // wait before retrying a degraded fixed tunnel
+	fixedRetryAt            time.Time     // absolute deadline for that retry (quick rounds must not push it out)
 	// jsonConfigUsed records that a JSON-credentials run populated
 	// upstream's package-level config cache; later quick/token runs
 	// must explicitly clear it (see runTunnel).
@@ -1788,6 +1792,36 @@ var (
 	// site words survive; anything deeper collapses.
 	deepPathRe = regexp.MustCompile(`(?:/[A-Za-z0-9._~-]+){2,}`)
 )
+
+// redactTunnel additionally scrubs this deployment's fixed
+// tunnel domain (and current tunnel host): redact() alone
+// only knows quick-tunnel hosts, so a fixed hostname in a
+// connector error line reached status remote_error verbatim.
+// Caller must not hold e.mu.
+func (e *engine) redactTunnel(s string) string {
+	if e == nil {
+		return redact(s)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.redactTunnelLocked(s)
+}
+
+// redactTunnelLocked is redactTunnel for callers holding e.mu
+// (the tunnelErr assignments all do; cfg() would deadlock).
+func (e *engine) redactTunnelLocked(s string) string {
+	s = redact(s)
+	hosts := []string{
+		cleanHostCandidate(cfgFrom(e.saved, e.launcher, "argo_domain")),
+		e.tunnelDomain, e.tunnelHost,
+	}
+	for _, h := range hosts {
+		if len(h) >= 4 {
+			s = strings.ReplaceAll(s, h, "<host>")
+		}
+	}
+	return s
+}
 
 func redact(s string) string {
 	s = nodeLinkRe.ReplaceAllString(s, "<redacted>")
@@ -2151,6 +2185,13 @@ func cleanHostCandidate(raw string) string {
 	if ip := net.ParseIP(v); ip != nil {
 		return v
 	}
+	// All-numeric dotted forms (999.999.999.999, 1.2.3.4.5,
+	// 123.456) are failed IPs, not hostnames: publishing one
+	// as a hostname blocked egress fallback forever because
+	// it looked like a confirmed public host.
+	if numericDottedHost(v) {
+		return ""
+	}
 	for _, label := range strings.Split(v, ".") {
 		if label == "" || len(label) > 63 ||
 			strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
@@ -2164,6 +2205,24 @@ func cleanHostCandidate(raw string) string {
 		}
 	}
 	return v
+}
+
+// numericDottedHost reports whether every label is all
+// digits (a dotted-quad lookalike). A single numeric label
+// counts too: "123456" is an inet_aton-style address, never
+// a publishable hostname.
+func numericDottedHost(v string) bool {
+	for _, label := range strings.Split(v, ".") {
+		if label == "" {
+			return false
+		}
+		for _, r := range label {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isPublicIP(ip net.IP) bool {
@@ -2594,8 +2653,10 @@ func startEngine() error {
 	}
 	g = e
 	logf("site: listening on %d", e.port)
+	e.mu.Lock()
 	e.countryDone = make(chan struct{})
 	e.countryDeadline = time.Now().Add(countryWaitBound)
+	e.mu.Unlock()
 	e.spawnRetry("country", e.resolveCountry)
 	e.publishNodes()
 	// Egress probing only runs when no publishable host is
@@ -2757,10 +2818,19 @@ func (e *engine) startBox() error {
 	e.mu.Unlock()
 	inst, err := prepareBox(cfgRaw)
 	if err != nil {
+		// Heal closed the old box before calling here, so a
+		// failed rebuild must not leave e.box pointing at the
+		// closed instance (rebuildCore already nils it).
+		e.mu.Lock()
+		e.box = nil
+		e.mu.Unlock()
 		return err
 	}
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
+		e.mu.Lock()
+		e.box = nil
+		e.mu.Unlock()
 		return fmt.Errorf("start: %w", err)
 	}
 	e.mu.Lock()
@@ -3105,8 +3175,18 @@ func wsUpgradeShape(method, proto, upgrade, connection, key, version string) boo
 }
 
 func validWSUpgrade(r *http.Request) bool {
+	// The ws library reads only the FIRST Connection header:
+	// joining every value here judged "Connection: keep-alive"
+	// + "Connection: Upgrade" valid, the library then hijacked
+	// and answered its own bare 400, and the returned conn was
+	// dropped -- a library error face plus a leaked fd/slot.
+	// Judge exactly what the library judges: the first value.
+	conn := ""
+	if vals := r.Header.Values("Connection"); len(vals) > 0 {
+		conn = vals[0]
+	}
 	return wsUpgradeShape(r.Method, r.Proto, r.Header.Get("Upgrade"),
-		strings.Join(r.Header.Values("Connection"), ","),
+		conn,
 		r.Header.Get("Sec-WebSocket-Key"), r.Header.Get("Sec-WebSocket-Version"))
 }
 
@@ -4340,6 +4420,28 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 		_ = conn.Close()
 		return
 	}
+	// Panic guard: a panic in classification or in the
+	// inbound's NewConnection used to leak the fd and the
+	// governor slot forever (the spawn guard recovered, the
+	// slot never came back; enough panics fill the cap).
+	// handedOff flips once ownership moves to the HTTP
+	// server / inbound onClose, which return the slot.
+	handedOff := false
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			_ = conn.Close()
+			e.releaseConnKey(key, false)
+		})
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			if !handedOff {
+				release()
+			}
+			panic(rec)
+		}
+	}()
 	_ = conn.SetReadDeadline(time.Now().Add(readHeaderTimeout))
 	var head []byte
 	buf := make([]byte, 4096)
@@ -4353,8 +4455,7 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 		}
 	}
 	if len(head) == 0 {
-		_ = conn.Close()
-		e.releaseConnKey(key, false)
+		release()
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
@@ -4365,17 +4466,16 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 		resp := e.badRequestResponse()
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_, _ = io.WriteString(conn, resp)
-		_ = conn.Close()
-		e.releaseConnKey(key, false)
+		release()
 		return
 	}
 	if classifyFront(head) == frontHTTP {
 		if !e.markConnHTTP(key) {
-			_ = conn.Close()
-			e.releaseConnKey(key, false)
+			release()
 			return
 		}
 		pc := &releaseConnWrap{e: e, key: key, http: true, Conn: &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(head), conn)}}
+		handedOff = true
 		if !cl.offer(pc) {
 			_ = pc.Close()
 		}
@@ -4389,19 +4489,22 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 	// the same answer the old loopback dial failure gave.
 	in := wsInboundByTag("reality")
 	if in == nil {
-		_ = conn.Close()
-		e.releaseConnKey(key, false)
+		release()
 		return
 	}
 	pc := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(head), conn)}
 	source := M.ParseSocksaddr(conn.RemoteAddr().String()).Unwrap()
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			_ = conn.Close()
-			e.releaseConnKey(key, false)
-		})
-	}
+	// Panic inside NewConnection: the deferred guard above
+	// only releases when not handed off, so flip the flag
+	// and let this local guard close+release on panic
+	// (release is once-guarded against onClose).
+	handedOff = true
+	defer func() {
+		if rec := recover(); rec != nil {
+			release()
+			panic(rec)
+		}
+	}()
 	// Pre-auth deadline: the classification deadline was
 	// cleared above, so a TLS peer that never finishes the
 	// REALITY handshake held its governor slot forever.
@@ -4507,6 +4610,17 @@ func (c *hostPeekConn) peek() {
 		c.err = io.EOF
 		return
 	}
+	if malformedHead(c.buf) {
+		// Before the rewrites: an OPTIONS * or failed-upgrade
+		// head carrying a malformed header used to be rewritten
+		// past this check and answered by Go's stock 400.
+		resp := c.e.badRequestResponse()
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.WriteString(c.Conn, resp)
+		c.buf = nil
+		c.err = io.EOF
+		return
+	}
 	if rewritten, ok := rewriteAsterisk(c.buf); ok {
 		// OPTIONS *: Go's server answers it itself (stock 200,
 		// or stock 400 without Host) before the handler runs.
@@ -4526,7 +4640,7 @@ func (c *hostPeekConn) peek() {
 		c.buf = rewritten
 		return
 	}
-	if malformedHead(c.buf) || missingHost(c.buf) {
+	if missingHost(c.buf) {
 		// fall through to site-style 400 below
 	} else {
 		return
@@ -4643,7 +4757,7 @@ func (e *engine) rewriteUpgradeClose(head []byte) ([]byte, bool) {
 		return ""
 	}
 	valid := wsUpgradeShape(fields[0], fields[2], hdr["upgrade"][0],
-		strings.Join(hdr["connection"], ","), first("sec-websocket-key"),
+		first("connection"), first("sec-websocket-key"),
 		first("sec-websocket-version")) &&
 		(path == e.wsPath(0) || path == e.wsPath(1) || path == e.wsPath(2))
 	if valid {
@@ -4718,6 +4832,21 @@ func malformedHead(head []byte) bool {
 	if len(fields) != 3 || strings.Count(lines[0], " ") != 2 {
 		return true
 	}
+	if !validToken(fields[0]) {
+		return true
+	}
+	// Request-target forms Go accepts: origin (/...),
+	// asterisk (*), absolute (scheme://...), and CONNECT
+	// authority-form. Anything else (bare "foo") is Go's
+	// stock 400 before the handler runs.
+	target := fields[1]
+	if !strings.HasPrefix(target, "/") && target != "*" &&
+		!strings.Contains(target, "://") && fields[0] != "CONNECT" {
+		return true
+	}
+	if i := strings.Index(target, "://"); i >= 0 && !validToken(target[:i]) {
+		return true
+	}
 	for i := 0; i < len(fields[1]); i++ {
 		if fields[1][i] == '%' && (i+2 >= len(fields[1]) || !isHexDigit(fields[1][i+1]) || !isHexDigit(fields[1][i+2])) {
 			return true
@@ -4737,10 +4866,10 @@ func malformedHead(head []byte) bool {
 			break
 		}
 		if line[0] == ' ' || line[0] == '\t' {
-			continue
+			return true // obs-fold: Go answers stock 400
 		}
 		name, value, ok := strings.Cut(line, ":")
-		if !ok || name == "" || strings.ContainsAny(name, " \t") {
+		if !ok || !validToken(name) {
 			return true
 		}
 		switch strings.ToLower(name) {
@@ -4774,6 +4903,27 @@ func malformedHead(head []byte) bool {
 		}
 	}
 	return false
+}
+
+// validToken reports whether s is an RFC 7230 token (method
+// and header names): Go's parser stock-400s anything else.
+func validToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func isHexDigit(c byte) bool {
@@ -5704,13 +5854,33 @@ func (in *wsInbound) Start(stage adapter.StartStage, scope *adapter.Scope) error
 // the session ends, and on every early failure path here, so
 // the slot is neither released at handshake time nor leaked.
 func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, onClose ...func()) {
+	var finishOnce sync.Once
 	finish := func() {
-		for _, f := range onClose {
-			if f != nil {
-				f()
+		finishOnce.Do(func() {
+			for _, f := range onClose {
+				if f != nil {
+					f()
+				}
 			}
-		}
+		})
 	}
+	// Panic guard (upgrade or NewConnection): close what we
+	// hold and return the governor slot, then re-panic for
+	// the handler guard. handedOff + finishOnce keep the
+	// normal session path from double-releasing.
+	var wsConn net.Conn
+	handedOff := false
+	defer func() {
+		if rec := recover(); rec != nil {
+			if wsConn != nil {
+				_ = wsConn.Close()
+			}
+			if !handedOff {
+				finish()
+			}
+			panic(rec)
+		}
+	}()
 	var earlyData []byte
 	var err error
 	// Encoded-length cap before decoding: the design limit is
@@ -5743,19 +5913,18 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, 
 		e.notFound(w)
 		return
 	}
-	wsConn, _, _, err := ws.UpgradeHTTP(r, w)
+	var upgraded net.Conn
+	upgraded, _, _, err = ws.UpgradeHTTP(r, w)
+	wsConn = upgraded
 	if err != nil {
 		finish()
-		// The upgrader may already have answered; if the
-		// connection was hijacked there is nothing to write to.
-		if _, hijacked := w.(http.Hijacker); hijacked {
-			if hj, ok := w.(interface {
-				Hijack() (net.Conn, *bufio.ReadWriter, error)
-			}); ok {
-				if conn, _, herr := hj.Hijack(); herr == nil {
-					_ = conn.Close()
-				}
-			}
+		// The upgrader hijacks before validating and may
+		// already have answered with its own bare error;
+		// the returned conn is the only handle left (a
+		// second Hijack always fails). Close it or the fd
+		// and front slot leak until the peer goes away.
+		if wsConn != nil {
+			_ = wsConn.Close()
 		}
 		return
 	}
@@ -5774,6 +5943,14 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, 
 	// early-data connections get the same bound.
 	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	metadata := adapter.InboundContext{Source: source}
+	handedOff = true
+	defer func() {
+		if rec := recover(); rec != nil {
+			_ = conn.Close()
+			finish()
+			panic(rec)
+		}
+	}()
 	in.inner.NewConnection(withHandoff(context.WithoutCancel(r.Context()), conn), conn, metadata,
 		func(error) {
 			_ = conn.Close()
@@ -6144,7 +6321,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 		}
 		if e.tunnelLiveLocked() > 0 {
 			if strings.Contains(line, "429") {
-				e.tunnelErr = redact(line)
+				e.tunnelErr = e.redactTunnelLocked(line)
 			}
 			e.mu.Unlock()
 			return false
@@ -6158,13 +6335,13 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			// and TG notice on each reconnect; only the
 			// error is recorded for the console.
 			e.tunnelUp, e.tunnelVerified = true, true
-			e.tunnelErr = redact(line)
+			e.tunnelErr = e.redactTunnelLocked(line)
 			e.clearTunnelLocationsLocked() // console must not show stale points
 			e.mu.Unlock()
 			return false
 		}
 		e.withdrawTunnelLocked()
-		e.tunnelErr = redact(line)
+		e.tunnelErr = e.redactTunnelLocked(line)
 		e.mu.Unlock()
 		if wasUp {
 			e.publishNodes()
@@ -6181,7 +6358,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			return false
 		}
 		if e.tunnelErr == "" || strings.Contains(line, "429") {
-			e.tunnelErr = redact(line)
+			e.tunnelErr = e.redactTunnelLocked(line)
 		}
 		e.mu.Unlock()
 	case strings.Contains(line, "429") || strings.Contains(line, "Too Many Requests") ||
@@ -6192,7 +6369,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			return false
 		}
 		if e.tunnelErr == "" || strings.Contains(line, "429") {
-			e.tunnelErr = redact(line)
+			e.tunnelErr = e.redactTunnelLocked(line)
 		}
 		throttle := time.Since(e.lastProblemLog) < 5*time.Minute
 		if !throttle {
@@ -6274,6 +6451,24 @@ func nextFixedRetry(prev time.Duration) time.Duration {
 func (e *engine) markFixedFailedLocked(fp string) {
 	e.fixedFailed, e.fixedFailedFP = true, fp
 	e.fixedRetryDelay = nextFixedRetry(e.fixedRetryDelay)
+	// Absolute deadline from the degrade moment: each quick
+	// round used to restart the full timer, so quick rounds
+	// dying faster than the delay postponed the fixed retry
+	// forever.
+	e.fixedRetryAt = time.Now().Add(e.fixedRetryDelay)
+}
+
+// fixedRetryWaitLocked is how long a degraded round still
+// waits before the fixed pair is retried; <=0 means due now.
+// Caller holds mu.
+func (e *engine) fixedRetryWaitLocked(now time.Time) time.Duration {
+	if e.fixedRetryAt.IsZero() {
+		if e.fixedRetryDelay > 0 {
+			return e.fixedRetryDelay
+		}
+		return nextFixedRetry(0)
+	}
+	return time.Until(e.fixedRetryAt)
 }
 
 func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
@@ -6296,15 +6491,23 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 	if e.fixedFailed && e.fixedFailedFP != fixedFP {
 		e.fixedFailed, e.fixedFailedFP = false, ""
 		e.fixedRetryDelay = 0
+		e.fixedRetryAt = time.Time{}
+	}
+	if e.fixedFailed && e.fixedFailedFP == fixedFP &&
+		!e.fixedRetryAt.IsZero() && !time.Now().Before(e.fixedRetryAt) {
+		// Deadline reached between quick rounds: this round
+		// is the fixed retry, not another quick round with a
+		// fresh timer.
+		e.fixedFailed = false
 	}
 	fixed := paired && !e.fixedFailed
 	e.tunnelFixed = fixed
 	e.tunnelErr = "" // a stale 429 must not stretch later backoffs
 	var retryAfter time.Duration
 	if paired && !fixed {
-		retryAfter = e.fixedRetryDelay
+		retryAfter = e.fixedRetryWaitLocked(time.Now())
 		if retryAfter <= 0 {
-			retryAfter = nextFixedRetry(0)
+			retryAfter = time.Second
 		}
 	}
 	hadLive := e.tunnelUp || e.tunnelHost != ""
@@ -6346,7 +6549,7 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 		configPath, cleanup, err = e.writeJSONTunnelConfig(token, domain)
 		if err != nil {
 			e.mu.Lock()
-			e.tunnelErr = redact(err.Error())
+			e.tunnelErr = e.redactTunnelLocked(err.Error())
 			e.markFixedFailedLocked(fixedFP)
 			e.mu.Unlock()
 			logf("site: remote connection unavailable, retrying")
@@ -6376,7 +6579,7 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 			configPath, cleanup, err = e.writeClearingTunnelConfig(fixed)
 			if err != nil {
 				e.mu.Lock()
-				e.tunnelErr = redact(err.Error())
+				e.tunnelErr = e.redactTunnelLocked(err.Error())
 				if fixed {
 					e.markFixedFailedLocked(fixedFP)
 				}
@@ -6519,7 +6722,7 @@ loop:
 	if errRun != nil {
 		e.mu.Lock()
 		if e.tunnelErr == "" {
-			e.tunnelErr = redact(errRun.Error())
+			e.tunnelErr = e.redactTunnelLocked(errRun.Error())
 		}
 		e.mu.Unlock()
 		logf("site: remote connection unavailable, retrying")
@@ -6538,6 +6741,7 @@ loop:
 		e.mu.Lock()
 		e.fixedFailed, e.fixedFailedFP = false, ""
 		e.fixedRetryDelay = 0
+		e.fixedRetryAt = time.Time{}
 		e.mu.Unlock()
 	}
 	return manualRestart, everRegistered
@@ -7213,7 +7417,7 @@ func statusJSONFor(e *engine) string {
 	raw, _ := json.Marshal(map[string]any{
 		"running": true, "port": e.port,
 		"remote_up": up, "remote_host_known": hostKnown,
-		"remote_error":    redact(terr),
+		"remote_error":    e.redactTunnel(terr),
 		"remote_restarts": trestarts, "heal_count": heals,
 		"health": health, "uptime_s": e.uptimeSec(),
 		"build_version": buildVersion,

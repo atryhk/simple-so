@@ -2614,11 +2614,35 @@ func (e *engine) tgSend(text string) error {
 	if token == "" || chat == "" {
 		return &tgError{permanent: true, msg: "not configured"}
 	}
-	for _, chunk := range tgChunks(text) {
-		if err := e.tgSendOne(token, chat, chunk); err != nil {
+	chunks := tgChunks(text)
+	// Resume mid-notice: a transient failure on chunk k used
+	// to resend chunks 0..k-1 on every retry. Same text hash
+	// resumes after the last delivered chunk; new text resets.
+	sum := sha256.Sum256([]byte(text))
+	key := fmt.Sprintf("%x", sum[:8])
+	e.mu.Lock()
+	start := 0
+	if e.tgChunkKey == key && e.tgChunkSent < len(chunks) {
+		start = e.tgChunkSent
+	} else {
+		e.tgChunkKey, e.tgChunkSent = key, 0
+	}
+	e.mu.Unlock()
+	for i := start; i < len(chunks); i++ {
+		if err := e.tgSendOne(token, chat, chunks[i]); err != nil {
 			return err
 		}
+		e.mu.Lock()
+		if e.tgChunkKey == key {
+			e.tgChunkSent = i + 1
+		}
+		e.mu.Unlock()
 	}
+	e.mu.Lock()
+	if e.tgChunkKey == key {
+		e.tgChunkKey, e.tgChunkSent = "", 0
+	}
+	e.mu.Unlock()
 	return nil
 }
 
@@ -2690,7 +2714,8 @@ func (e *engine) tgFetchChatID() (string, error) {
 	defer resp.Body.Close()
 	var body struct {
 		Result []struct {
-			Message *struct {
+			UpdateID int64 `json:"update_id"`
+			Message  *struct {
 				Chat struct {
 					ID int64 `json:"id"`
 				} `json:"chat"`
@@ -2700,12 +2725,36 @@ func (e *engine) tgFetchChatID() (string, error) {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
 		return "", err
 	}
+	chatID := ""
+	var maxUpdate int64
 	for i := len(body.Result) - 1; i >= 0; i-- {
-		if m := body.Result[i].Message; m != nil && m.Chat.ID != 0 {
-			return strconv.FormatInt(m.Chat.ID, 10), nil
+		if body.Result[i].UpdateID > maxUpdate {
+			maxUpdate = body.Result[i].UpdateID
+		}
+		if chatID == "" {
+			if m := body.Result[i].Message; m != nil && m.Chat.ID != 0 {
+				chatID = strconv.FormatInt(m.Chat.ID, 10)
+			}
 		}
 	}
-	return "", fmt.Errorf("no message yet: send any message to the bot first")
+	if chatID == "" {
+		return "", fmt.Errorf("no message yet: send any message to the bot first")
+	}
+	// Acknowledge with offset=max+1: without it every fetch
+	// re-read the same updates and a stale chat could win
+	// forever. Best-effort; the id is already in hand.
+	if maxUpdate > 0 {
+		ackURL := tgAPIBase() + "/bot" + token + "/getUpdates?offset=" +
+			strconv.FormatInt(maxUpdate+1, 10)
+		if ackReq, err := http.NewRequest(http.MethodGet, ackURL, nil); err == nil {
+			ackReq.Header.Set("User-Agent", e.outboundUA())
+			if ackResp, err := client.Do(ackReq); err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(ackResp.Body, 4096))
+				ackResp.Body.Close()
+			}
+		}
+	}
+	return chatID, nil
 }
 
 // Test seams (shrunk by unit tests; production values stand).
@@ -2810,6 +2859,9 @@ func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string)
 			e.tgRetryNext = 0
 			e.tgLastError = "TG 通知发送失败（" + te.msg + "），已停止重试；检查 Bot Token / Chat ID 后保存或点测试通知。"
 		} else {
+			if pendingForce {
+				e.tgTimerForce = true
+			}
 			if e.tgRetryNext <= 0 {
 				e.tgRetryNext = tgRetryBase
 			}
@@ -2832,6 +2884,9 @@ func (e *engine) tgNotifyBundle(force bool, bundle publishBundle) (bool, string)
 			recordConsoleDiag("notice delivery permanent failure: " + te.msg)
 		}
 		if pending && (err == nil || permanent) {
+			e.mu.Lock()
+			e.tgTimerForce = false
+			e.mu.Unlock()
 			// Permanent failure used to swallow the pending
 			// request whole: it may carry newer content or a
 			// forced test send, neither of which the failed
@@ -2854,7 +2909,18 @@ func (e *engine) scheduleTGLocked(wait time.Duration) {
 	if e.tgTimer != nil {
 		e.tgTimer.Stop()
 	}
-	e.tgTimer = time.AfterFunc(wait, func() { guarded("notice-timer", func() { e.tgNotifyReady(false) }) })
+	// A forced test notice queued behind a transient failure
+	// used to lose its force on the retry timer and then be
+	// fingerprint-suppressed as if it were a routine notice.
+	force := e.tgTimerForce
+	e.tgTimer = time.AfterFunc(wait, func() {
+		guarded("notice-timer", func() {
+			e.mu.Lock()
+			e.tgTimerForce = false
+			e.mu.Unlock()
+			e.tgNotifyReady(force)
+		})
+	})
 }
 
 // tgReadyText builds the notice from one snapshot only, so the
@@ -3464,6 +3530,35 @@ func resolveConsolePath(rel string) (string, string, error) {
 	return out, filepath.ToSlash(relOut), nil
 }
 
+// resolveConsoleDeletePath resolves a delete target without
+// following the final component: an external or broken
+// symlink inside the root must be deletable as a link, while
+// a symlinked parent escaping the root still refuses.
+func resolveConsoleDeletePath(rel string) (string, string, error) {
+	root := consoleFileRoot()
+	clean := filepath.Clean("/" + strings.TrimSpace(rel))
+	if clean == "/" {
+		return "", "", errors.New("路径不对")
+	}
+	full := filepath.Join(root, clean)
+	parent, err := filepath.EvalSymlinks(filepath.Dir(full))
+	if err != nil {
+		return "", "", errors.New("路径不对")
+	}
+	if parent != root && !strings.HasPrefix(parent, root+string(filepath.Separator)) {
+		return "", "", errors.New("路径超出工作目录")
+	}
+	out := filepath.Join(parent, filepath.Base(full))
+	if _, err := os.Lstat(out); err != nil {
+		return "", "", errors.New("不存在")
+	}
+	relOut, err := filepath.Rel(root, out)
+	if err != nil {
+		return "", "", errors.New("路径不对")
+	}
+	return out, filepath.ToSlash(relOut), nil
+}
+
 const consoleFileCap = 512 << 10
 
 func consoleFileList(full, rel string) (map[string]any, error) {
@@ -3984,7 +4079,10 @@ func cleanupOldFiles(dir string, now time.Time) int {
 		}
 		name := en.Name()
 		if en.IsDir() {
-			if path != dir && (name == browserDlDir || name == browserProfileDir) {
+			if path != dir && (name == browserDlDir || name == browserProfileDir ||
+				name == browserProfileDir+".bak" || name == browserDlDir+".bak") {
+				// .bak is the owner's backed-up profile: its
+				// .log/.bad-* contents are not housekeeping's.
 				return filepath.SkipDir
 			}
 			if name == ".tmp-browser-new" && !browserBusy {
@@ -4059,21 +4157,22 @@ func (e *engine) cronLoop() {
 		case <-time.After(10 * time.Second):
 		}
 		now := time.Now()
+		// Cron dispatch first: the cleanup walk can take a
+		// whole minute on a big tree, and running it before
+		// the minute check skipped that minute's jobs.
+		if key := now.Format("2006-01-02 15:04"); key != lastMin {
+			lastMin = key
+			for _, j := range e.cronJobs() {
+				if j.On && cronDue(j.Expr, now) {
+					job := j
+					spawn("cron-job", func() { e.runCronJob(job, false) })
+				}
+			}
+		}
 		e.monitorState() // keep spark history warm server-side
 		if lastClean.IsZero() || now.Sub(lastClean) >= 6*time.Hour {
 			lastClean = now
 			cleanupOldFiles(consoleFileRoot(), now)
-		}
-		if key := now.Format("2006-01-02 15:04"); key == lastMin {
-			continue
-		} else {
-			lastMin = key
-		}
-		for _, j := range e.cronJobs() {
-			if j.On && cronDue(j.Expr, now) {
-				job := j
-				spawn("cron-job", func() { e.runCronJob(job, false) })
-			}
 		}
 	}
 }
@@ -4604,6 +4703,15 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (t *tailBuffer) snapshot() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}
+
 func (t *tailBuffer) tail() string {
 	if t == nil {
 		return ""
@@ -4682,7 +4790,18 @@ func (c *cappedWriter) Write(p []byte) (int, error) {
 // to a Chromium using our profile dir (an orphan left by a
 // server restart, still holding the profile lock).
 func browserCmdlineMatch(cmdline, profile string) bool {
-	return profile != "" && strings.Contains(cmdline, "--user-data-dir="+profile)
+	if profile == "" {
+		return false
+	}
+	// Exact argument boundary: substring matching also
+	// killed browsers on cache-profile.bak / profile2.
+	needle := "--user-data-dir=" + profile
+	for _, arg := range strings.Fields(cmdline) {
+		if arg == needle {
+			return true
+		}
+	}
+	return false
 }
 
 func killOrphanBrowsers(profile string) {
@@ -4726,6 +4845,18 @@ type browserMgr struct {
 	frameAt   time.Time
 	frameCh   chan struct{} // closed+replaced on each new frame (long-poll wakeup)
 	lastURL   string
+	// exited/exitErr are written by the crash watch under mu;
+	// reading cmd.ProcessState directly raced cmd.Wait.
+	exited  bool
+	exitErr string
+	// xvfbWait reaps Xvfb exactly once (stopLocked and the
+	// start-failure path both used to Wait the same Cmd).
+	xvfbWait func()
+	// scriptMu serializes userscript saves/injections.
+	scriptMu sync.Mutex
+	// lastURL persistence throttle (stream mode).
+	persistedURL string
+	persistedAt  time.Time
 }
 
 var browserState browserMgr
@@ -5120,8 +5251,20 @@ func (m *browserMgr) claimBusy(starting bool, msg string) bool {
 		return false
 	}
 	m.dlBusy, m.starting, m.dlPct, m.dlMsg = true, starting, 0, msg
+	m.stopReq = false // a fresh claim supersedes an old stop press
 	return true
 }
+
+// browserStopRequested reports a stop press during a long
+// download/lib-fill stage; those stages poll it and abort
+// instead of running to completion behind the stop button.
+func browserStopRequested() bool {
+	browserState.mu.Lock()
+	defer browserState.mu.Unlock()
+	return browserState.stopReq
+}
+
+var errBrowserStopped = errors.New("已停止")
 
 // finishBusy releases the busy slot. A non-empty msg replaces
 // the progress line (error text / started); empty keeps the
@@ -5149,7 +5292,7 @@ func (m *browserMgr) runningLocked() bool {
 		return false
 	default:
 	}
-	if m.cmd != nil && m.cmd.ProcessState != nil && m.cmd.ProcessState.Exited() {
+	if m.exited {
 		return false
 	}
 	return true
@@ -5349,6 +5492,7 @@ var browserLibSkip = map[string]bool{
 type debPkg struct {
 	filename string
 	depends  string
+	provides string
 	sha256   string
 	version  string
 }
@@ -5482,12 +5626,19 @@ func parseDebIndex(rd io.Reader, idx *debIndex) error {
 				name, filename, depends, provides, sha, version = "", "", "", "", "", ""
 				return
 			}
-			for k, v := range idx.prov {
-				if v == name {
-					delete(idx.prov, k)
+			// Only a same-name replacement can orphan Provides
+			// entries; scanning the whole prov map for every
+			// package was O(pkgs x provides) (20k packages =
+			// 14.7s). Drop just the old copy's provides.
+			if old, ok := idx.pkgs[name]; ok {
+				for _, p := range strings.Split(old.provides, ",") {
+					fields := strings.Fields(strings.TrimSpace(p))
+					if len(fields) > 0 && idx.prov[fields[0]] == name {
+						delete(idx.prov, fields[0])
+					}
 				}
 			}
-			idx.pkgs[name] = debPkg{filename: filename, depends: depends, sha256: sha, version: version}
+			idx.pkgs[name] = debPkg{filename: filename, depends: depends, provides: provides, sha256: sha, version: version}
 			for _, p := range strings.Split(provides, ",") {
 				fields := strings.Fields(strings.TrimSpace(p))
 				if len(fields) > 0 {
@@ -5552,6 +5703,9 @@ func fetchDebIndex(client *http.Client) (*debIndex, error) {
 	var totalPlain int64
 	for _, suite := range []string{"jammy", "jammy-updates", "jammy-security"} {
 		for _, comp := range []string{"main", "universe"} {
+			if browserStopRequested() {
+				return nil, errBrowserStopped
+			}
 			u := base + "dists/" + suite + "/" + comp + "/binary-" + arch + "/Packages.gz"
 			resp, err := client.Get(u)
 			if err != nil {
@@ -5967,6 +6121,14 @@ func (idx *debIndex) installPkgs(client *http.Client, names []string) error {
 		go func(name string) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			if browserStopRequested() {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = errBrowserStopped
+				}
+				mu.Unlock()
+				return
+			}
 			p := idx.pkgs[name]
 			var raw []byte
 			var err error
@@ -6042,6 +6204,18 @@ func smokeBrowser(bin, root string, args ...string) (string, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = browserEnv(root)
+	// A grandchild inheriting the output pipe used to hold
+	// CombinedOutput past the context deadline forever:
+	// kill the whole group and bound the pipe wait.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
@@ -6142,6 +6316,9 @@ func browserCertsReady(certDir, libDir string) bool {
 // ensureLibs is the check-and-fill loop: smoke, parse the
 // missing soname, install its closure, smoke again.
 func ensureLibs(bin, root string, client *http.Client, seeds []string, smokeArgs ...string) (string, error) {
+	if browserStopRequested() {
+		return "", errBrowserStopped
+	}
 	out, err := smokeBrowser(bin, root, smokeArgs...)
 	if err == nil || strings.Contains(out, "use: X") {
 		return out, nil
@@ -6172,6 +6349,9 @@ func ensureLibs(bin, root string, client *http.Client, seeds []string, smokeArgs
 	}
 	tried := map[string]bool{}
 	for round := 0; round < 16; round++ {
+		if browserStopRequested() {
+			return "", errBrowserStopped
+		}
 		out, err = smokeBrowser(bin, root, smokeArgs...)
 		if err == nil || strings.Contains(out, "use: X") {
 			return out, nil
@@ -6381,6 +6561,9 @@ func downloadBrowser(kind string) error {
 		}
 	}
 	if existing != "" {
+		if browserStopRequested() {
+			return errBrowserStopped
+		}
 		ver, err := ensureBrowserLibs(existing, root, client)
 		if err != nil {
 			return err
@@ -6424,6 +6607,11 @@ func downloadBrowser(kind string) error {
 	var done int64
 	buf := make([]byte, 256<<10)
 	for {
+		if browserStopRequested() {
+			out.Close()
+			os.Remove(tmpZip)
+			return errBrowserStopped
+		}
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, werr := out.Write(buf[:n]); werr != nil {
@@ -6455,6 +6643,9 @@ func downloadBrowser(kind string) error {
 		return err
 	}
 	defer os.Remove(tmpZip)
+	if browserStopRequested() {
+		return errBrowserStopped
+	}
 	browserState.setDl(92, "解压中…")
 	tmpDir := filepath.Join(root, ".tmp-browser-new")
 	_ = os.RemoveAll(tmpDir)
@@ -6554,8 +6745,17 @@ func normalizeBrowserURL(raw string) string {
 	if i := strings.IndexAny(host, "/?#"); i >= 0 {
 		host = host[:i]
 	}
-	if strings.HasPrefix(host, "localhost") || strings.HasPrefix(host, "127.") ||
-		strings.HasPrefix(host, "192.168.") || strings.HasPrefix(host, "10.") {
+	// Boundary-checked: localhost.evil.com / 127.0.0.1.evil.com
+	// are public names and must get https, not http.
+	hostOnly := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		hostOnly = h
+	}
+	if strings.EqualFold(hostOnly, "localhost") {
+		return "http://" + u
+	}
+	if ip := net.ParseIP(strings.Trim(hostOnly, "[]")); ip != nil &&
+		(ip.IsLoopback() || ip.IsPrivate()) {
 		return "http://" + u
 	}
 	return "https://" + u
@@ -6578,10 +6778,15 @@ func (m *browserMgr) stopLocked() {
 		}
 	}
 	if m.xvfb != nil {
-		x := m.xvfb
-		go func() { _ = x.Wait() }()
+		if m.xvfbWait != nil {
+			go m.xvfbWait()
+		} else {
+			x := m.xvfb
+			go func() { _ = x.Wait() }()
+		}
 	}
 	m.cmd, m.xvfb, m.mode, m.scriptID, m.logTail = nil, nil, "", "", nil
+	m.xvfbWait = nil
 	m.frame, m.frameJPEG, m.frameAt = "", nil, time.Time{}
 	m.frameSeq++
 	if m.frameCh != nil {
@@ -6650,7 +6855,10 @@ func browserOnEvent(cdp *cdpClient) func(string, json.RawMessage) {
 				browserState.setFrameLocked(ev.Data)
 			}
 			browserState.mu.Unlock()
-			cdp.notify("Page.screencastFrameAck",
+			// Goroutine: a wedged write must not stall
+			// readLoop (every later frame/response queues
+			// behind the ack otherwise).
+			go cdp.notify("Page.screencastFrameAck",
 				map[string]any{"sessionId": ev.SessionID})
 		case "Page.frameNavigated":
 			var ev struct {
@@ -6879,12 +7087,17 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 	browserState.mu.Unlock()
 	root := consoleFileRoot()
 	var xvfbCmd *exec.Cmd
+	var xvfbWait func()
 	disp := ""
 	fail := func(err error) error {
 		for _, c := range []*exec.Cmd{xvfbCmd} {
 			if c != nil && c.Process != nil {
 				_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
-				_ = c.Wait()
+				if xvfbWait != nil {
+					xvfbWait() // once: stopLocked may race us
+				} else {
+					_ = c.Wait()
+				}
 			}
 		}
 		if disp != "" {
@@ -6944,14 +7157,18 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		if xcwd != "" {
 			xc.Dir = xcwd
 		}
-		var xlog bytes.Buffer
-		xc.Stderr = &xlog
+		// tailBuffer, not bytes.Buffer: exec copies stderr
+		// from another goroutine while we read the message.
+		xlog := &tailBuffer{}
+		xc.Stderr = xlog
 		xc.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		xc.WaitDelay = 2 * time.Second
 		if err := xc.Start(); err != nil {
 			return fmt.Errorf("Xvfb 启动失败: %v", err)
 		}
 		xvfbCmd = xc
+		var xvfbOnce sync.Once
+		xvfbWait = func() { xvfbOnce.Do(func() { _ = xc.Wait() }) }
 		env = append(env, "DISPLAY="+disp)
 		// Verify it actually came up; a dead Xvfb otherwise
 		// surfaces as a mute Chrome CDP timeout.
@@ -6973,7 +7190,7 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 			}
 		}
 		if !alive {
-			msg := strings.TrimSpace(xlog.String())
+			msg := strings.TrimSpace(xlog.snapshot())
 			if len(msg) > 300 {
 				msg = msg[len(msg)-300:]
 			}
@@ -7097,6 +7314,8 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 	}
 	browserState.mu.Lock()
 	browserState.cmd, browserState.xvfb, browserState.disp = cmd, xvfbCmd, disp
+	browserState.xvfbWait = xvfbWait
+	browserState.exited, browserState.exitErr = false, ""
 	browserState.cdp = cdp
 	browserState.logTail = logTail
 	browserState.mode = mode
@@ -7110,6 +7329,10 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		}
 		browserState.mu.Lock()
 		if browserState.cmd == cmd {
+			browserState.exited = true
+			if werr != nil {
+				browserState.exitErr = werr.Error()
+			}
 			browserState.stopLocked()
 			msg := "浏览器已退出（崩溃或被系统杀掉），可重新启动"
 			if tail := logTail.tail(); tail != "" {
@@ -7146,11 +7369,17 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		// the report carries the signal (SIGILL/SIGSEGV/OOM),
 		// not just the last stderr line (crashpad cpufreq
 		// noise on king's box hid the real death).
-		for i := 0; i < 10 && cmd.ProcessState == nil; i++ {
+		for i := 0; i < 10; i++ {
+			browserState.mu.Lock()
+			exited, exitErr := browserState.exited, browserState.exitErr
+			browserState.mu.Unlock()
+			if exited {
+				if exitErr != "" {
+					err = fmt.Errorf("%v（进程 %s）", err, exitErr)
+				}
+				break
+			}
 			time.Sleep(200 * time.Millisecond)
-		}
-		if cmd.ProcessState != nil {
-			err = fmt.Errorf("%v（进程 %s）", err, cmd.ProcessState.String())
 		}
 		browserState.mu.Lock()
 		if browserState.cmd == cmd {
@@ -7171,11 +7400,13 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 	script := e.saved.BrowserScript
 	e.mu.Unlock()
 	if strings.TrimSpace(script) != "" {
+		browserState.scriptMu.Lock()
 		if res, err := cdp.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": script}); err == nil {
 			browserState.mu.Lock()
 			browserState.scriptID, _ = res["identifier"].(string)
 			browserState.mu.Unlock()
 		}
+		browserState.scriptMu.Unlock()
 	}
 	startScreencast(cdp)
 	// Restore last page (persistence across console close /
@@ -7192,6 +7423,29 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 	browserState.mu.Unlock()
 	_, _ = cdp.call("Page.navigate", map[string]any{"url": home})
 	return nil
+}
+
+// persistBrowserURL saves the current page for restore after
+// restart. Stream mode never called the shot path that used
+// to persist link-click navigations, so they were lost.
+// Throttled: at most one write per 2s and only on change.
+func (e *engine) persistBrowserURL(force bool) {
+	browserState.mu.Lock()
+	href := browserState.lastURL
+	if href == "" || href == browserState.persistedURL ||
+		(!force && time.Since(browserState.persistedAt) < 2*time.Second) {
+		browserState.mu.Unlock()
+		return
+	}
+	browserState.mu.Unlock()
+	if err := e.updateSaved(func(next *settings) error {
+		next.BrowserURL = href
+		return nil
+	}); err == nil {
+		browserState.mu.Lock()
+		browserState.persistedURL, browserState.persistedAt = href, time.Now()
+		browserState.mu.Unlock()
+	}
 }
 
 func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc *json.Encoder) {
@@ -7359,6 +7613,11 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 			_ = enc.Encode(map[string]string{"error": "油猴脚本太长，最多 128KB"})
 			return
 		}
+		// Serialized: concurrent saves used to interleave
+		// remove/add and inject the script twice (or leave
+		// the older one registered).
+		browserState.scriptMu.Lock()
+		defer browserState.scriptMu.Unlock()
 		if err := e.updateSaved(func(next *settings) error {
 			next.BrowserScript = body.Script
 			return nil
@@ -7369,21 +7628,36 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 		browserState.mu.Lock()
 		cdp, oldID := browserState.cdp, browserState.scriptID
 		browserState.scriptID = ""
+		running := browserState.runningLocked()
 		browserState.mu.Unlock()
-		if cdp != nil {
-			if oldID != "" {
-				_, _ = cdp.call("Page.removeScriptToEvaluateOnNewDocument", map[string]any{"identifier": oldID})
-			}
-			if strings.TrimSpace(body.Script) != "" {
-				if res, err := cdp.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": body.Script}); err == nil {
-					browserState.mu.Lock()
-					browserState.scriptID, _ = res["identifier"].(string)
-					browserState.mu.Unlock()
-				}
-				_, _ = cdp.eval(body.Script)
+		if cdp == nil || !running {
+			_ = enc.Encode(map[string]string{"ok": "油猴脚本已保存（浏览器启动后自动注入）"})
+			return
+		}
+		injected := true
+		if oldID != "" {
+			if _, err := cdp.call("Page.removeScriptToEvaluateOnNewDocument", map[string]any{"identifier": oldID}); err != nil {
+				injected = false
 			}
 		}
-		_ = enc.Encode(map[string]string{"ok": "油猴脚本已保存并注入（新页面自动生效）"})
+		if strings.TrimSpace(body.Script) != "" {
+			res, err := cdp.call("Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": body.Script})
+			if err != nil {
+				injected = false
+			} else {
+				browserState.mu.Lock()
+				browserState.scriptID, _ = res["identifier"].(string)
+				browserState.mu.Unlock()
+				if _, err := cdp.eval(body.Script); err != nil {
+					injected = false
+				}
+			}
+		}
+		if injected {
+			_ = enc.Encode(map[string]string{"ok": "油猴脚本已保存并注入（新页面自动生效）"})
+		} else {
+			_ = enc.Encode(map[string]string{"ok": "油猴脚本已保存，但注入当前页面失败（新页面/重启浏览器后生效）"})
+		}
 		return
 	}
 	browserState.mu.Lock()
@@ -7425,6 +7699,7 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 		for {
 			jpeg, newSeq, changed := waitFrameJPEG(seq, 15*time.Second)
 			seq = newSeq
+			e.persistBrowserURL(false)
 			browserState.mu.Lock()
 			running := browserState.cdp == cdp && browserState.runningLocked()
 			browserState.mu.Unlock()
@@ -7526,6 +7801,13 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 		}
 	case "back":
 		_, err = cdp.eval("history.back()")
+		if err == nil {
+			// frameNavigated lands async; persist after it.
+			spawn("browser-url-persist", func() {
+				time.Sleep(800 * time.Millisecond)
+				e.persistBrowserURL(true)
+			})
+		}
 	case "reload":
 		_, err = cdp.call("Page.reload", nil)
 	case "click":
@@ -7608,11 +7890,17 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 			_ = enc.Encode(res)
 			return true
 		}
+		if !info.Mode().IsRegular() {
+			// FIFO/device: Stat size 0 passed the cap and
+			// ReadFile blocked forever.
+			_ = enc.Encode(map[string]string{"error": "不是普通文件，不能在线编辑"})
+			return true
+		}
 		if info.Size() > consoleFileCap {
 			_ = enc.Encode(map[string]string{"error": "文件太大，最多打开 512KB"})
 			return true
 		}
-		raw, err := os.ReadFile(full)
+		raw, err := readFileCapped(full, consoleFileCap)
 		if err != nil || !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
 			_ = enc.Encode(map[string]string{"error": "二进制文件，不能在线编辑"})
 			return true
@@ -7655,6 +7943,11 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 			return true
 		}
 		full, rel, err := resolveConsolePath(body.Path)
+		if body.Op == "delete" {
+			// Resolve first refused external/broken links,
+			// so the rawFull branch below never ran.
+			full, rel, err = resolveConsoleDeletePath(body.Path)
+		}
 		if err != nil || rel == "" {
 			_ = enc.Encode(map[string]string{"error": "路径不对"})
 			return true
@@ -7673,12 +7966,8 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 			}
 			_ = enc.Encode(map[string]string{"ok": "已建目录 " + rel})
 		case "delete":
-			// Deleting a symlink deletes the link itself, not
-			// its (resolved) target.
-			rawFull := filepath.Join(consoleFileRoot(), filepath.Clean("/"+strings.TrimSpace(body.Path)))
-			if info, err := os.Lstat(rawFull); err == nil && info.Mode()&os.ModeSymlink != 0 {
-				full = rawFull
-			}
+			// full is the link itself (resolveConsoleDeletePath
+			// never follows the final component).
 			if err := os.Remove(full); err != nil {
 				_ = enc.Encode(map[string]string{"error": "删除失败（目录须为空）"})
 				return true
@@ -7890,7 +8179,8 @@ const F=['argo_port','argo_domain','argo_auth','node_host','node_port','preferre
 const S=['tunnel_enable','tg_enable','early_data','tunnel_protocol','tunnel_probe','perf_mode'];
 let msgTimer=null;function msg(t){const m=document.getElementById('msg');m.textContent=t||'';m.style.display=t?'block':'none';const toast=document.getElementById('toast');toast.textContent=t||'';toast.style.display=t?'block':'none';clearTimeout(msgTimer);if(t)msgTimer=setTimeout(()=>{toast.style.display='none'},4000)}
 function esc(t){const d=document.createElement('span');d.textContent=t==null?'':String(t);return d.innerHTML.replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
-function tSignal(ms){try{return tSignal(ms)}catch(e){const c=new AbortController();setTimeout(()=>c.abort(),ms);return c.signal}}
+function tSignal(ms){try{return AbortSignal.timeout(ms)}catch(e){const c=new AbortController();setTimeout(()=>c.abort(),ms);return c.signal}}
+function encq(s){return encodeURIComponent(s).replace(/'/g,'%27').replace(/\(/g,'%28').replace(/\)/g,'%29')}
 function copyFallback(s){const ta=document.createElement('textarea');ta.value=s;ta.readOnly=true;ta.style.position='fixed';ta.style.top='0';ta.style.left='0';ta.style.opacity='0';ta.style.fontSize='16px';document.body.appendChild(ta);try{ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);return document.execCommand('copy')}catch(e){return false}finally{ta.remove()}}
 async function copyText(t,name){const s=t||'';if(!s){msg(name+'暂不可用（等公网地址/隧道注册）');return}try{if(window.isSecureContext&&navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(s)}else if(!copyFallback(s)){throw 0}msg(name+'已复制')}catch(e){if(copyFallback(s))msg(name+'已复制');else msg('复制失败，请长按手动复制')}}
 async function load(n){n=n||0;let r;try{r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:tSignal(10000)})}catch(e){if(n<3){setTimeout(()=>load(n+1),2500);return}msg('状态获取失败');return}
@@ -7920,7 +8210,7 @@ async function act(a){msg('处理中…');try{const r=await fetch(location.pathn
 if(j.chat_id){document.getElementById('chat_id').value=j.chat_id;msg('Chat ID 已填入，记得保存')}else{msg(j.error||j.ok||'完成');if(a==='refresh')setTimeout(load,4000)}}
 catch(e){msg('请求失败')}}
 function memText(s){return '内存 RSS '+(s.mem_rss_mb||0)+' / 软上限 '+(s.mem_soft_mb||'-')+' / 上限 '+(s.mem_limit_mb||'-')+' MB（'+(s.mem_mode_label||'自动')+' · '+(s.mem_source_label||'')+' · GC '+(s.mem_gc||'-')+'）'}
-async function refreshMem(){try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:tSignal(10000)});if(!r.ok)return;const s=await r.json();state=s;const el=document.getElementById('memInfo');if(el)el.textContent='当前 '+memText(s)+'（每 5 秒刷新）';
+let memSeq=0;async function refreshMem(){const my=++memSeq;try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:tSignal(10000)});if(!r.ok||my!==memSeq)return;const s=await r.json();if(my!==memSeq)return;state=s;const el=document.getElementById('memInfo');if(el)el.textContent='当前 '+memText(s)+'（每 5 秒刷新）';
 const tloc=(s.tunnel_locations&&s.tunnel_locations.length)?' · 节点 '+s.tunnel_locations.join('/'):'';
 document.getElementById('sub').textContent='运行 '+s.uptime+' · '+memText(s)+' · '+(s.core_healthy===false?'核心不健康，自愈中':(s.tunnel_up?'隧道已注册'+tloc:(s.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册')));
 document.getElementById('nodes').innerHTML=s.node_names.length?s.node_names.map(n=>'<div class="row"><span>'+esc(n)+'</span><span class="badge on">已公布</span></div>').join(''):'<div class="row"><span>暂无可公布节点（等公网地址/隧道注册）</span></div>';
@@ -7943,14 +8233,14 @@ c.width=c.clientWidth*dpr;c.height=72*dpr;const x=c.getContext('2d');x.scale(dpr
 [[0,'#222'],[1,'#1a9e54']].forEach(function(cfg){x.beginPath();x.strokeStyle=cfg[1];x.lineWidth=1.6;
 hist.forEach(function(p,i){const px=W-(hist.length-1-i)*W/179,py=H-3-p[cfg[0]]*(H-6)/100;i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()})}
 let curDir='',curFile='',curItems=[];
-async function loadFiles(p){try{const r=await fetch(location.pathname+'/api/'+'fi'+'les?path='+encodeURIComponent(p||''));const j=await r.json();
+let filesSeq=0;async function loadFiles(p){const my=++filesSeq;try{const r=await fetch(location.pathname+'/api/'+'fi'+'les?path='+encodeURIComponent(p||''));const j=await r.json();if(my!==filesSeq)return;
 if(j.error){msg(j.error);return}if(!j.dir){curFile=j.path;document.getElementById('editor').style.display='block';
 document.getElementById('edName').textContent=j.path;document.getElementById('edText').value=j.content;return}
 curDir=j.path;curItems=j.items||[];document.getElementById('crumb').textContent='/'+curDir;
-let h='';if(curDir)h+='<div class="frow" onclick="loadFiles(decodeURIComponent(\''+encodeURIComponent(j.parent)+'\'))"><span>↩ 上级</span></div>';
-h+=j.items.map(function(it){const full=(curDir?curDir+'/':'')+it.name;const q=encodeURIComponent(full);
+let h='';if(curDir)h+='<div class="frow" onclick="loadFiles(decodeURIComponent(\''+encq(j.parent)+'\'))"><span>↩ 上级</span></div>';
+h+=j.items.map(function(it){const full=(curDir?curDir+'/':'')+it.name;const q=encq(full);
 return '<div class="frow" onclick="loadFiles(decodeURIComponent(\''+q+'\'))"><span class="fname">'+(it.dir?'▸ ':'')+esc(it.name)+'</span><small class="fmeta"><span>'+(it.dir?'目录':fmtFileSize(it.size))+'</span><a class="fdel" href="#" onclick="event.stopPropagation();delFile(decodeURIComponent(\''+q+'\'));return false">删</a></small></div>'}).join('');
-if(j.truncated)h+='<div class="hint">目录较大，只显示前 500 项</div>';document.getElementById('flist').innerHTML=h||'<div class="hint">空目录</div>'}catch(e){msg('文件列表获取失败')}}
+if(j.truncated)h+='<div class="hint">目录较大，只显示前 500 项</div>';document.getElementById('flist').innerHTML=h||'<div class="hint">空目录</div>'}catch(e){if(my===filesSeq)msg('文件列表获取失败')}}
 function closeEditor(){document.getElementById('editor').style.display='none';curFile=''}
 async function fileOp(op,path,content){const r=await fetch(location.pathname+'/api/'+'fi'+'le',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:op,path:path,content:content||''})});return await r.json()}
 async function saveFile(){if(!curFile)return;const j=await fileOp('save',curFile,document.getElementById('edText').value);msg(j.error||j.ok);if(!j.error)loadFiles(curDir)}
@@ -8016,7 +8306,7 @@ async function bwUninstall(){if(!confirm('删除已下载的浏览器本体（�
 async function bwStart(){const md=document.getElementById('bwMode').value;try{const j=await bwApi({op:'start',mode:md,force:document.getElementById('bwForce').checked});bwNote(j.error||('启动中（'+(md==='headful'?'有头':'无头')+'），进度看上面状态行'))}catch(e){bwNote('启动请求失败，看上面状态行')}bwStatus()}
 function bwResync(){const now=Date.now();if(now-bwSyncAt>3000){bwSyncAt=now;bwStatus()}}
 async function bwOp(body){if(body.op==='stop'){bwRunning=false;if(bwAbort)bwAbort.abort();if(bwTimer){clearTimeout(bwTimer);bwTimer=null}bwNote('已停止')}try{const j=await bwApi(body);bwNote(j.error||j.ok||'');if(j.url)document.getElementById('bwUrl').value=j.url;if(body.op==='stop'||(j.error&&j.error.indexOf('没启动')>=0))bwStatus();else if(bwRunning&&!bwStreaming){bwDelay=120;setTimeout(bwShot,150)}}catch(e){bwNote('浏览器操作失败：'+e.message);bwResync()}}
-async function bwNav(){let u=document.getElementById('bwUrl').value.trim();if(!u)u='https://www.google.com/';if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u=(/^(localhost|127\.|192\.168\.|10\.)/.test(u)?'http://':'https://')+u;document.getElementById('bwUrl').value=u;bwNote('打开中 '+u+' …');await bwOp({op:'nav',url:u})}
+async function bwNav(){let u=document.getElementById('bwUrl').value.trim();if(!u)u='https://www.google.com/';if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u=(/^(localhost(?::|\/|$)|127\.\d+\.\d+\.\d+(?::|\/|$)|192\.168\.\d+\.\d+(?::|\/|$)|10\.\d+\.\d+\.\d+(?::|\/|$))/.test(u)?'http://':'https://')+u;document.getElementById('bwUrl').value=u;bwNote('打开中 '+u+' …');await bwOp({op:'nav',url:u})}
 let bwAbort=null,bwStreaming=false,bwFpsN=0,bwFpsT=0,bwObjUrl=null,bwPending=null,bwDecoding=false;
 function bwShow(blob){bwPending=blob;if(bwDecoding)return;bwDecoding=true;const step=function(){const b=bwPending;bwPending=null;if(!b){bwDecoding=false;return}const img=document.getElementById('bwImg');const u=URL.createObjectURL(b);const old=bwObjUrl;bwObjUrl=u;img.onload=function(){if(old)URL.revokeObjectURL(old);bwFpsN++;const now=Date.now();if(now-bwFpsT>=1000){const el=document.getElementById('bwFps');if(el)el.textContent='画面约 '+Math.round(bwFpsN*1000/(now-bwFpsT))+' 帧/秒（静止页面不推帧，帧率低是正常的）';bwFpsN=0;bwFpsT=now}step()};img.onerror=function(){URL.revokeObjectURL(u);step()};img.src=u};step()}
 async function bwStream(){if(bwStreaming)return;bwStreaming=true;let fails=0;
@@ -8783,7 +9073,12 @@ func (e *engine) rebuildCore() error {
 			e.mu.Lock()
 			e.vmessPort = curArgo
 			e.mu.Unlock()
-			_ = e.startHTTP()
+			if rerr := e.startHTTP(); rerr != nil {
+				// Both listeners failed: the apply is dead,
+				// so early-data must fall back to the old
+				// pairing the rollback rebuild will use.
+				rollbackEarly()
+			}
 			return err
 		}
 	}

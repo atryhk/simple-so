@@ -69,6 +69,10 @@ jobs:
               grep -q "$route" "$f" || { echo "::error::$f missing $route"; exit 1; }
             done
           done
+          # Pure launcher logic tests: a launcher-only push
+          # must not bypass them (build.yml may be skipped).
+          python3 tools/test_update_guard.py
+          python3 tools/test_launcher_settings.py
           python3 - <<'PYEOF'
           import json
           pkg = json.load(open("launcher/package.json"))

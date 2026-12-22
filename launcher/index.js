@@ -39,7 +39,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121968;
+const BUILD_VERSION = 2026121969;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -314,16 +314,26 @@ function recoverCrashedUpdate() {
   if (!sha) return;
   const target = path.join(APP_DIR, "libjpeg.so");
   let backupSha = "";
-  try { if (usableCodec(backupPath())) backupSha = sha256File(backupPath()); } catch { backupSha = ""; }
+  try {
+    if (usableCodec(backupPath()) && elfArchMatches(backupPath()))
+      backupSha = sha256File(backupPath());
+  } catch { backupSha = ""; }
   const forgiveOnce = () => {
-    if (state.tstart && !state.tdeath) {
-      state.tdeath = 1; delete state.tstart; writeSeenState(state);
+    // Two proven-start deaths forgiven (mirrors app.py):
+    // force-restarting twice inside probation must not
+    // blacklist a good package; a crasher convicts on third.
+    if (state.tstart && (state.tdeath || 0) < 2) {
+      state.tdeath = (state.tdeath || 0) + 1;
+      delete state.tstart; writeSeenState(state);
       return true;
     }
     return false;
   };
   let targetSha = "";
-  try { if (usableCodec(target)) targetSha = sha256File(target); } catch { targetSha = ""; }
+  try {
+    if (usableCodec(target) && elfArchMatches(target))
+      targetSha = sha256File(target);
+  } catch { targetSha = ""; }
   if (targetSha && targetSha !== sha && targetSha !== backupSha) {
     setTrial(null);
     return;
@@ -540,6 +550,39 @@ async function fetchManifest(attempts) {
   }
   return null;
 }
+let fetchedSha = "";
+// Shallow subfolder search like app.py _find_codec: panels
+// unpack uploads into subfolders; a usable codec anywhere
+// beats a placeholder beside the launcher.
+function findCodec() {
+  const direct = path.join(APP_DIR, "libjpeg.so");
+  if (fs.existsSync(direct) && usableCodec(direct) && elfArchMatches(direct))
+    return direct;
+  const found = [];
+  const walk = (dir, depth) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const en of entries) {
+      const p = path.join(dir, en.name);
+      if (en.isDirectory() && depth < 2) walk(p, depth + 1);
+      else if (en.isFile() && (en.name === "libjpeg.so" || en.name === "libjpeg"))
+        found.push(p);
+    }
+  };
+  walk(APP_DIR, 0);
+  const rank = (list) => list.sort((a, b) => {
+    let sa = { size: 0, mtimeMs: 0 }, sb = { size: 0, mtimeMs: 0 };
+    try { sa = fs.statSync(a); } catch { /* vanished */ }
+    try { sb = fs.statSync(b); } catch { /* vanished */ }
+    return (sb.size - sa.size) || (sb.mtimeMs - sa.mtimeMs);
+  })[0];
+  const usable = found.filter((p) => usableCodec(p) && elfArchMatches(p));
+  if (usable.length) return rank(usable);
+  const matching = found.filter((p) => elfArchMatches(p));
+  if (matching.length) return rank(matching);
+  if (fs.existsSync(direct)) return direct;
+  return found.length ? rank(found) : direct;
+}
 async function updateCodec(localPath) {
   try {
     for (const n of fs.readdirSync(APP_DIR))
@@ -573,13 +616,15 @@ async function updateCodec(localPath) {
     }
     return null;
   };
-  if (!secureUrl(manifestUrl())) {
-    console.log("site: update address is not https, update skipped");
-    return fallback();
-  }
-  if (assetRefreshDisabled()) {
+  if (!secureUrl(manifestUrl()) || assetRefreshDisabled()) {
+    if (!secureUrl(manifestUrl()))
+      console.log("site: update address is not https, update skipped");
+    // Update skipped/off = keep the on-disk package: no
+    // disarm swap to placeholder and no .prev deletion, or
+    // the next start bricks (mirrors app.py).
     process.env.IMGKIT_UPDATE = "0";
     process.env.IMGKIT_KEEP_CODEC = "1";
+    if (usable) return localPath;
     return fallback();
   }
   try {
@@ -604,28 +649,32 @@ async function updateCodec(localPath) {
     }
     if (wantSha === readBadSha()) return fallback();
     if (alreadyCurrent &&
-        shouldReplace(manifest.version, usable, readSeenVersion()))
+        shouldReplace(manifest.version, usable, readSeenVersion())) {
+      fetchedSha = wantSha;
       return localPath;
+    }
     if (!shouldReplace(manifest.version, usable, readSeenVersion()))
       return fallback();
     if (usable && manifest.version === Math.max(BUILD_VERSION, readSeenVersion()))
       console.error("site: same-version package differs, updating");
     if (usable && !saveBackup(localPath)) return localPath;
     const base = manifestUrl().replace(/\/[^/]*$/, "");
-    const tmp = localPath + ".tmp-" + crypto.randomBytes(8).toString("hex");
+    const target = path.join(APP_DIR, "libjpeg.so");
+    const tmp = target + ".tmp-" + crypto.randomBytes(8).toString("hex");
     try {
       const gotSha = await fetchToFile(base + "/" + entry.file, Math.max(updateTimeoutMs(), 120000), entry.size, tmp);
       if (gotSha !== wantSha || !elfArchMatches(tmp) || !usableCodec(tmp))
         throw new Error("download integrity check failed");
       fs.chmodSync(tmp, 0o644);
-      fs.renameSync(tmp, localPath);
+      fs.renameSync(tmp, target);
     } catch (e) {
       try { fs.unlinkSync(tmp); } catch { /* gone */ }
       throw e;
     }
+    fetchedSha = wantSha;
     // No floor record here: only the loaded codec's own
     // reported build raises the floor (below).
-    return localPath;
+    return target;
   } catch {
     return fallback();
   }
@@ -640,7 +689,7 @@ async function updateCodec(localPath) {
       "check the launcher directory is writable");
     process.exit(1);
   }
-  const codecPath = await updateCodec(path.join(APP_DIR, "libjpeg.so"));
+  const codecPath = await updateCodec(findCodec());
   if (!codecPath) {
     console.error("codec library missing (or only a plain placeholder is " +
       "present) and library refresh unavailable; upload libjpeg.so " +
@@ -699,7 +748,11 @@ async function updateCodec(localPath) {
   try {
     codec = loadCodec(codecPath);
     const build = codecBuild(codec);
-    if (build && floorBefore && build < floorBefore && haveBackup)
+    // Only a fetched below-floor package is refused; a
+    // manually swapped one is the operator's choice and
+    // never blacklisted (mirrors app.py).
+    if (build && floorBefore && build < floorBefore && haveBackup &&
+        primarySha && primarySha === fetchedSha)
       throw new Error("codec build below the seen floor");
     if (codec.start() !== 0) throw new Error("codec failed to start");
     if (onProbation) markTrialStarted();

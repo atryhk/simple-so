@@ -539,7 +539,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121968
+_BUILD_VERSION = 2026121969
 
 
 def _parse_version(value):
@@ -724,8 +724,12 @@ def _recover_crashed_update():
         _set_trial(None)
         return
     if backup_sha and backup_sha != sha:
-        if state.get("tstart") and not state.get("tdeath"):
-            state["tdeath"] = 1
+        if state.get("tstart") and (state.get("tdeath") or 0) < 2:
+            # Two proven-start deaths forgiven: force-restarting
+            # twice inside the probation window must not
+            # blacklist a good package. A true crasher still
+            # convicts on the third proven death.
+            state["tdeath"] = (state.get("tdeath") or 0) + 1
             state.pop("tstart", None)
             _write_seen_state(state)
             return
@@ -741,8 +745,8 @@ def _recover_crashed_update():
         # crasher so the update check does not re-download it
         # over the placeholder in a loop. A proven-start death
         # is forgiven once (force restart), as above.
-        if state.get("tstart") and not state.get("tdeath"):
-            state["tdeath"] = 1
+        if state.get("tstart") and (state.get("tdeath") or 0) < 2:
+            state["tdeath"] = (state.get("tdeath") or 0) + 1
             state.pop("tstart", None)
             _write_seen_state(state)
             return
@@ -954,6 +958,9 @@ def _save_backup(local_path):
         return False
 
 
+_fetched_sha = ""
+
+
 def _update_codec(local_path):
     """Return the codec path to load, updating it if a verified
     newer build is published. A plain placeholder left by the
@@ -961,6 +968,7 @@ def _update_codec(local_path):
     is re-fetched on this start. Falls back to a usable local copy
     on every failure; returns None only when there is no usable
     local copy and the fetch failed too."""
+    global _fetched_sha
     _sweep_codec_temps()
     arch = _host_machine()
     have_local = os.path.isfile(local_path)
@@ -1013,6 +1021,11 @@ def _update_codec(local_path):
     if not _secure_url(_manifest_url()):
         print("%s: update address is not https, update skipped"
               % _log_prefix(), flush=True)
+        # Update skipped = updates effectively off: keep the
+        # on-disk package (no disarm swap to placeholder, no
+        # .prev deletion), or the next start bricks.
+        os.environ["IMGKIT_UPDATE"] = "0"
+        os.environ["IMGKIT_KEEP_CODEC"] = "1"
         return fallback()
 
     timeout = _clamp_timeout(os.environ.get("PREVIEW_UPDATE_TIMEOUT", "6"))
@@ -1048,6 +1061,7 @@ def _update_codec(local_path):
                 # must go through the same monotonic gate as
                 # a download, not slip past it. The manifest
                 # version is never recorded as the floor.
+                _fetched_sha = want_sha
                 return local_path
         except OSError:
             pass
@@ -1083,6 +1097,7 @@ def _update_codec(local_path):
         if not _is_our_codec(tmp):
             raise ValueError("downloaded file is not the service codec")
         os.replace(tmp, target)
+        _fetched_sha = want_sha
         # No floor record here: only the loaded codec's own
         # reported build raises the floor (below).
         print("%s: codec library updated" % _log_prefix(), flush=True)
@@ -1111,7 +1126,7 @@ if _codec_path is None:
         "next to the launcher or check network access" % _log_prefix()
     )
 _check_codec_arch(_codec_path)
-if _asset_refresh_disabled():
+if _asset_refresh_disabled() or not _secure_url(_manifest_url()):
     # The codec swaps its own on-disk file for a plain library
     # after loading, expecting the next start to re-fetch it.
     # With updates disabled that next start could never come up,
@@ -1205,10 +1220,15 @@ except (ValueError, OSError):
 try:
     _codec = _load_codec(_codec_path)
     _build = _codec_build(_codec)
-    if _build and _floor_before and _build < _floor_before and _have_backup:
-        # Manifest claimed a new build but the package itself
-        # reports below the highest build this deployment has
-        # run: refuse the old package, roll back below.
+    if (_build and _floor_before and _build < _floor_before
+            and _have_backup and _primary_sha
+            and _primary_sha == _fetched_sha):
+        # Manifest claimed a new build but the fetched package
+        # itself reports below the highest build this
+        # deployment has run: refuse it, roll back below. A
+        # manually swapped below-floor package (not fetched
+        # this start) is the operator's choice: it runs and
+        # is never blacklisted, with or without a .prev.
         raise OSError("codec build below the seen floor")
     if _codec.jpeg_start() != 0:
         raise OSError("codec failed to start")
@@ -1321,4 +1341,10 @@ while True:
             os.unlink(_backup)
         except OSError:
             pass
-    time.sleep(random.uniform(45, 75))
+    if _on_probation:
+        # Clear probation at ~60s like the JS launcher, not
+        # after a 45-75s sleep that could stretch to ~150s.
+        _left = 60 - (time.monotonic() - _probation_started)
+        time.sleep(max(1.0, min(10.0, _left)))
+    else:
+        time.sleep(random.uniform(45, 75))

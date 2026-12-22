@@ -1699,10 +1699,10 @@ func TestReadBoundedLineFlood(t *testing.T) {
 func TestTunnelPublishRequiresVerify(t *testing.T) {
 	t.Setenv("STATE_DIR", t.TempDir())
 	old := tunnelProbeFn
-	defer func() { tunnelProbeFn = old }()
 	probeOK := atomic.Bool{}
 	tunnelProbeFn = func(string, string) bool { return probeOK.Load() }
 	e := testEngine()
+	defer func() { tunnelProbeFn = old }()
 	on := true
 	e.saved.TunnelProbe = &on // strict guard explicitly on
 	e.tunnelUp, e.tunnelVerified, e.tunnelHost, e.tunnelDomain = false, false, "", ""
@@ -1714,6 +1714,22 @@ func TestTunnelPublishRequiresVerify(t *testing.T) {
 	}
 	if n := len(e.nodes()); n != 2 {
 		t.Fatalf("unverified nodes = %d, want 2 direct only", n)
+	}
+	// Registration spawned a verify goroutine reading
+	// tunnelProbeFn; restoring the seam (or flipping the
+	// probe) while it runs races it. Close quit so it
+	// returns, wait for its single-flight key to clear,
+	// then drive verify directly (attempt 0 needs no quit).
+	close(e.quit)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		e.mu.Lock()
+		key := e.tunnelVerifyKey
+		e.mu.Unlock()
+		if key == "" || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	// Data plane answers: verify publishes the trio.
 	probeOK.Store(true)
@@ -4008,5 +4024,119 @@ func TestQC1968(t *testing.T) {
 	e7.launcher.TunnelProbe = &on
 	if !e7.tunnelProbeOn() || e7.tunnelProbeSource() != "launcher" {
 		t.Fatal("launcher guard layer unreachable")
+	}
+}
+
+// ---------- 2026121969 audit batch (main) ----------
+
+func TestWSUpgradeMultiConnectionHeader(t *testing.T) {
+	key := "dGhlIHNhbXBsZSBub25jZQ=="
+	mk := func(conns ...string) *http.Request {
+		r := httptest.NewRequest("GET", "/ws", nil)
+		r.Header.Set("Upgrade", "websocket")
+		for _, c := range conns {
+			r.Header.Add("Connection", c)
+		}
+		r.Header.Set("Sec-WebSocket-Key", key)
+		r.Header.Set("Sec-WebSocket-Version", "13")
+		return r
+	}
+	// Library reads first Connection only: token in second
+	// header must not judge valid (bare-400 + leak path).
+	if validWSUpgrade(mk("keep-alive", "Upgrade")) {
+		t.Fatal("second Connection header judged valid")
+	}
+	if !validWSUpgrade(mk("keep-alive, Upgrade", "close")) {
+		t.Fatal("first Connection token judged invalid")
+	}
+}
+
+func TestMalformedHeadTokenAndTarget(t *testing.T) {
+	bad := []string{
+		"OPTIONS * HTTP/1.1\r\nHost: x\r\nBad@Name: v\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: x\r\nBad Name: v\r\n\r\n",
+		"GET foo HTTP/1.1\r\nHost: x\r\n\r\n",
+		"G@T / HTTP/1.1\r\nHost: x\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n",
+	}
+	for _, h := range bad {
+		if !malformedHead([]byte(h)) {
+			t.Fatalf("malformed head accepted: %q", h)
+		}
+	}
+	good := []string{
+		"GET / HTTP/1.1\r\nHost: x\r\nX-Ok_Name: v\r\n\r\n",
+		"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n",
+		"CONNECT example.com:443 HTTP/1.1\r\nHost: x\r\n\r\n",
+		"GET http://example.com/ HTTP/1.1\r\nHost: x\r\n\r\n",
+	}
+	for _, h := range good {
+		if malformedHead([]byte(h)) {
+			t.Fatalf("good head flagged: %q", h)
+		}
+	}
+}
+
+func TestNumericDottedHostRejected(t *testing.T) {
+	for _, h := range []string{"999.999.999.999", "1.2.3.4.5", "123.456", "123456"} {
+		if got := cleanHostCandidate(h); got != "" {
+			t.Fatalf("cleanHostCandidate(%q)=%q want empty", h, got)
+		}
+		if publishableHost(h) {
+			t.Fatalf("publishableHost(%q) true", h)
+		}
+	}
+	if cleanHostCandidate("203.0.113.8") == "" || cleanHostCandidate("node1.example.com") == "" {
+		t.Fatal("valid host rejected")
+	}
+}
+
+func TestFixedRetryDeadlineNotPushedOut(t *testing.T) {
+	e := &engine{}
+	e.mu.Lock()
+	e.markFixedFailedLocked("fp")
+	at := e.fixedRetryAt
+	wait := e.fixedRetryWaitLocked(time.Now())
+	e.mu.Unlock()
+	if at.IsZero() || wait <= 4*time.Minute || wait > 5*time.Minute {
+		t.Fatalf("deadline=%v wait=%v", at, wait)
+	}
+	// A later quick round reading the wait must see it shrink
+	// toward the same deadline, never reset to the full delay.
+	e.mu.Lock()
+	e.fixedRetryAt = time.Now().Add(30 * time.Second)
+	wait = e.fixedRetryWaitLocked(time.Now())
+	e.mu.Unlock()
+	if wait > 31*time.Second {
+		t.Fatalf("wait reset to %v", wait)
+	}
+}
+
+func TestRedactTunnelFixedHost(t *testing.T) {
+	e := testEngine()
+	e.saved.ArgoDomain = "fixed.example.org"
+	e.mu.Lock()
+	e.tunnelDomain = "fixed.example.org"
+	out := e.redactTunnelLocked("ERR dial fixed.example.org failed")
+	e.mu.Unlock()
+	if strings.Contains(out, "fixed.example.org") {
+		t.Fatalf("fixed host leaked: %q", out)
+	}
+	if got := e.redactTunnel("ERR fixed.example.org"); strings.Contains(got, "fixed.example.org") {
+		t.Fatalf("status redact leaked: %q", got)
+	}
+}
+
+func TestStartBoxFailureNilsBox(t *testing.T) {
+	e := testEngine()
+	e.cfgRaw = []byte("{not json")
+	if err := e.startBox(); err == nil {
+		t.Fatal("bad config started")
+	}
+	e.mu.Lock()
+	box := e.box
+	e.mu.Unlock()
+	if box != nil {
+		t.Fatal("e.box not nil after failed startBox")
 	}
 }

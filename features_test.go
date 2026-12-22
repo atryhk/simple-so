@@ -1928,3 +1928,178 @@ func TestWSDialVerifiesLoopbackAndHandshake(t *testing.T) {
 		}
 	})
 }
+
+// ---------- 2026121969 audit batch (features) ----------
+
+func TestDebIndexProvidesReplacement(t *testing.T) {
+	idx := &debIndex{pkgs: map[string]debPkg{}, prov: map[string]string{}}
+	var b strings.Builder
+	for i := 0; i < 2000; i++ {
+		fmt.Fprintf(&b, "Package: p%d\nVersion: 1\nFilename: pool/p%d.deb\nProvides: v%d\n\n", i, i, i)
+	}
+	start := time.Now()
+	if err := parseDebIndex(strings.NewReader(b.String()), idx); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("parseDebIndex too slow: %v", time.Since(start))
+	}
+	// Replacement drops only its own old provides.
+	_ = parseDebIndex(strings.NewReader(
+		"Package: p7\nVersion: 2\nFilename: pool/p7b.deb\nProvides: v7new\n\n"), idx)
+	if idx.prov["v7"] != "" || idx.prov["v7new"] != "p7" || idx.prov["v8"] != "p8" {
+		t.Fatalf("provides wrong: v7=%q v7new=%q v8=%q", idx.prov["v7"], idx.prov["v7new"], idx.prov["v8"])
+	}
+}
+
+func TestBrowserCmdlineExactBoundary(t *testing.T) {
+	prof := "/srv/cache-profile"
+	if !browserCmdlineMatch("chrome --user-data-dir="+prof+" --no-sandbox", prof) {
+		t.Fatal("exact profile not matched")
+	}
+	for _, other := range []string{prof + ".bak", prof + "2", prof + "-old"} {
+		if browserCmdlineMatch("chrome --user-data-dir="+other, prof) {
+			t.Fatalf("sibling profile %q matched", other)
+		}
+	}
+}
+
+func TestNormalizeBrowserURLBoundary(t *testing.T) {
+	cases := map[string]string{
+		"localhost.evil.com":     "https://localhost.evil.com",
+		"127.0.0.1.evil.com":     "https://127.0.0.1.evil.com",
+		"localhost:8080/x":       "http://localhost:8080/x",
+		"127.0.0.1:8080":         "http://127.0.0.1:8080",
+		"192.168.1.5/admin":      "http://192.168.1.5/admin",
+		"example.com":            "https://example.com",
+	}
+	for in, want := range cases {
+		if got := normalizeBrowserURL(in); got != want {
+			t.Fatalf("normalizeBrowserURL(%q)=%q want %q", in, got, want)
+		}
+	}
+}
+
+func TestCleanupSkipsProfileBak(t *testing.T) {
+	dir := t.TempDir()
+	bak := filepath.Join(dir, browserProfileDir+".bak")
+	if err := os.MkdirAll(bak, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(bak, "chrome.log")
+	if err := os.WriteFile(old, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-30 * 24 * time.Hour)
+	_ = os.Chtimes(old, past, past)
+	cleanupOldFiles(dir, time.Now())
+	if _, err := os.Stat(old); err != nil {
+		t.Fatal("cache-profile.bak contents cleaned")
+	}
+}
+
+func TestResolveConsoleDeleteSymlink(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	outside := filepath.Join(t.TempDir(), "target.txt")
+	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"ext-link": outside, "broken-link": filepath.Join(dir, "nope"),
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+		full, rel, err := resolveConsoleDeletePath(name)
+		if err != nil || rel != name {
+			t.Fatalf("delete resolve %s: %v %q", name, err, rel)
+		}
+		if err := os.Remove(full); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatal("symlink target deleted")
+	}
+}
+
+func TestConsoleJS1969Guards(t *testing.T) {
+	e := testEngine()
+	page := e.consolePage()
+	for _, want := range []string{
+		"AbortSignal.timeout(ms)", "encq(full)", "encq(j.parent)",
+		"%27", "memSeq", "filesSeq", "localhost(?::",
+	} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("console page missing %q", want)
+		}
+	}
+	if strings.Contains(page, "return tSignal(ms)") {
+		t.Fatal("tSignal still recursive")
+	}
+}
+
+func TestTGChunkResumeAndGetUpdatesOffset(t *testing.T) {
+	// getUpdates ack: second call carries offset=max+1.
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.String())
+		if strings.Contains(r.URL.String(), "offset=") {
+			_, _ = w.Write([]byte(`{"ok":true,"result":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":[{"update_id":41,"message":{"chat":{"id":777}}}]}`))
+	}))
+	defer srv.Close()
+	t.Setenv("TG_API_BASE", srv.URL)
+	// env name may differ; set via the constant's env too.
+	e := testEngine()
+	e.saved.BotToken = "123:testtoken"
+	e.saved.ChatID = ""
+	id, err := e.tgFetchChatID()
+	if err != nil || id != "777" {
+		t.Fatalf("tgFetchChatID=%q err=%v paths=%v", id, err, paths)
+	}
+	joined := strings.Join(paths, " ")
+	if !strings.Contains(joined, "offset=42") {
+		t.Fatalf("getUpdates not acked: %v", paths)
+	}
+
+	// Multi-chunk resume: chunk 2 fails once (500), retry
+	// must not resend chunk 1.
+	var sent []string
+	failOnce := true
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		text := r.Form.Get("text")
+		sent = append(sent, text)
+		if strings.Contains(text, "SECOND") && failOnce {
+			failOnce = false
+			w.WriteHeader(500)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv2.Close()
+	t.Setenv("TG_API_BASE", srv2.URL)
+	e2 := testEngine()
+	e2.saved.BotToken = "123:testtoken"
+	e2.saved.ChatID = "777"
+	long := "FIRST " + strings.Repeat("a", 3900) + "\nSECOND " + strings.Repeat("b", 100)
+	if err := e2.tgSend(long); err == nil {
+		t.Fatal("first tgSend should fail on chunk 2")
+	}
+	if err := e2.tgSend(long); err != nil {
+		t.Fatalf("resume tgSend: %v", err)
+	}
+	first := 0
+	for _, text := range sent {
+		if strings.Contains(text, "FIRST") {
+			first++
+		}
+	}
+	if first != 1 {
+		t.Fatalf("chunk 1 sent %d times, want 1 (sent=%d)", first, len(sent))
+	}
+}

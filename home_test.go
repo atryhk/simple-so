@@ -427,3 +427,69 @@ func TestScoresFilePerm0600(t *testing.T) {
 	}
 	assertPerm(t, matches[0])
 }
+
+// ---------- 2026121969 audit batch (home) ----------
+
+func TestClientAddrKeyIPv6Prefix(t *testing.T) {
+	mk := func(remote string) string {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = remote
+		return clientAddrKey(r)
+	}
+	a := mk("[2001:db8:1:2::1]:1234")
+	b := mk("[2001:db8:1:2:ffff::9]:1234")
+	if a != b || !strings.HasSuffix(a, "/64") {
+		t.Fatalf("/64 keys differ: %q vs %q", a, b)
+	}
+	if mk("[2001:db8:1:3::1]:1234") == a {
+		t.Fatal("different /64 collapsed")
+	}
+	if got := mk("203.0.113.8:1234"); got != "203.0.113.8" {
+		t.Fatalf("ipv4 key=%q", got)
+	}
+}
+
+func TestIssueGameIDRateLimit(t *testing.T) {
+	g := &gameState{
+		sessions: map[string]gameSession{}, issued: map[string]time.Time{},
+		distinctHits: map[string][]time.Time{}, scoreHits: map[string][]time.Time{},
+		issueHits: map[string][]time.Time{},
+	}
+	now := time.Now()
+	for i := 0; i < gameIssueMax; i++ {
+		if g.issueGameID(now, "203.0.113.8") == "" {
+			t.Fatalf("issue %d refused early", i)
+		}
+	}
+	if g.issueGameID(now, "203.0.113.8") != "" {
+		t.Fatal("issue beyond limit minted")
+	}
+	if g.issueGameID(now, "203.0.113.9") == "" {
+		t.Fatal("other address blocked")
+	}
+}
+
+func TestScoresLegacyMigrationPreservesUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	// Newer suffixed board unreadable (too large for the cap),
+	// legacy board readable: migration must preserve the
+	// unreadable file as .bad-* instead of overwriting it.
+	big := filepath.Join(dir, "scores-abcdef.json")
+	if err := os.WriteFile(big, make([]byte, (4<<20)+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(dir, gameScoresFile)
+	if err := os.WriteFile(legacy, []byte(`[{"name":"old","score":5,"at":1}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := testEngine()
+	top := e.gameState().topScores(5)
+	if len(top) != 1 || top[0].Name != "old" {
+		t.Fatalf("migrated board=%+v", top)
+	}
+	matches, _ := filepath.Glob(big + ".bad-*")
+	if len(matches) != 1 {
+		t.Fatalf("unreadable board not preserved: %v", matches)
+	}
+}
