@@ -3208,6 +3208,94 @@ func consoleFileWrite(full, content string) error {
 	return nil
 }
 
+// consoleUploadCap bounds one upload request (all files
+// together): generous for scripts/configs/archives a panel
+// owner actually uploads, small enough that a runaway or
+// mistaken huge file cannot fill a small panel disk before
+// anyone notices. Streamed to disk, never buffered whole.
+const consoleUploadCap = 64 << 20
+
+// consoleUpload stores multipart files into dirFull (already
+// resolved inside the file root). Each file lands via a
+// random .tmp-* sibling + fsync + rename, so an interrupted
+// upload never leaves a torn file under the real name, and
+// replacing a symlink replaces the link itself, never its
+// target. Names are base names only.
+func consoleUpload(r *http.Request, dirFull string) (int, int64, error) {
+	mr, err := r.MultipartReader()
+	if err != nil {
+		return 0, 0, errors.New("上传格式不对")
+	}
+	count := 0
+	var total int64
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return count, total, errors.New("上传中断")
+		}
+		name := filepath.Base(strings.ReplaceAll(part.FileName(), "\\", "/"))
+		if part.FileName() == "" || name == "." || name == ".." || name == "/" ||
+			strings.ContainsRune(name, 0) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(part, consoleUploadCap))
+			continue
+		}
+		if count >= 20 {
+			return count, total, errors.New("一次最多 20 个文件")
+		}
+		full := filepath.Join(dirFull, name)
+		perm := os.FileMode(0o644)
+		if info, err := os.Lstat(full); err == nil {
+			if info.IsDir() {
+				return count, total, errors.New(name + " 是目录，不能覆盖")
+			}
+			if info.Mode().IsRegular() {
+				perm = info.Mode().Perm()
+			}
+		}
+		var tmp string
+		var f *os.File
+		for attempt := 0; attempt < 8; attempt++ {
+			tmp = filepath.Join(dirFull, ".tmp-"+randomHex(6))
+			f, err = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+			if err == nil {
+				break
+			}
+			if attempt == 7 {
+				return count, total, errors.New("写文件失败")
+			}
+		}
+		room := int64(consoleUploadCap) - total
+		n, copyErr := io.Copy(f, io.LimitReader(part, room+1))
+		total += n
+		if copyErr == nil && total > consoleUploadCap {
+			copyErr = errors.New("上传太大，一次最多 64MB")
+		}
+		if copyErr == nil {
+			copyErr = f.Sync()
+		}
+		if closeErr := f.Close(); copyErr == nil {
+			copyErr = closeErr
+		}
+		if copyErr != nil {
+			_ = os.Remove(tmp)
+			return count, total, copyErr
+		}
+		_ = os.Chmod(tmp, perm)
+		if err := os.Rename(tmp, full); err != nil {
+			_ = os.Remove(tmp)
+			return count, total, errors.New("保存 " + name + " 失败")
+		}
+		count++
+	}
+	if count == 0 {
+		return 0, 0, errors.New("没收到文件")
+	}
+	return count, total, nil
+}
+
 type cappedBuffer struct {
 	buf bytes.Buffer
 	cap int
@@ -4963,6 +5051,27 @@ func (e *engine) serveConsoleTools(w http.ResponseWriter, r *http.Request, cp st
 			return true
 		}
 		_ = enc.Encode(map[string]any{"path": rel, "dir": false, "content": string(raw)})
+	case path == cp+consoleAPIFile && r.Method == http.MethodPost && r.URL.Query().Get("op") == "upload":
+		full, rel, err := resolveConsolePath(r.URL.Query().Get("dir"))
+		if err != nil {
+			_ = enc.Encode(map[string]string{"error": "路径不对"})
+			return true
+		}
+		if info, err := os.Stat(full); err != nil || !info.IsDir() {
+			_ = enc.Encode(map[string]string{"error": "目标不是目录"})
+			return true
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, consoleUploadCap+(1<<20))
+		n, total, err := consoleUpload(r, full)
+		if err != nil {
+			_ = enc.Encode(map[string]string{"error": err.Error()})
+			return true
+		}
+		where := rel
+		if where == "" {
+			where = "/"
+		}
+		_ = enc.Encode(map[string]string{"ok": fmt.Sprintf("已上传 %d 个文件（%.1f MB）到 %s", n, float64(total)/(1<<20), where)})
 	case path == cp+consoleAPIFile && r.Method == http.MethodPost:
 		var body struct {
 			Op      string `json:"op"`
@@ -5088,7 +5197,10 @@ func (e *engine) consolePage() string {
 <div id="editor" style="display:none"><label id="edName"></label><textarea id="edText" spellcheck="false"></textarea>
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="saveFile()">保存文件</button><button onclick="closeEditor()">关闭</button></div></div>
 <div class="btns" style="margin-top:10px"><button class="mini" onclick="newFile()">新建文件</button><button class="mini" onclick="newDir()">新建目录</button></div>
-<div class="hint">工作目录内文件，文本可在线编辑（512KB 内）；点目录进入，点文件打开。</div></div>
+<div class="btns" style="margin-top:10px"><button class="primary" onclick="document.getElementById('upFiles').click()">上传文件</button><button class="mini" onclick="loadFiles(curDir)">刷新</button></div>
+<input type="file" id="upFiles" multiple style="display:none" onchange="uploadFiles(this)">
+<div class="hint" id="upInfo"></div>
+<div class="hint">工作目录内文件，文本可在线编辑（512KB 内）；点目录进入，点文件打开。上传到当前目录，一次最多 20 个、合计 64MB，同名覆盖。</div></div>
 </section><section class="page" id="page-term"><div class="card"><h2>终端</h2><div class="term" id="termOut">就绪。命令在服务器上执行，单条最长 20 秒。</div>
 <div class="trow"><input id="termIn" placeholder="输入命令，回车执行" autocomplete="off"><button class="primary" onclick="runTerm()">执行</button></div>
 <div class="hint" id="termCwd"></div><div class="hint">面板是什么环境就能跑什么：Python 面板可跑 python3 脚本.py，Node 面板可跑 node 脚本.js。</div></div>
@@ -5223,11 +5335,11 @@ function drawSpark(){const c=document.getElementById('spark');if(!c||hist.length
 c.width=c.clientWidth*dpr;c.height=72*dpr;const x=c.getContext('2d');x.scale(dpr,dpr);const W=c.clientWidth,H=72;
 [[0,'#222'],[1,'#1a9e54']].forEach(function(cfg){x.beginPath();x.strokeStyle=cfg[1];x.lineWidth=1.6;
 hist.forEach(function(p,i){const px=W-(hist.length-1-i)*W/179,py=H-3-p[cfg[0]]*(H-6)/100;i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()})}
-let curDir='',curFile='';
+let curDir='',curFile='',curItems=[];
 async function loadFiles(p){try{const r=await fetch(location.pathname+'/api/'+'fi'+'les?path='+encodeURIComponent(p||''));const j=await r.json();
 if(j.error){msg(j.error);return}if(!j.dir){curFile=j.path;document.getElementById('editor').style.display='block';
 document.getElementById('edName').textContent=j.path;document.getElementById('edText').value=j.content;return}
-curDir=j.path;document.getElementById('crumb').textContent='/'+curDir;
+curDir=j.path;curItems=j.items||[];document.getElementById('crumb').textContent='/'+curDir;
 let h='';if(curDir)h+='<div class="frow" onclick="loadFiles(\''+esc(j.parent).replace(/'/g,"\\'")+'\')"><span>↩ 上级</span></div>';
 h+=j.items.map(function(it){const full=(curDir?curDir+'/':'')+it.name;const q=esc(full).replace(/'/g,"\\'");
 return '<div class="frow" onclick="loadFiles(\''+q+'\')"><span class="fname">'+(it.dir?'▸ ':'')+esc(it.name)+'</span><small class="fmeta"><span>'+(it.dir?'目录':fmtFileSize(it.size))+'</span><a class="fdel" href="#" onclick="event.stopPropagation();delFile(\''+q+'\');return false">删</a></small></div>'}).join('');
@@ -5238,6 +5350,20 @@ async function saveFile(){if(!curFile)return;const j=await fileOp('save',curFile
 async function newFile(){const n=prompt('新文件名');if(!n)return;const p=(curDir?curDir+'/':'')+n;const j=await fileOp('save',p,'');msg(j.error||j.ok);if(!j.error){loadFiles(curDir);loadFiles(p)}}
 async function newDir(){const n=prompt('新目录名');if(!n)return;const j=await fileOp('mkdir',(curDir?curDir+'/':'')+n);msg(j.error||j.ok);if(!j.error)loadFiles(curDir)}
 async function delFile(p){if(!confirm('删除 '+p+' ？'))return;const j=await fileOp('delete',p);msg(j.error||j.ok);if(!j.error){closeEditor();loadFiles(curDir)}}
+function uploadFiles(inp){const files=[...inp.files];inp.value='';if(!files.length)return;
+if(files.length>20){msg('一次最多 20 个文件');return}
+let total=0;for(const f of files)total+=f.size;
+if(total>64*1024*1024){msg('合计超过 64MB，分批上传');return}
+const exist=files.filter(f=>curItems.some(it=>it.name===f.name)).map(f=>f.name);
+if(exist.length&&!confirm('以下文件已存在，将覆盖：\n'+exist.join('\n')))return;
+const fd=new FormData();for(const f of files)fd.append('file',f);
+const info=document.getElementById('upInfo');info.textContent='上传中 0%';
+const xhr=new XMLHttpRequest();
+xhr.open('POST',location.pathname+'/api/'+'fi'+'le?op=upload&dir='+encodeURIComponent(curDir));
+xhr.upload.onprogress=function(e){if(e.lengthComputable)info.textContent='上传中 '+Math.round(e.loaded*100/e.total)+'%'};
+xhr.onload=function(){info.textContent='';try{const j=JSON.parse(xhr.responseText);msg(j.error||j.ok);if(!j.error)loadFiles(curDir)}catch(e){msg('上传失败')}};
+xhr.onerror=function(){info.textContent='';msg('上传失败（网络）')};
+xhr.send(fd)}
 let termCwd='',termHist=[],termIdx=0;
 async function runTerm(){const inp=document.getElementById('termIn');const cmd=inp.value.trim();if(!cmd)return;
 termHist.push(cmd);termIdx=termHist.length;inp.value='';const out=document.getElementById('termOut');

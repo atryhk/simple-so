@@ -986,3 +986,70 @@ func TestBrowserLibFill(t *testing.T) {
 		t.Fatal("non-lib files must not be extracted")
 	}
 }
+
+func uploadRequest(t *testing.T, files map[string]string) *http.Request {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for name, content := range files {
+		w, err := mw.CreateFormFile("file", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/x", &buf)
+	r.Header.Set("Content-Type", mw.FormDataContentType())
+	return r
+}
+
+func TestConsoleUpload(t *testing.T) {
+	dir := t.TempDir()
+	// Normal upload + overwrite keeps content exact.
+	n, total, err := consoleUpload(uploadRequest(t, map[string]string{"a.txt": "hello"}), dir)
+	if err != nil || n != 1 || total != 5 {
+		t.Fatalf("upload n=%d total=%d err=%v", n, total, err)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dir, "a.txt")); string(raw) != "hello" {
+		t.Fatalf("content %q", raw)
+	}
+	// Traversal name is reduced to its base name inside dir.
+	if _, _, err := consoleUpload(uploadRequest(t, map[string]string{"../../evil.txt": "x"}), dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "evil.txt")); err != nil {
+		t.Fatal("evil.txt must land inside dir as base name")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "evil.txt")); !os.IsNotExist(err) {
+		t.Fatal("upload escaped the target directory")
+	}
+	// Uploading over a symlink replaces the link, not target.
+	outside := filepath.Join(t.TempDir(), "victim.txt")
+	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "link.txt")); err != nil {
+		t.Skip("symlink unsupported")
+	}
+	if _, _, err := consoleUpload(uploadRequest(t, map[string]string{"link.txt": "new"}), dir); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(outside); string(raw) != "keep" {
+		t.Fatal("symlink target was overwritten")
+	}
+	if info, err := os.Lstat(filepath.Join(dir, "link.txt")); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("link.txt should now be a regular file")
+	}
+	// No leftover tmp files.
+	entries, _ := os.ReadDir(dir)
+	for _, en := range entries {
+		if strings.HasPrefix(en.Name(), ".tmp-") {
+			t.Fatalf("leftover tmp %s", en.Name())
+		}
+	}
+}
