@@ -105,7 +105,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121963"
+var buildVersion = "2026121964"
 
 // ---------- state ----------
 
@@ -4890,6 +4890,7 @@ func (e *engine) watchdog() {
 	}
 	interval := time.Duration(intervalSec) * time.Second
 	fails := 0
+	publishFails := 0
 	for {
 		select {
 		case <-e.quit:
@@ -4899,10 +4900,18 @@ func (e *engine) watchdog() {
 		e.refreshCountryIfStale()
 		tcpOK, udpOK, httpOK, vmessOK := e.checkOnce()
 		allOK := tcpOK && udpOK && httpOK && vmessOK
+		if allOK {
+			publishFails = 0
+		} else {
+			publishFails++
+		}
 		e.mu.Lock()
 		e.lastCheck = time.Now()
 		wasHealthy := e.coreHealthy
-		e.coreHealthy = allOK
+		// Publish hysteresis: two consecutive bad checks
+		// withdraw, one good check republishes -- a single
+		// flaky probe must not clear client subscriptions.
+		e.coreHealthy = allOK || publishFails < 2
 		if allOK {
 			e.health = "ok"
 		} else {
@@ -4910,16 +4919,10 @@ func (e *engine) watchdog() {
 			debugf("check tcp=%v udp=%v http=%v origin=%v", tcpOK, udpOK, httpOK, vmessOK)
 		}
 		e.mu.Unlock()
-		if wasHealthy != allOK {
-			// Publish follows health: a dead core withdraws
-			// its nodes instead of advertising them, and
-			// recovery republishes. Hysteresis is the
-			// 3-fail heal threshold below for rebuilds;
-			// the snapshot gate itself is immediate so a
-			// single bad check cannot keep dead nodes up
-			// for minutes, at the cost of brief churn on a
-			// flaky check (accepted: dead-node advertising
-			// is worse).
+		e.mu.Lock()
+		nowHealthy := e.coreHealthy
+		e.mu.Unlock()
+		if wasHealthy != nowHealthy {
 			e.publishNodes()
 		}
 		if tcpOK && udpOK && httpOK && vmessOK {

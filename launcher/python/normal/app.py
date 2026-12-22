@@ -466,7 +466,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121963
+_BUILD_VERSION = 2026121964
 
 
 def _parse_version(value):
@@ -649,6 +649,15 @@ def _recover_crashed_update():
         backup_sha = _sha256_file(backup) if _usable_codec(backup) else ""
     except OSError:
         backup_sha = ""
+    try:
+        target_sha = _sha256_file(target) if _usable_codec(target) else ""
+    except OSError:
+        target_sha = ""
+    if target_sha and target_sha != sha and target_sha != backup_sha:
+        # Operator manually swapped in another usable package:
+        # do not overwrite it or blacklist the trial sha.
+        _set_trial(None)
+        return
     if backup_sha and backup_sha != sha:
         if state.get("tstart") and not state.get("tdeath"):
             state["tdeath"] = 1
