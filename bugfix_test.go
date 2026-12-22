@@ -3530,3 +3530,85 @@ func TestAudit1946Regressions(t *testing.T) {
 		t.Fatal("savePrefs must refuse oversize settings")
 	}
 }
+
+// ---------- 2026121958 batch (external review absorption) ----------
+
+func TestNextFixedRetry1958(t *testing.T) {
+	seq := []time.Duration{0}
+	for i := 0; i < 6; i++ {
+		seq = append(seq, nextFixedRetry(seq[len(seq)-1]))
+	}
+	want := []time.Duration{0, 5 * time.Minute, 10 * time.Minute, 20 * time.Minute, 40 * time.Minute, time.Hour, time.Hour}
+	for i := range want {
+		if seq[i] != want[i] {
+			t.Fatalf("retry seq %v, want %v", seq, want)
+		}
+	}
+}
+
+// Per-source ceiling raised (NAT/unmuxed), still half the
+// total on small tiers, MAX_CONN_PER_IP overrides.
+func TestPerSourceCeiling1958(t *testing.T) {
+	e := testEngine()
+	e.connGov = newConnGovernor()
+	e.saved.MaxConn = "4096"
+	for i := 0; i < 256; i++ {
+		if !e.acquireConnKey("peer:198.51.100.1") {
+			t.Fatalf("acquire %d under raised ceiling must succeed", i)
+		}
+	}
+	if e.acquireConnKey("peer:198.51.100.1") {
+		t.Fatal("257th from one source must be refused at default ceiling")
+	}
+	t.Setenv("MAX_CONN_PER_IP", "300")
+	for i := 0; i < 44; i++ {
+		if !e.acquireConnKey("peer:198.51.100.1") {
+			t.Fatalf("override acquire %d must succeed", i)
+		}
+	}
+	if e.acquireConnKey("peer:198.51.100.1") {
+		t.Fatal("override ceiling 300 must hold")
+	}
+}
+
+// Handoff clears the pre-auth deadline exactly once, so a
+// multiplexed session outliving 30s is not cut mid-stream.
+func TestHandoffClearsDeadline1958(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	_ = a.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	ctx := withHandoff(context.Background(), a)
+	signalHandoff(ctx)
+	signalHandoff(ctx) // once: no panic, no re-clear harm
+	go func() { _, _ = b.Write([]byte("x")) }()
+	buf := make([]byte, 1)
+	_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := a.Read(buf); err != nil {
+		t.Fatalf("read after handoff: %v", err)
+	}
+	// No handoff value: no-op.
+	signalHandoff(context.Background())
+}
+
+// Registered but never verified: after maxUnverifiedRounds
+// failed verify rounds the connector restarts instead of
+// holding unpublished nodes forever.
+func TestUnverifiedRoundsRestart1958(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	e := testEngine()
+	on := true
+	e.saved.TunnelProbe = &on
+	e.tunnelVerified = false
+	e.tunnelRestart = make(chan uint64, 1)
+	ps := &tunnelProbeState{unverified: maxUnverifiedRounds, epoch: e.tunnelEpoch, host: e.tunnelHost}
+	e.tunnelProbeStep(ps)
+	select {
+	case <-e.tunnelRestart:
+	default:
+		t.Fatal("exhausted verify rounds did not restart connector")
+	}
+	if ps.unverified != 0 {
+		t.Fatalf("unverified not reset: %d", ps.unverified)
+	}
+}

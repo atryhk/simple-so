@@ -7618,11 +7618,21 @@ func (e *engine) rebuildCore() error {
 	e.mu.Lock()
 	oldBox := e.box
 	curArgo, prevCfgArgo := e.vmessPort, e.argoCfgPort
+	oldEarly := e.earlyData
 	e.earlyData = e.earlyDataOnLocked()
 	e.mu.Unlock()
+	// Every failure path below must restore earlyData: the
+	// old box keeps serving with the old pairing, and node
+	// links are built from e.earlyData.
+	rollbackEarly := func() {
+		e.mu.Lock()
+		e.earlyData = oldEarly
+		e.mu.Unlock()
+	}
 	targetArgo := targetArgoPort(cfgArgo, prevCfgArgo, curArgo)
 	if targetArgo != curArgo &&
 		(targetArgo == e.port || !portFree(targetArgo)) {
+		rollbackEarly()
 		return fmt.Errorf("argo port %d unavailable", targetArgo)
 	}
 	raw := e.buildBoxConfig()
@@ -7630,6 +7640,7 @@ func (e *engine) rebuildCore() error {
 	// box (and cfgRaw) untouched and serving.
 	newBox, err := prepareBox(raw)
 	if err != nil {
+		rollbackEarly()
 		return err
 	}
 	e.mu.Lock()
@@ -7646,6 +7657,7 @@ func (e *engine) rebuildCore() error {
 		// caller still rolls settings back and rebuilds.
 		e.mu.Lock()
 		e.cfgRaw = oldRaw
+		e.earlyData = oldEarly
 		e.box = nil
 		e.mu.Unlock()
 		if rerr := e.startBox(); rerr != nil {

@@ -80,6 +80,7 @@ import (
 	singbufio "github.com/sagernet/sing/common/bufio"
 	sjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/ws"
 
 	dnsLocal "github.com/sagernet/sing-box/dns/transport/local"
@@ -104,7 +105,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121957"
+var buildVersion = "2026121958"
 
 // ---------- state ----------
 
@@ -1625,8 +1626,9 @@ type engine struct {
 	// button only; settings-driven restarts never consult it.
 	lastManualTunnelRestart time.Time
 	tunnelFixed             bool
-	fixedFailed             bool   // fixed attempt truly failed unregistered: degrade to quick
-	fixedFailedFP           string // config fingerprint that failed; a change clears the degrade
+	fixedFailed             bool          // fixed attempt truly failed unregistered: degrade to quick
+	fixedFailedFP           string        // config fingerprint that failed; a change clears the degrade
+	fixedRetryDelay         time.Duration // wait before retrying a degraded fixed tunnel
 	// jsonConfigUsed records that a JSON-credentials run populated
 	// upstream's package-level config cache; later quick/token runs
 	// must explicitly clear it (see runTunnel).
@@ -4191,10 +4193,24 @@ func (e *engine) acquireConnKey(key string) bool {
 		return true
 	}
 	limit := e.maxConn()
-	perCeil := 64
+	// Per-source ceiling. NAT'd households and unmuxed clients
+	// easily exceed double digits; MAX_CONN_PER_IP overrides.
+	// Still capped at half the total below, so small tiers
+	// keep their old bound.
+	perCeil := 256
 	if e.perfMode() == "full" {
-		perCeil = 128
+		perCeil = 512
 	}
+	perOverride := envInt("MAX_CONN_PER_IP", 0)
+	// Registered before the lock so it runs after unlock:
+	// refusal logging must not happen under g.mu, and a
+	// silent refusal reads as a dead node to the owner.
+	var refused string
+	defer func() {
+		if refused != "" {
+			logf("site: %s", refused)
+		}
+	}()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if key == "loop" {
@@ -4211,10 +4227,18 @@ func (e *engine) acquireConnKey(key string) bool {
 	if perCap > perCeil {
 		perCap = perCeil
 	}
+	if perOverride > 0 {
+		perCap = perOverride
+	}
 	if limit < perCap {
 		perCap = limit
 	}
-	if g.total >= limit || g.per[key] >= perCap {
+	if g.total >= limit {
+		refused = "connection limit reached"
+		return false
+	}
+	if g.per[key] >= perCap {
+		refused = "per-source connection limit reached"
 		return false
 	}
 	g.total++
@@ -4358,7 +4382,7 @@ func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
 	// bounding reads until it returns bounds exactly the
 	// unauthenticated phase; the deadline clears on handoff.
 	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
-	in.inner.NewConnection(context.Background(), pc,
+	in.inner.NewConnection(withHandoff(context.Background(), conn), pc,
 		adapter.InboundContext{Source: source},
 		func(error) { release() })
 	_ = conn.SetReadDeadline(time.Time{})
@@ -4910,34 +4934,50 @@ func (e *engine) heal(tcpOK, udpOK, httpOK, vmessOK bool) {
 // most the neutral retrying line the supervisor already uses.
 func (e *engine) tunnelProbeLoop() {
 	ps := &tunnelProbeState{}
+	last := time.Now()
+	long := probeWait(probeJitter())
 	for {
-		// Verified: 4-7 minute jitter (no metronome pattern,
-		// fake-live correction inside ~10 minutes worst case
-		// instead of ~45). Unverified or already failing:
-		// short cadence so publish/recovery is prompt.
-		e.mu.Lock()
-		verified, up := e.tunnelVerified, e.tunnelUp
-		e.mu.Unlock()
-		wait := probeWait(probeJitter())
-		if up && (!verified || ps.fails > 0) {
-			wait = 45 * time.Second
-		}
 		select {
 		case <-e.quit:
 			return
-		case <-time.After(wait):
+		case <-time.After(5 * time.Second):
+		}
+		// Verified: 4-7 minute jitter (no metronome pattern,
+		// fake-live correction inside ~10 minutes worst case
+		// instead of ~45). Unverified or already failing:
+		// 45s cadence so publish/recovery is prompt. The
+		// wait is re-evaluated on each 5s tick: a fresh
+		// registration must not sit unpublished behind a
+		// long sleep chosen while the tunnel was down.
+		e.mu.Lock()
+		verified, up := e.tunnelVerified, e.tunnelUp
+		e.mu.Unlock()
+		wait := long
+		if up && (!verified || ps.fails > 0) {
+			wait = 45 * time.Second
+		}
+		if time.Since(last) < wait {
+			continue
 		}
 		e.tunnelProbeStep(ps)
+		last = time.Now()
+		long = probeWait(probeJitter())
 	}
 }
+
+// maxUnverifiedRounds bounds registered-but-never-reachable:
+// about six minutes of 45s verify rounds, then the connector
+// restarts instead of holding unpublished nodes forever.
+const maxUnverifiedRounds = 8
 
 // tunnelProbeState is the probe loop's failure counting across
 // ticks, factored out so tests can drive ticks without waits.
 type tunnelProbeState struct {
-	fails     int
-	epoch     uint64
-	host      string
-	withdrawn bool // nodes withdrawn at fails==2, awaiting recovery/restart
+	fails      int
+	epoch      uint64
+	host       string
+	withdrawn  bool // nodes withdrawn at fails==2, awaiting recovery/restart
+	unverified int  // verify rounds started without ever succeeding
 }
 
 func (ps *tunnelProbeState) reset() { *ps = tunnelProbeState{} }
@@ -4969,8 +5009,11 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 		ps.reset()
 		return
 	}
-	if ps.fails > 0 && (ps.epoch != epoch || ps.host != host) {
+	if (ps.fails > 0 || ps.unverified > 0) && (ps.epoch != epoch || ps.host != host) {
 		ps.reset() // failures belonged to a previous round
+	}
+	if verified {
+		ps.unverified = 0
 	}
 	if verified && ps.withdrawn {
 		ps.reset() // verify sequence recovered it meanwhile
@@ -4983,6 +5026,20 @@ func (e *engine) tunnelProbeStep(ps *tunnelProbeState) {
 		vh, ve, spawnVerify := e.maybeVerifyTunnelLocked(true)
 		e.mu.Unlock()
 		if spawnVerify {
+			// A new verify round means the previous ones
+			// failed. Registered but never reachable must
+			// not stay that way forever.
+			if ps.unverified >= maxUnverifiedRounds {
+				e.mu.Lock()
+				e.tunnelVerifyKey = ""
+				e.mu.Unlock()
+				ps.reset()
+				logf("site: remote connection unavailable, retrying")
+				e.restartTunnel()
+				return
+			}
+			ps.unverified++
+			ps.epoch, ps.host = epoch, host
 			spawn("remote-verify", func() { e.verifyTunnel(vh, ve) })
 		}
 		return
@@ -5361,10 +5418,43 @@ func wrapWSInbound(tag string, inner adapter.Inbound, tr *option.V2RayTransportO
 	}, nil
 }
 
+// The pre-auth read deadline must end when authentication
+// does. NewConnection returning is not that moment for
+// multiplexed sessions, whose demux loop may run inside it
+// (XUDP over mux died at exactly 30s). The first hand-off to
+// the router is: it only happens for an authenticated peer,
+// and upstream preserves the context through mux demux.
+type handoffKey struct{}
+
+func withHandoff(ctx context.Context, conn net.Conn) context.Context {
+	var once sync.Once
+	return context.WithValue(ctx, handoffKey{}, func() {
+		once.Do(func() { _ = conn.SetReadDeadline(time.Time{}) })
+	})
+}
+
+func signalHandoff(ctx context.Context) {
+	if done, ok := ctx.Value(handoffKey{}).(func()); ok {
+		done()
+	}
+}
+
+type handoffRouter struct{ adapter.Router }
+
+func (r handoffRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	signalHandoff(ctx)
+	r.Router.RouteConnectionEx(ctx, conn, metadata, onClose)
+}
+
+func (r handoffRouter) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	signalHandoff(ctx)
+	r.Router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
+}
+
 func registerWSInbounds(reg *inbound.Registry) {
 	inbound.Register[option.VMessInboundOptions](reg, "vmess",
 		func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VMessInboundOptions) (adapter.Inbound, error) {
-			inner, err := vmess.NewInbound(ctx, router, logger, tag, options)
+			inner, err := vmess.NewInbound(ctx, handoffRouter{router}, logger, tag, options)
 			if err != nil {
 				return nil, err
 			}
@@ -5372,7 +5462,7 @@ func registerWSInbounds(reg *inbound.Registry) {
 		})
 	inbound.Register[option.VLESSInboundOptions](reg, "vless",
 		func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
-			inner, err := vless.NewInbound(ctx, router, logger, tag, options)
+			inner, err := vless.NewInbound(ctx, handoffRouter{router}, logger, tag, options)
 			if err != nil {
 				return nil, err
 			}
@@ -5380,7 +5470,7 @@ func registerWSInbounds(reg *inbound.Registry) {
 		})
 	inbound.Register[option.TrojanInboundOptions](reg, "trojan",
 		func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TrojanInboundOptions) (adapter.Inbound, error) {
-			inner, err := trojan.NewInbound(ctx, router, logger, tag, options)
+			inner, err := trojan.NewInbound(ctx, handoffRouter{router}, logger, tag, options)
 			if err != nil {
 				return nil, err
 			}
@@ -5482,7 +5572,7 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, 
 	// early-data connections get the same bound.
 	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	metadata := adapter.InboundContext{Source: source}
-	in.inner.NewConnection(context.WithoutCancel(r.Context()), conn, metadata,
+	in.inner.NewConnection(withHandoff(context.WithoutCancel(r.Context()), conn), conn, metadata,
 		func(error) {
 			_ = conn.Close()
 			finish()
@@ -5945,6 +6035,21 @@ func shouldMarkFixedFailed(fixed, everRegistered, manualRestart bool) bool {
 	return fixed && !everRegistered && !manualRestart
 }
 
+// nextFixedRetry doubles the degraded fixed tunnel's retry
+// wait: 5m, 10m, 20m, 40m, then hourly. A fixed pair that
+// recovers (edge blip, credential fixed upstream) is retried
+// without a settings save; each retry interrupts the quick
+// tunnel for the attempt, so the wait backs off hard.
+func nextFixedRetry(prev time.Duration) time.Duration {
+	switch {
+	case prev < 5*time.Minute/2:
+		return 5 * time.Minute
+	case prev >= 30*time.Minute:
+		return time.Hour
+	}
+	return prev * 2
+}
+
 func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 	e.mu.Lock()
 	startGen := e.tunnelRestartGen
@@ -5964,9 +6069,18 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 	epoch := e.tunnelEpoch
 	if e.fixedFailed && e.fixedFailedFP != fixedFP {
 		e.fixedFailed, e.fixedFailedFP = false, ""
+		e.fixedRetryDelay = 0
 	}
 	fixed := paired && !e.fixedFailed
 	e.tunnelFixed = fixed
+	e.tunnelErr = "" // a stale 429 must not stretch later backoffs
+	var retryAfter time.Duration
+	if paired && !fixed {
+		retryAfter = e.fixedRetryDelay
+		if retryAfter <= 0 {
+			retryAfter = nextFixedRetry(0)
+		}
+	}
 	hadLive := e.tunnelUp || e.tunnelHost != ""
 	e.withdrawTunnelLocked()
 	// Config-fingerprint adopt: same token/domain/protocol/port
@@ -6109,6 +6223,14 @@ func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
 	// fixed->quick degradation) would never get a turn.
 	registerDeadline := time.NewTimer(120 * time.Second)
 	var errRun error
+	// While degraded to a quick tunnel, end this round after
+	// a while and try the fixed pair again. nil = never.
+	var retryFixed <-chan time.Time
+	if retryAfter > 0 {
+		t := time.NewTimer(retryAfter)
+		defer t.Stop()
+		retryFixed = t.C
+	}
 	// everRegistered is the named return.
 loop:
 	for {
@@ -6125,6 +6247,14 @@ loop:
 			if errRun == nil {
 				errRun = fmt.Errorf("uplink registration timeout")
 			}
+			break loop
+		case <-retryFixed:
+			e.mu.Lock()
+			e.fixedFailed = false // keep FP and delay for backoff
+			e.mu.Unlock()
+			manualRestart = true // restart now, no supervisor backoff
+			close(grace)
+			errRun = <-runErr
 			break loop
 		case <-e.quit:
 			close(grace)
@@ -6171,10 +6301,12 @@ loop:
 		// failure and must not degrade the next round.
 		e.mu.Lock()
 		e.fixedFailed, e.fixedFailedFP = true, fixedFP
+		e.fixedRetryDelay = nextFixedRetry(e.fixedRetryDelay)
 		e.mu.Unlock()
 	} else if fixed && everRegistered {
 		e.mu.Lock()
 		e.fixedFailed, e.fixedFailedFP = false, ""
+		e.fixedRetryDelay = 0
 		e.mu.Unlock()
 	}
 	return manualRestart, everRegistered
