@@ -1170,3 +1170,58 @@ func TestParseProcNet1949(t *testing.T) {
 		t.Fatalf("home=%q", browserHomeURL)
 	}
 }
+
+// 1950: deb extraction keeps NSS .chk sidecars and CA .crt
+// files (dropping .chk silently killed HTTPS: SSL handshake
+// failed net_error -3), certs land in ../certs.
+func TestExtractDebChkCert1950(t *testing.T) {
+	var tarBuf bytes.Buffer
+	gz := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gz)
+	for name, body := range map[string]string{
+		"./usr/lib/x86_64-linux-gnu/nss/libsoftokn3.so":  "so",
+		"./usr/lib/x86_64-linux-gnu/nss/libsoftokn3.chk": "chk",
+		"./usr/share/ca-certificates/mozilla/Root.crt":   "cert",
+	} {
+		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body))})
+		_, _ = tw.Write([]byte(body))
+	}
+	_ = tw.Close()
+	_ = gz.Close()
+	var deb bytes.Buffer
+	deb.WriteString("!<arch>\n")
+	writeAr := func(name string, data []byte) {
+		hdr := name
+		for len(hdr) < 16 {
+			hdr += " "
+		}
+		size := fmt.Sprint(len(data))
+		for len(size) < 10 {
+			size += " "
+		}
+		deb.WriteString(hdr + "0           0     0     100644  " + size + "`\n")
+		deb.Write(data)
+		if len(data)%2 == 1 {
+			deb.WriteByte('\n')
+		}
+	}
+	writeAr("data.tar.gz", tarBuf.Bytes())
+	base := t.TempDir()
+	libDir := filepath.Join(base, "libs")
+	fontDir := filepath.Join(base, "fonts")
+	_ = os.MkdirAll(libDir, 0o755)
+	_ = os.MkdirAll(fontDir, 0o755)
+	if err := extractDebLibs(deb.Bytes(), libDir, fontDir); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(libDir, "libsoftokn3.chk")); err != nil || string(b) != "chk" {
+		t.Fatalf("chk dropped: %v %q", err, b)
+	}
+	if b, err := os.ReadFile(filepath.Join(base, "certs", "Root.crt")); err != nil || string(b) != "cert" {
+		t.Fatalf("crt dropped: %v %q", err, b)
+	}
+	joined := strings.Join(browserLibSeeds, ",")
+	if !strings.Contains(joined, "ca-certificates") || !strings.Contains(joined, "p11-kit-modules") {
+		t.Fatalf("cert seeds missing: %v", browserLibSeeds)
+	}
+}

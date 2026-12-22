@@ -4400,6 +4400,18 @@ func browserEnv(root string) []string {
 	if fc := filepath.Join(consoleFileRoot(), browserDlDir, "fonts.conf"); fileExists(fc) {
 		env = append(env, "FONTCONFIG_FILE="+fc)
 	}
+	// CA bundle: downloaded one wins, else the system bundle.
+	// (Chrome/NSS also reads the p11-kit trust module wired by
+	// ensureBrowserCerts; SSL_CERT_FILE covers OpenSSL users.)
+	for _, bundle := range []string{
+		filepath.Join(consoleFileRoot(), browserDlDir, "certs", "ca-certificates.crt"),
+		"/etc/ssl/certs/ca-certificates.crt"} {
+		if fileExists(bundle) {
+			env = append(env, "SSL_CERT_FILE="+bundle,
+				"SSL_CERT_DIR="+filepath.Dir(bundle))
+			break
+		}
+	}
 	return env
 }
 
@@ -4461,7 +4473,7 @@ var browserLibSeeds = []string{
 	"libglib2.0-0", "libnspr4", "libnss3", "libpango-1.0-0", "libudev1",
 	"libx11-6", "libxcb1", "libxcomposite1", "libxdamage1", "libxext6",
 	"libxfixes3", "libxkbcommon0", "libxrandr2", "libfontconfig1",
-	"fonts-dejavu-core",
+	"fonts-dejavu-core", "ca-certificates", "p11-kit-modules",
 }
 
 // Never shadow the loader's own core from an older archive.
@@ -4663,13 +4675,23 @@ func extractDebLibs(deb []byte, libDir, fontDir string) error {
 		}
 		base := filepath.Base(h.Name)
 		isLib := strings.Contains(base, ".so")
+		// NSS integrity sidecars (.chk): libsoftokn3/libfreebl3
+		// refuse to initialise crypto without the .chk next to
+		// the .so -- dropping them was a silent HTTPS killer
+		// (SSL handshake failed, net_error -3 on king's panel).
+		isChk := strings.HasSuffix(base, ".chk")
 		isFont := strings.HasSuffix(base, ".ttf")
-		if !isLib && !isFont {
+		isCert := strings.HasSuffix(base, ".crt")
+		if !isLib && !isChk && !isFont && !isCert {
 			continue
 		}
 		dir := libDir
 		if isFont {
 			dir = fontDir
+		}
+		if isCert {
+			dir = filepath.Join(filepath.Dir(libDir), "certs")
+			_ = os.MkdirAll(dir, 0o755)
 		}
 		target := filepath.Join(dir, base)
 		switch h.Typeflag {
@@ -4906,6 +4928,66 @@ func smokeBrowser(bin, root string, args ...string) (string, error) {
 
 func ensureBrowserLibs(bin, root string, client *http.Client) (string, error) {
 	return ensureLibs(bin, root, client, browserLibSeeds)
+}
+
+// ensureBrowserCerts heals the trust chain on already-filled
+// installs (smoke --version passes, so ensureLibs never runs
+// again): NSS .chk sidecars, ca-certificates bundle and the
+// p11-kit trust module config under HOME. Marker-gated so it
+// costs one stat per start after the first heal. Failure is
+// non-fatal to the caller: the browser may still work, and
+// the error page/stderr will say so plainly.
+func ensureBrowserCerts(client *http.Client) error {
+	root := consoleFileRoot()
+	certDir := filepath.Join(root, browserDlDir, "certs")
+	marker := filepath.Join(certDir, ".ready")
+	// Wire p11-kit trust whenever the module is on disk, even
+	// on the marker path (HOME config is cheap to rewrite).
+	wireTrust := func() {
+		trust := filepath.Join(browserLibDir(), "p11-kit-trust.so")
+		if !fileExists(trust) {
+			return
+		}
+		modDir := filepath.Join(root, ".config", "pkcs11", "modules")
+		if os.MkdirAll(modDir, 0o755) == nil {
+			_ = os.WriteFile(filepath.Join(modDir, "p11-kit-trust.module"),
+				[]byte("module: "+trust+"\n"), 0o644)
+		}
+	}
+	if fileExists(marker) {
+		wireTrust()
+		return nil
+	}
+	browserState.setDl(93, "补齐证书库（CA/NSS）…")
+	idx, err := fetchDebIndex(client)
+	if err != nil {
+		return err
+	}
+	if err := idx.installPkgs(client, idx.closure(
+		[]string{"ca-certificates", "p11-kit-modules", "libnss3"})); err != nil {
+		return err
+	}
+	// ca-certificates.deb ships per-root .crt files; the bundle
+	// is normally built by its postinst, which we never run.
+	if entries, err := os.ReadDir(certDir); err == nil {
+		var bundle bytes.Buffer
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".crt") &&
+				e.Name() != "ca-certificates.crt" {
+				if raw, err := os.ReadFile(filepath.Join(certDir, e.Name())); err == nil {
+					bundle.Write(raw)
+					bundle.WriteByte('\n')
+				}
+			}
+		}
+		if bundle.Len() > 0 {
+			_ = os.WriteFile(filepath.Join(certDir, "ca-certificates.crt"),
+				bundle.Bytes(), 0o644)
+		}
+	}
+	wireTrust()
+	_ = os.MkdirAll(certDir, 0o755)
+	return os.WriteFile(marker, []byte("ok\n"), 0o644)
 }
 
 // ensureLibs is the check-and-fill loop: smoke, parse the
@@ -5313,6 +5395,7 @@ func (e *engine) browserStart(mode string, force bool) error {
 			browserHTTPClient()); err != nil {
 			return err
 		}
+		_ = ensureBrowserCerts(browserHTTPClient())
 	}
 	browserState.mu.Lock()
 	browserState.stopLocked()
@@ -5420,8 +5503,17 @@ func (e *engine) browserStart(mode string, force bool) error {
 		"--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
 		"--disable-extensions", "--no-first-run", "--mute-audio",
 		"--disable-crash-reporter", "--no-default-browser-check",
+		// Headful under Xvfb: force compositor stages so
+		// captureScreenshot gets a real frame, not a black
+		// surface (king's 1949 black screen).
+		"--run-all-compositor-stages-before-draw",
+		"--disable-threaded-animation", "--disable-threaded-scrolling",
+		"--disable-checker-imaging",
 		fmt.Sprintf("--window-size=%d,%d", browserW, browserH),
-		browserHomeURL,
+		// Start blank, prove the picture path, THEN navigate
+		// home: a slow/failed first HTTPS load (SSL -3) must
+		// not kill an otherwise healthy browser.
+		"about:blank",
 	}
 	if mode == "headless" {
 		args = append([]string{"--headless=new"}, args...)
@@ -5494,6 +5586,7 @@ func (e *engine) browserStart(mode string, force bool) error {
 	})
 	_, _ = cdp.call("Page.enable", nil)
 	_, _ = cdp.call("Runtime.enable", nil)
+	_, _ = cdp.call("Page.bringToFront", nil)
 	// Prove the picture path before claiming started: a
 	// browser that answers CDP but cannot screenshot is the
 	// exact white-screen king hit. Fail loud with its stderr.
@@ -5502,7 +5595,8 @@ func (e *engine) browserStart(mode string, force bool) error {
 	for i := 0; i < 6 && !shotOK; i++ {
 		var res map[string]any
 		res, shotErr = cdp.call("Page.captureScreenshot", map[string]any{
-			"format": "jpeg", "quality": 55, "captureBeyondViewport": false})
+			"format": "jpeg", "quality": 55, "captureBeyondViewport": false,
+			"fromSurface": true})
 		shotOK = shotErr == nil && res["data"] != nil
 		if !shotOK {
 			time.Sleep(500 * time.Millisecond)
@@ -5532,6 +5626,10 @@ func (e *engine) browserStart(mode string, force bool) error {
 			browserState.mu.Unlock()
 		}
 	}
+	// Default page (king: 谷歌搜索). Navigation failure is not
+	// a start failure: Chrome shows its error page and the
+	// screenshot path stays alive to display it.
+	_, _ = cdp.call("Page.navigate", map[string]any{"url": browserHomeURL})
 	return nil
 }
 
@@ -5728,8 +5826,10 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 	var err error
 	switch body.Op {
 	case "shot":
+		_, _ = cdp.call("Page.bringToFront", nil)
 		res, e2 := cdp.call("Page.captureScreenshot", map[string]any{
-			"format": "jpeg", "quality": 55, "captureBeyondViewport": false})
+			"format": "jpeg", "quality": 55, "captureBeyondViewport": false,
+			"fromSurface": true})
 		if e2 != nil {
 			err = e2
 			break
