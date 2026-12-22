@@ -4,13 +4,20 @@ import (
 	"bufio"
 	"context"
 	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -4240,5 +4247,371 @@ func TestBoxConfigMasqueradeAndRealityWindow(t *testing.T) {
 	if _, err := prepareBox(raw); err != nil &&
 		!strings.Contains(err.Error(), "with_utls") {
 		t.Fatalf("prepareBox rejects new config: %v", err)
+	}
+}
+
+// ===== eooce true-gap absorption regression tests =====
+
+func TestDerivePublicKeyRestoresPair(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privB64 := base64.RawURLEncoding.EncodeToString(priv.Bytes())
+	want := base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
+	if got, ok := derivePublicKey(privB64); !ok || got != want {
+		t.Fatalf("derive = %q %v, want %q", got, ok, want)
+	}
+	if _, ok := derivePublicKey("broken"); ok {
+		t.Fatal("broken private key derived a public key")
+	}
+	// Integration: a stored identity whose public half is
+	// damaged keeps its private key and gets the exact pbk back.
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	st := &state{UUID: "123e4567-e89b-12d3-a456-426614174000",
+		PrivateKey: privB64, PublicKey: "broken",
+		ShortID: "abcd1234", SubToken: "0123456789abcdef",
+		WSPaths:     [3]string{"/ws-aaaaaaaa", "/ws-bbbbbbbb", "/ws-cccccccc"},
+		VariantSalt: "0123456789abcdef0123456789abcdef", Gen: 5}
+	cert, key, err := selfSigned("www.microsoft.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.CertPEM, st.KeyPEM = cert, key
+	raw, _ := json.Marshal(st)
+	if err := writeFileAtomic(st.stateFilePath(),
+		(&engine{st: st}).encodeBlobVariantFor("cache", raw)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadState("www.microsoft.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PrivateKey != privB64 || got.PublicKey != want {
+		t.Fatalf("pair rotated instead of derived: priv changed=%v pub=%q",
+			got.PrivateKey != privB64, got.PublicKey)
+	}
+}
+
+func TestValidCertPairGate(t *testing.T) {
+	cert, key, err := selfSigned("www.microsoft.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !validCertPair(cert, key, "www.microsoft.com") {
+		t.Fatal("own cert rejected")
+	}
+	if validCertPair(cert, key, "other.example.com") {
+		t.Fatal("off-SNI cert accepted")
+	}
+	if !validCertPair(cert, key, "") {
+		t.Fatal("unknown SNI must not reject")
+	}
+}
+
+func TestCertFingerprintLeafOnly(t *testing.T) {
+	cert, key, err := selfSigned("www.microsoft.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if certFingerprint(cert) == "" {
+		t.Fatal("real leaf produced no pin")
+	}
+	if certFingerprint(key) != "" {
+		t.Fatal("key PEM produced a pin")
+	}
+	bogus := "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n"
+	if certFingerprint(bogus) != "" {
+		t.Fatal("non-certificate DER produced a pin")
+	}
+}
+
+func TestPartialDamageBackupAndDiagNote(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	logRing = nil
+	st := &state{UUID: "123e4567-e89b-12d3-a456-426614174000",
+		ShortID: "zz", SubToken: "0123456789abcdef",
+		WSPaths:     [3]string{"/ws-aaaaaaaa", "/ws-bbbbbbbb", "/ws-cccccccc"},
+		VariantSalt: "0123456789abcdef0123456789abcdef", Gen: 5}
+	fillValidIdentity(t, st)
+	raw, _ := json.Marshal(st)
+	if err := writeFileAtomic(st.stateFilePath(),
+		(&engine{st: st}).encodeBlobVariantFor("cache", raw)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadState("www.microsoft.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UUID != st.UUID || !validShortID(got.ShortID) {
+		t.Fatalf("partial repair wrong: %+v", got)
+	}
+	bads, _ := filepath.Glob(filepath.Join(dir, "*.bad-*"))
+	if len(bads) == 0 {
+		t.Fatal("no .bad-* backup for partial damage")
+	}
+	if !logRingHas("identity:") || !logRingHas("short id") {
+		t.Fatalf("repair note missing from console diag: %v", logRing)
+	}
+	for _, line := range logRing {
+		if strings.Contains(line, st.UUID) {
+			t.Fatalf("diag note leaked identity value: %q", line)
+		}
+	}
+}
+
+func TestHostLowercaseAndTryCloudflare(t *testing.T) {
+	if got := cleanHostCandidate("HTTPS://Foo.Example.COM:443/x"); got != "foo.example.com" {
+		t.Fatalf("clean = %q", got)
+	}
+	if !isTryCloudflareHost("trycloudflare.com") ||
+		!isTryCloudflareHost("abc.trycloudflare.com") ||
+		isTryCloudflareHost("trycloudflare.com.example.com") {
+		t.Fatal("trycloudflare classification wrong")
+	}
+	e := testEngine()
+	e.saved.ArgoDomain = "TryCloudflare.COM"
+	e.saved.ArgoAuth = "token"
+	if note := e.halfPairNote(); !strings.Contains(note, "没有子域名") {
+		t.Fatalf("bare trycloudflare note = %q", note)
+	}
+}
+
+func TestArgoAuthWhitespaceAndCanonical(t *testing.T) {
+	good := `{"AccountTag":"tag","TunnelSecret":"sec","TunnelID":"123e4567-e89b-12d3-a456-426614174000"}`
+	if _, isJSON, ok := parseArgoAuth(good); !isJSON || !ok {
+		t.Fatal("good JSON rejected")
+	}
+	for _, bad := range []string{
+		`{"AccountTag":" tag","TunnelSecret":"sec","TunnelID":"123e4567-e89b-12d3-a456-426614174000"}`,
+		`{"AccountTag":"tag","TunnelSecret":"sec ","TunnelID":"123e4567-e89b-12d3-a456-426614174000"}`,
+		`{"AccountTag":"tag","TunnelSecret":"sec","TunnelID":" 123e4567-e89b-12d3-a456-426614174000"}`,
+	} {
+		if _, _, ok := parseArgoAuth(bad); ok {
+			t.Fatalf("whitespace credential accepted: %s", bad)
+		}
+	}
+	// Extra fields / formatting do not reach disk.
+	e := testEngine()
+	messy := `{ "TunnelID":"123e4567-e89b-12d3-a456-426614174000", "Extra":"drop-me", "TunnelSecret":"sec", "AccountTag":"tag" }`
+	cfg, cleanup, err := e.writeJSONTunnelConfig(messy, "fixed.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	credRaw, err := os.ReadFile(filepath.Join(filepath.Dir(cfg), "credentials.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(credRaw), "drop-me") ||
+		!strings.Contains(string(credRaw), `"AccountTag":"tag"`) {
+		t.Fatalf("credentials not canonical: %s", credRaw)
+	}
+}
+
+func TestConfigConflictNotes(t *testing.T) {
+	t.Setenv("ARGO_DOMAIN", "a.example.com")
+	t.Setenv("TUNNEL_DOMAIN", "b.example.com")
+	notes := configConflictNotes(settings{}, settings{})
+	joined := strings.Join(notes, "\n")
+	if !strings.Contains(joined, "ARGO_DOMAIN") ||
+		!strings.Contains(joined, "TUNNEL_DOMAIN") {
+		t.Fatalf("alias conflict not named: %q", joined)
+	}
+	if strings.Contains(joined, "a.example.com") {
+		t.Fatalf("conflict note leaked a value: %q", joined)
+	}
+	// Cross-layer pair: domain saved, auth env.
+	t.Setenv("ARGO_DOMAIN", "")
+	t.Setenv("TUNNEL_DOMAIN", "")
+	t.Setenv("ARGO_AUTH", "env-token")
+	notes = configConflictNotes(
+		settings{ArgoDomain: "fixed.example.com"}, settings{})
+	if joined = strings.Join(notes, "\n"); !strings.Contains(joined, "跨层拼对") {
+		t.Fatalf("cross-layer pair not named: %q", joined)
+	}
+	if strings.Contains(joined, "env-token") {
+		t.Fatalf("pair note leaked a value: %q", joined)
+	}
+}
+
+func TestKnownEnvKeysNoGhost(t *testing.T) {
+	for _, k := range knownEnvKeys {
+		if k == "CFPORT" {
+			t.Fatal("ghost CFPORT still registered")
+		}
+	}
+	for _, want := range []string{"ARGO_DOMAIN", "TUNNEL_TOKEN",
+		"BOT_TOKEN", "SITE_PUBLISH_CHECK", "ADMIN_PASS"} {
+		found := false
+		for _, k := range knownEnvKeys {
+			if k == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("actually-read key %s missing from registry", want)
+		}
+	}
+}
+
+func TestTGHPairNoteAndBoolDiag(t *testing.T) {
+	e := testEngine()
+	e.saved.BotToken = "123:tok"
+	if note := e.tgHalfPairNote(); !strings.Contains(note, "缺接收") {
+		t.Fatalf("tg half note = %q", note)
+	}
+	e.saved.BotToken, e.saved.ChatID = "", "456"
+	if note := e.tgHalfPairNote(); !strings.Contains(note, "缺机器人") {
+		t.Fatalf("tg half note = %q", note)
+	}
+	logRing = nil
+	envDiagSeen.Delete("bool:EARLY_DATA")
+	t.Setenv("EARLY_DATA", "maybe")
+	_ = e.earlyDataOnLocked()
+	if !logRingHas("EARLY_DATA is not a boolean") {
+		t.Fatalf("garbage boolean not diagnosed: %v", logRing)
+	}
+}
+
+func TestStateDirTrim(t *testing.T) {
+	t.Setenv("STATE_DIR", "  /tmp/some-dir  ")
+	if got := stateDir(); got != "/tmp/some-dir" {
+		t.Fatalf("stateDir = %q", got)
+	}
+}
+
+func TestSnapshotEffectiveConsistent(t *testing.T) {
+	e := testEngine()
+	e.saved.SNI = "saved.example.com"
+	snap := e.snapshot()
+	if !snap.effSet || snap.eff.SNI != "saved.example.com" {
+		t.Fatalf("snapshot eff = %+v", snap.eff)
+	}
+	// Mutating settings after the snapshot must not change
+	// what nodeParams renders from it.
+	e.saved.SNI = "changed.example.com"
+	if p := e.nodeParams(snap); p.sni != "saved.example.com" {
+		t.Fatalf("nodeParams re-read live config: %q", p.sni)
+	}
+	b1 := e.bundle()
+	e.saved.SNI = "third.example.com"
+	if e.bundle().fingerprint() == b1.fingerprint() {
+		t.Fatal("fingerprint blind to effective change")
+	}
+}
+
+func TestSwapDirAtomic(t *testing.T) {
+	root := t.TempDir()
+	dest := filepath.Join(root, "cache-browser", "chrome")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, "chrome"), []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newDir := filepath.Join(root, ".tmp-browser-new-x", "chrome")
+	if err := os.MkdirAll(newDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newDir, "chrome"), []byte("new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	trash := filepath.Join(root, ".tmp-browser-old-x")
+	if err := swapDirAtomic(newDir, dest, trash); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dest, "chrome"))
+	if string(raw) != "new" {
+		t.Fatalf("dest = %q", raw)
+	}
+	if _, err := os.Stat(trash); !os.IsNotExist(err) {
+		t.Fatal("trash left behind")
+	}
+	// Failed swap restores the old tree.
+	if err := swapDirAtomic(filepath.Join(root, "missing"), dest, trash); err == nil {
+		t.Fatal("missing new dir swapped ok")
+	}
+	raw, _ = os.ReadFile(filepath.Join(dest, "chrome"))
+	if string(raw) != "new" {
+		t.Fatalf("old tree not restored: %q", raw)
+	}
+}
+
+func TestApplyQuitRecheck(t *testing.T) {
+	e := testEngine()
+	e.applySeq, e.applyStatus = 1, "applying"
+	close(e.quit)
+	e.applySettings(settings{}, settings{}, 1)
+	if e.applyStatus != "failed" {
+		t.Fatalf("apply after quit status = %q", e.applyStatus)
+	}
+}
+
+func makeCertPair(t *testing.T, sni string, notBefore, notAfter time.Time, rsaKey bool) (string, string) {
+	t.Helper()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: sni},
+		DNSNames:     []string{sni},
+		NotBefore:    notBefore, NotAfter: notAfter,
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	var der []byte
+	var keyPEM []byte
+	var err error
+	if rsaKey {
+		k, kerr := rsa.GenerateKey(rand.Reader, 2048)
+		if kerr != nil {
+			t.Fatal(kerr)
+		}
+		der, err = x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+		keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY",
+			Bytes: x509.MarshalPKCS1PrivateKey(k)})
+	} else {
+		k, kerr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if kerr != nil {
+			t.Fatal(kerr)
+		}
+		der, err = x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+		var kd []byte
+		kd, err = x509.MarshalECPrivateKey(k)
+		keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kd})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		string(keyPEM)
+}
+
+func TestValidCertPairTimeAndCurve(t *testing.T) {
+	now := time.Now()
+	// Expiring within 30 days: regenerate on a planned restart.
+	cert, key := makeCertPair(t, "www.microsoft.com",
+		now.Add(-time.Hour), now.Add(10*24*time.Hour), false)
+	if validCertPair(cert, key, "www.microsoft.com") {
+		t.Fatal("near-expiry cert accepted")
+	}
+	// NotBefore more than 5m in the future.
+	cert, key = makeCertPair(t, "www.microsoft.com",
+		now.Add(time.Hour), now.Add(365*24*time.Hour), false)
+	if validCertPair(cert, key, "www.microsoft.com") {
+		t.Fatal("future cert accepted")
+	}
+	// Within the 5m skew allowance and long-lived: ok.
+	cert, key = makeCertPair(t, "www.microsoft.com",
+		now.Add(2*time.Minute), now.Add(365*24*time.Hour), false)
+	if !validCertPair(cert, key, "www.microsoft.com") {
+		t.Fatal("skew-allowance cert rejected")
+	}
+	// RSA leaf is foreign material, not our P256 identity.
+	cert, key = makeCertPair(t, "www.microsoft.com",
+		now.Add(-time.Hour), now.Add(365*24*time.Hour), true)
+	if validCertPair(cert, key, "www.microsoft.com") {
+		t.Fatal("RSA cert accepted")
 	}
 }

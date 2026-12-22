@@ -554,7 +554,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121971
+_BUILD_VERSION = 2026121972
 
 
 def _parse_version(value):
@@ -746,6 +746,7 @@ def _recover_crashed_update():
             return
         try:
             os.replace(backup, target)
+            _fsync_parent(target)
             _record_bad_sha(sha)
             print("%s: codec library update rolled back after a crash"
                   % _log_prefix(), flush=True)
@@ -1098,6 +1099,7 @@ def _update_codec(local_path):
         if not _is_our_codec(tmp):
             raise ValueError("downloaded file is not the service codec")
         os.replace(tmp, target)
+        _fsync_parent(target)
         # No floor record here: only the loaded codec's own
         # reported build raises the floor (below).
         print("%s: codec library updated" % _log_prefix(), flush=True)
@@ -1370,7 +1372,18 @@ def _save_scores():
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(_scores[:200], fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, _scores_path)
+        try:
+            _dfd = os.open(os.path.dirname(os.path.abspath(_scores_path)),
+                           os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(_dfd)
+            finally:
+                os.close(_dfd)
+        except OSError:
+            pass
     except OSError:
         pass
 

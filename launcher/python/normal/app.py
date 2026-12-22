@@ -539,7 +539,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121971
+_BUILD_VERSION = 2026121972
 
 
 def _parse_version(value):
@@ -735,6 +735,7 @@ def _recover_crashed_update():
             return
         try:
             os.replace(backup, target)
+            _fsync_parent(target)
             _record_bad_sha(sha)
             print("%s: codec library update rolled back after a crash"
                   % _log_prefix(), flush=True)
@@ -1097,6 +1098,7 @@ def _update_codec(local_path):
         if not _is_our_codec(tmp):
             raise ValueError("downloaded file is not the service codec")
         os.replace(tmp, target)
+        _fsync_parent(target)
         _fetched_sha = want_sha
         # No floor record here: only the loaded codec's own
         # reported build raises the floor (below).
