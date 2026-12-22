@@ -4234,7 +4234,11 @@ func TestBoxConfigMasqueradeAndRealityWindow(t *testing.T) {
 	}
 	// Config must still parse through the real sing-box
 	// option layer (masquerade string form + duration).
-	if _, err := prepareBox(raw); err != nil {
+	// CI vet/test runs without build tags: there prepareBox
+	// stops at the missing-uTLS gate, which still proves the
+	// config parsed (unknown fields fail earlier, as config:).
+	if _, err := prepareBox(raw); err != nil &&
+		!strings.Contains(err.Error(), "with_utls") {
 		t.Fatalf("prepareBox rejects new config: %v", err)
 	}
 }
