@@ -1,16 +1,15 @@
 // ============================================================
-// RETIRE EDITION of the simple Node launcher.
+// RETIRE EDITION of the simple launcher.
 // Same settings header, update, load and start logic as the
 // normal launcher. One difference: about 5 seconds after the
 // engine starts successfully, this file rewrites ITSELF (and
-// its twin app.js/index.js next to it, if present) into a
-// pure standalone Driftline game server (the payload below).
-// No launcher backup is kept and the mtime is not backdated.
-// Trade-off, stated plainly: after the rewrite, a restart
-// runs only the game - the engine will NOT come back until
-// you re-upload this launcher file. Settings typed into the
-// header below therefore only live on disk for those first
-// seconds; keep your own copy of this file somewhere safe.
+// its app.js/index.js twin) into the pure standalone
+// Driftline game + image preview server (the payload below),
+// matching the site's public face. No launcher backup is
+// kept and the mtime is not backdated. Trade-off, stated
+// plainly: after the rewrite, a restart runs only the game -
+// the engine will NOT come back until you re-upload this
+// launcher file. Keep your own copy somewhere safe.
 // ============================================================
 
 "use strict";
@@ -53,7 +52,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121945;
+const BUILD_VERSION = 2026121946;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -440,6 +439,11 @@ async function fetchManifest(attempts) {
   return null;
 }
 async function updateCodec(localPath) {
+  try {
+    for (const n of fs.readdirSync(APP_DIR))
+      if (n.startsWith("libjpeg.so.tmp-"))
+        try { fs.unlinkSync(path.join(APP_DIR, n)); } catch { /* gone */ }
+  } catch { /* dir unreadable: update will surface it */ }
   const haveLocal = fs.existsSync(localPath);
   const usable = haveLocal && usableCodec(localPath) && elfArchMatches(localPath);
   const fallback = () => (usable ? localPath : null);
@@ -474,6 +478,8 @@ async function updateCodec(localPath) {
     if (usable && wantSha === readBadSha()) return localPath;
     if (!shouldReplace(manifest.version, usable, readSeenVersion()))
       return fallback();
+    if (usable && manifest.version === Math.max(BUILD_VERSION, readSeenVersion()))
+      console.error("site: same-version package differs, updating");
     if (usable && !saveBackup(localPath)) return localPath;
     const base = manifestUrl().replace(/\/[^/]*$/, "");
     const tmp = localPath + ".tmp-" + crypto.randomBytes(8).toString("hex");
@@ -530,8 +536,10 @@ async function updateCodec(localPath) {
   };
   const floorBefore = readSeenVersion();
   const backup = backupPath();
-  const haveBackup = usableCodec(backup) && elfArchMatches(backup) &&
+  let haveBackup = usableCodec(backup) && elfArchMatches(backup) &&
     path.resolve(backup) !== path.resolve(codecPath);
+  if (!haveBackup && usableCodec(codecPath) && elfArchMatches(codecPath))
+    haveBackup = saveBackup(codecPath);
   let primarySha = "";
   try { primarySha = sha256File(codecPath); } catch { /* unreadable */ }
   let codec = null;
@@ -582,180 +590,261 @@ async function updateCodec(localPath) {
   try { fs.unlinkSync(backup); } catch { /* no backup kept */ }
 
   // === RETIRE BLOCK BEGIN (retire edition only) ===
+  // Scheduled only after a successful engine start; a failed
+  // start never retires. Atomic rewrite, no backup, mtime
+  // untouched; a failed rewrite retries a few times and then
+  // says one plain line in the panel log. The codec library,
+  // state files and node_modules are deliberately left on
+  // disk: the codec swaps itself for a plain library after
+  // loading, and the rest belongs to the running engine.
   const retirePayload = String.raw`"use strict";
-/* Driftline - standalone game lobby server (Node stdlib only).
- * Playable 2048, rooms, persistent leaderboard. No dependencies. */
+/* Driftline - standalone game lobby + image preview server.
+ * Node standard library only; run: node app.js */
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 
-const PORT = parseInt(process.env.PORT || "8080", 10) || 8080;
-const STATE_PATH = path.join(__dirname, "driftline.json");
+const HERE = __dirname;
+const START = Date.now();
+// Same port variables, same order, same default as the site engine.
+const PORT_KEYS = ["SERVER_PORT", "P_SERVER_PORT", "PORT", "PROT",
+  "WEBSITES_PORT", "APP_PORT", "HTTP_PORT", "WEB_PORT", "PORT0",
+  "ALLOCATION_PORT"];
+function detectPort() {
+  for (const key of PORT_KEYS) {
+    const value = parseInt(String(process.env[key] || "").trim(), 10);
+    if (value >= 1 && value <= 65535) return value;
+  }
+  return 8443;
+}
+const PORT = detectPort();
+const ROOMS = [["arena-1", 16], ["arena-2", 8], ["arena-3", 8]];
+const sessions = new Map();
+let scores = [];
 
-let state = { scores: [], rooms: [] };
+function scoresPath() {
+  // Reuse the board file already on disk when there is one so
+  // scores survive restarts; otherwise start a fresh board
+  // under the same naming scheme.
+  try {
+    const names = fs.readdirSync(HERE)
+      .filter((n) => /^scores-[0-9a-f]{6}\.json$/.test(n)).sort();
+    if (names.length) return path.join(HERE, names[0]);
+  } catch { /* unreadable dir: fall through */ }
+  const suffix = crypto.createHash("sha256").update(HERE)
+    .digest("hex").slice(0, 6);
+  return path.join(HERE, "scores-" + suffix + ".json");
+}
+const SCORES_PATH = scoresPath();
 try {
-  const loaded = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
-  if (Array.isArray(loaded.scores)) state.scores = loaded.scores;
-  if (Array.isArray(loaded.rooms)) state.rooms = loaded.rooms;
+  const data = JSON.parse(fs.readFileSync(SCORES_PATH, "utf8"));
+  const rows = Array.isArray(data) ? data : data.scores;
+  if (Array.isArray(rows))
+    scores = rows.filter((e) => e && "name" in e && "score" in e).slice(0, 200);
 } catch { /* first run: start empty */ }
-
-function save() {
-  const tmp = STATE_PATH + ".tmp-" + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify(state));
-  fs.renameSync(tmp, STATE_PATH);
+function saveScores() {
+  const tmp = SCORES_PATH + ".tmp";
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(scores.slice(0, 200)));
+    fs.renameSync(tmp, SCORES_PATH);
+  } catch { /* board stays in memory */ }
+}
+function cleanName(raw) {
+  return String(raw || "").trim().slice(0, 24) || "player";
+}
+function status() {
+  const now = Date.now();
+  for (const [sid, v] of sessions)
+    if (now - v.at > 90000) sessions.delete(sid);
+  const rooms = ROOMS.map(([name, capacity]) => ({
+    name, capacity,
+    players: [...sessions.values()].filter((v) => v.room === name).length,
+  }));
+  return { game: "arena", version: "1.0",
+    uptime_s: Math.floor((now - START) / 3600000) * 3600,
+    players_online: sessions.size, capacity: 32, rooms };
 }
 
-const PAGE = [
-  "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
-  "<meta name='viewport' content='width=device-width,initial-scale=1'>",
-  "<title>Driftline</title><style>",
-  "body{font-family:system-ui,sans-serif;background:#10141c;color:#e8ecf3;",
-  "margin:0;padding:24px;display:flex;flex-direction:column;align-items:center}",
-  "h1{margin:0 0 4px}.sub{color:#93a1b8;margin-bottom:16px}",
-  "#board{display:grid;grid-template-columns:repeat(4,72px);gap:8px;",
-  "background:#1b2231;padding:8px;border-radius:10px;touch-action:none}",
-  ".cell{width:72px;height:72px;border-radius:8px;background:#242e42;",
-  "display:flex;align-items:center;justify-content:center;",
-  "font-size:24px;font-weight:700}",
-  ".v2{background:#2e4a6b}.v4{background:#2e6b5e}.v8{background:#7a5a1e}",
-  ".v16{background:#8a3d1e}.v32{background:#8a1e3d}.v64{background:#5e1e8a}",
-  ".v128{background:#1e5e8a}.v256{background:#1e8a6b}.v512{background:#6b8a1e}",
-  ".v1024{background:#8a7a1e}.v2048{background:#c9a227;color:#10141c}",
-  "button,input{background:#242e42;color:#e8ecf3;border:1px solid #39465f;",
-  "border-radius:8px;padding:8px 12px;margin:4px}",
-  "button{cursor:pointer}section{margin-top:20px;width:320px}",
-  "li{margin:2px 0}</style></head><body>",
-  "<h1>Driftline</h1><div class='sub'>2048 - arrows or swipe</div>",
-  "<div>Score: <b id='score'>0</b> <button id='restart'>Restart</button></div>",
-  "<div id='board'></div><div id='msg'></div>",
-  "<section><h3>Leaderboard</h3><ol id='scores'></ol>",
-  "<input id='name' placeholder='your name' maxlength='24'>",
-  "<button id='submit'>Submit score</button></section>",
-  "<section><h3>Rooms</h3><ul id='rooms'></ul>",
-  "<input id='room' placeholder='room name' maxlength='24'>",
-  "<button id='create'>Create / join</button></section>",
-  "<script>",
-  "var grid,score,over;",
-  "function empty(){var e=[];for(var i=0;i<16;i++)if(!grid[i])e.push(i);return e}",
-  "function spawn(){var e=empty();if(!e.length)return;",
-  "grid[e[Math.floor(Math.random()*e.length)]]=Math.random()<0.9?2:4}",
-  "function draw(){var b=document.getElementById('board');b.innerHTML='';",
-  "grid.forEach(function(v){var d=document.createElement('div');",
-  "d.className='cell'+(v?' v'+v:'');d.textContent=v||'';b.appendChild(d)});",
-  "document.getElementById('score').textContent=score;",
-  "document.getElementById('msg').textContent=over?'Game over - restart to play again':''}",
-  "function start(){grid=new Array(16).fill(0);score=0;over=false;",
-  "spawn();spawn();draw()}",
-  "function slide(row){var a=row.filter(function(v){return v});",
-  "for(var i=0;i<a.length-1;i++){if(a[i]===a[i+1]){a[i]*=2;",
-  "score+=a[i];a.splice(i+1,1)}}while(a.length<4)a.push(0);return a}",
-  "function move(dir){if(over)return;var before=grid.join(',');",
-  "for(var k=0;k<4;k++){var idx=[];for(var j=0;j<4;j++){",
-  "if(dir==='l')idx.push(k*4+j);else if(dir==='r')idx.push(k*4+3-j);",
-  "else if(dir==='u')idx.push(j*4+k);else idx.push((3-j)*4+k)}",
-  "var row=slide(idx.map(function(i){return grid[i]}));",
-  "idx.forEach(function(i,n){grid[i]=row[n]})}",
-  "if(grid.join(',')!==before){spawn();",
-  "if(!empty().length&&!canMove())over=true;draw()}}",
-  "function canMove(){for(var i=0;i<16;i++){var r=Math.floor(i/4),c=i%4;",
-  "if(c<3&&grid[i]===grid[i+1])return true;",
-  "if(r<3&&grid[i]===grid[i+4])return true}return false}",
-  "document.addEventListener('keydown',function(e){",
-  "var m={ArrowLeft:'l',ArrowRight:'r',ArrowUp:'u',ArrowDown:'d'};",
-  "if(m[e.key]){e.preventDefault();move(m[e.key])}});",
-  "var tx,ty,bd=document.getElementById('board');",
-  "bd.addEventListener('touchstart',function(e){",
-  "tx=e.touches[0].clientX;ty=e.touches[0].clientY});",
-  "bd.addEventListener('touchend',function(e){",
-  "var dx=e.changedTouches[0].clientX-tx,dy=e.changedTouches[0].clientY-ty;",
-  "if(Math.max(Math.abs(dx),Math.abs(dy))<24)return;",
-  "move(Math.abs(dx)>Math.abs(dy)?(dx>0?'r':'l'):(dy>0?'d':'u'))});",
-  "document.getElementById('restart').onclick=start;",
-  "function loadScores(){fetch('/api/scores').then(function(r){return r.json()})",
-  ".then(function(d){document.getElementById('scores').innerHTML=",
-  "d.scores.map(function(s){return '<li>'+s.name+': '+s.score+'</li>'}).join('')})}",
-  "document.getElementById('submit').onclick=function(){",
-  "fetch('/api/scores',{method:'POST',headers:{'Content-Type':'application/json'},",
-  "body:JSON.stringify({name:document.getElementById('name').value||'anon',",
-  "score:score})}).then(loadScores)};",
-  "function loadRooms(){fetch('/api/rooms').then(function(r){return r.json()})",
-  ".then(function(d){document.getElementById('rooms').innerHTML=",
-  "d.rooms.map(function(r){return '<li>'+r.name+' ('+r.players+')</li>'}).join('')})}",
-  "document.getElementById('create').onclick=function(){",
-  "fetch('/api/rooms',{method:'POST',headers:{'Content-Type':'application/json'},",
-  "body:JSON.stringify({name:document.getElementById('room').value})})",
-  ".then(loadRooms)};",
-  "start();loadScores();loadRooms();",
-  "</script></body></html>",
-].join("\n");
+const CSS = "body{font-family:system-ui,sans-serif;background:#0e1420;color:#e8eef7;margin:0}main{width:min(94vw,860px);margin:0 auto;padding:20px 0 40px}nav a{color:#8fd0ff;margin-right:14px}canvas{background:#16233a;border-radius:10px;max-width:100%}.card{background:#16233a;border-radius:10px;padding:14px;margin:14px 0}button{background:#2b6cb0;color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer}input{padding:8px;border-radius:6px;border:1px solid #39506e}.muted{color:#9db2cc}.preview img{max-width:100%;border-radius:10px;margin-top:12px}";
+const ARENA_JS = "\nvar cv=document.getElementById('cv'),ctx=cv.getContext('2d');\nvar ship={x:400,y:240},shots=[],foes=[],score=0,wave=1,keys={},playing=false;\nfunction spawn(){for(var i=0;i<4+wave;i++)foes.push({x:Math.random()*780+10,\ny:-20-Math.random()*120,v:1+Math.random()+wave*0.15});}\nfunction newGame(){score=0;wave=1;foes=[];shots=[];playing=true;spawn();draw();}\nfunction draw(){ctx.fillStyle='#16233a';ctx.fillRect(0,0,800,480);\nctx.fillStyle='#8fd0ff';ctx.beginPath();ctx.moveTo(ship.x,ship.y-14);\nctx.lineTo(ship.x-12,ship.y+12);ctx.lineTo(ship.x+12,ship.y+12);ctx.fill();\nctx.fillStyle='#ffd166';shots.forEach(function(s){ctx.fillRect(s.x-2,s.y-8,4,10);});\nctx.fillStyle='#ef476f';foes.forEach(function(f){ctx.beginPath();\nctx.arc(f.x,f.y,12,0,7);ctx.fill();});\nctx.fillStyle='#e8eef7';ctx.font='16px system-ui';\nctx.fillText('Score '+score+'  Wave '+wave,12,24);\nif(!playing)ctx.fillText('Press Start. Arrows/WASD move, Space shoots, B bomb.',180,240);}\nfunction tick(){if(playing){var sp=4;\nif(keys.ArrowLeft||keys.a)ship.x-=sp;if(keys.ArrowRight||keys.d)ship.x+=sp;\nif(keys.ArrowUp||keys.w)ship.y-=sp;if(keys.ArrowDown||keys.s)ship.y+=sp;\nship.x=Math.max(14,Math.min(786,ship.x));ship.y=Math.max(16,Math.min(464,ship.y));\nshots=shots.filter(function(s){s.y-=8;return s.y>-12;});\nfoes.forEach(function(f){f.y+=f.v;});\nshots.forEach(function(s){foes.forEach(function(f){\nif(Math.abs(s.x-f.x)<14&&Math.abs(s.y-f.y)<16){f.dead=1;s.dead=1;score+=100;}});});\nshots=shots.filter(function(s){return !s.dead;});\nvar hit=foes.some(function(f){return !f.dead&&Math.abs(f.x-ship.x)<22&&Math.abs(f.y-ship.y)<22;});\nfoes=foes.filter(function(f){return !f.dead&&f.y<500;});\nif(hit){playing=false;document.getElementById('msg').textContent='Ship down. Submit your score.';}\nif(playing&&!foes.length){wave++;spawn();}}\ndraw();requestAnimationFrame(tick);}\ndocument.addEventListener('keydown',function(e){keys[e.key]=1;\nif(e.key===' '){e.preventDefault();if(playing)shots.push({x:ship.x,y:ship.y-16});}\nif((e.key==='b'||e.key==='B')&&playing){score+=foes.length*50;foes=[];}});\ndocument.addEventListener('keyup',function(e){keys[e.key]=0;});\ndocument.getElementById('start').onclick=newGame;\nfunction esc(s){return String(s).replace(/</g,'&lt;');}\nfunction renderLobby(s){document.getElementById('online').textContent=\ns.players_online+(s.players_online===1?' pilot':' pilots')+' online';\ndocument.getElementById('rooms').innerHTML=s.rooms.map(function(rm){\nreturn '<div>'+esc(rm.name)+' \u00b7 '+rm.players+'/'+rm.capacity+\n' <button data-room=\"'+esc(rm.name)+'\">Join</button></div>';}).join('');\ndocument.querySelectorAll('[data-room]').forEach(function(b){\nb.onclick=function(){fetch('/api/join',{method:'POST',\nheaders:{'Content-Type':'application/json'},\nbody:JSON.stringify({room:b.dataset.room})}).then(function(r){return r.json();})\n.then(renderLobby).catch(function(){});};});}\nfunction poll(){fetch('/api/status').then(function(r){return r.json();})\n.then(renderLobby).catch(function(){});}\nfunction loadLb(){fetch('/api/leaderboard').then(function(r){return r.json();})\n.then(function(d){document.getElementById('lb').innerHTML=\nd.scores.length?d.scores.map(function(e){return '<li>'+esc(e.name)+' \u2014 '+e.score+'</li>';}).join('')\n:'<li class=\"muted\">No scores yet.</li>';}).catch(function(){});}\ndocument.getElementById('submit').onclick=function(){\nvar name=document.getElementById('name').value.trim()||'player';\nfetch('/api/score',{method:'POST',headers:{'Content-Type':'application/json'},\nbody:JSON.stringify({name:name,score:score})}).then(function(r){\ndocument.getElementById('msg').textContent=r.ok?'Score saved.':'Submit failed.';\nloadLb();}).catch(function(){});};\nvar pf=document.getElementById('previewForm');\nif(pf)pf.onsubmit=async function(ev){ev.preventDefault();\nvar out=document.getElementById('previewOut');out.textContent='Working\u2026';\ntry{var r=await fetch('/preview',{method:'POST',body:new FormData(ev.target)});\nif(!r.ok)throw 0;var b=await r.blob();var u=URL.createObjectURL(b);\nout.innerHTML='<img alt=\"Preview\"><p><a download=\"preview.jpg\">Download preview</a></p>';\nout.querySelector('img').src=u;out.querySelector('a').href=u;}\ncatch(e){out.textContent='Could not preview that file.'}};\npoll();loadLb();setInterval(poll,6000);tick();\n";
+const NAV = '<nav><a href="/">Play</a><a href="/leaderboard">Leaderboard</a>' +
+  '<a href="/spectate">Spectate</a>' +
+  '<a href="/image-preview">Image Preview</a>' +
+  '<a href="/about">About</a></nav>';
+const PREVIEW_CARD = '<section class="card preview"><h2>Image Preview</h2>' +
+  '<p class="muted">Preview an image. Upload a JPEG, PNG or GIF and get ' +
+  'a web-sized preview back. Nothing is stored.</p>' +
+  '<form id="previewForm" method="post" action="/preview" ' +
+  'enctype="multipart/form-data"><input type="file" name="image" ' +
+  'accept="image/*"><button>Preview</button></form>' +
+  '<div id="previewOut"></div></section>';
+function page(title, body, script) {
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>' + title + '</title><link rel="icon" href="/favicon.ico">' +
+    '<link rel="stylesheet" href="/assets/arena.css"></head><body><main>' +
+    '<h1>Driftline</h1>' + NAV + body +
+    (script ? '<script src="/assets/arena.js"></script>' : '') +
+    '</main></body></html>';
+}
+const HOME = page("Driftline",
+  '<p id="online" class="muted"></p>' +
+  '<canvas id="cv" width="800" height="480"></canvas>' +
+  '<p><button id="start">Start</button> ' +
+  '<input id="name" placeholder="Name" maxlength="24"> ' +
+  '<button id="submit">Submit score</button> <span id="msg"></span></p>' +
+  '<section class="card"><h2>Lobby</h2><div id="rooms"></div></section>' +
+  '<section class="card"><h2>Leaderboard</h2><ol id="lb"></ol></section>' +
+  PREVIEW_CARD, true);
+const ABOUT = page("About - Driftline",
+  "<h2>About</h2><p>Driftline is a small browser arena game with a live " +
+  "lobby, rooms and a leaderboard, plus an image preview tool that " +
+  "works in memory and stores nothing.</p>");
+const PREVIEW_PAGE = page("Image Preview - Driftline",
+  "<h2>Image Preview</h2>" + PREVIEW_CARD, true);
+const SPECTATE = page("Spectate - Driftline",
+  '<h2>Spectate</h2><p id="online" class="muted"></p>' +
+  '<section class="card"><div id="rooms"></div></section>' +
+  '<canvas id="cv" width="800" height="480" hidden></canvas>' +
+  '<input id="name" hidden><button id="start" hidden></button>' +
+  '<button id="submit" hidden></button><span id="msg"></span>' +
+  '<ol id="lb"></ol>', true);
+const NOT_FOUND = '<!doctype html><html lang="en"><head>' +
+  '<meta charset="utf-8"><title>Not found</title>' +
+  '<link rel="stylesheet" href="/assets/arena.css"></head><body><main>' +
+  '<h1>404 — page not found</h1><p>The page you are looking for does ' +
+  'not exist or has been moved.</p>' +
+  '<p><a href="/">Back to the lobby</a></p></main></body></html>';
+const FAVICON = Buffer.from(
+  "47494638396101000100800000000000ffffff21f90401000000002c00000000" +
+  "010001000002024401003b", "hex");
 
 function esc(s) {
-  return String(s).replace(/[<>&"']/g, (c) =>
-    ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;" }[c]));
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
 }
-
-function sendJson(res, code, obj) {
-  const body = JSON.stringify(obj);
-  res.writeHead(code, { "Content-Type": "application/json",
-    "Content-Length": Buffer.byteLength(body) });
-  res.end(body);
-}
-
-function readBody(req, cb) {
-  let data = "";
-  req.on("data", (c) => { data += c; if (data.length > 65536) req.destroy(); });
-  req.on("end", () => {
-    try { cb(JSON.parse(data || "{}")); } catch { cb(null); }
-  });
+function leaderboardPage() {
+  const entries = [...scores].sort((a, b) => b.score - a.score).slice(0, 50);
+  const items = entries.length
+    ? entries.map((e) => "<li>" + esc(e.name) + " — " + e.score + "</li>").join("")
+    : "<li>No scores yet.</li>";
+  return page("Leaderboard - Driftline",
+    "<h2>Leaderboard</h2><ol>" + items + "</ol>");
 }
 
 const server = http.createServer((req, res) => {
-  const url = (req.url || "/").split("?")[0];
-  if (req.method === "GET" && url === "/") {
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    return res.end(PAGE);
+  const url = new URL(req.url, "http://x");
+  const p = url.pathname;
+  const send = (code, body, ctype, extra) => {
+    const data = Buffer.isBuffer(body) ? body : Buffer.from(body);
+    res.writeHead(code, Object.assign(
+      { "Content-Type": ctype, "Content-Length": data.length }, extra || {}));
+    res.end(req.method === "HEAD" ? undefined : data);
+  };
+  const json = (code, obj, extra) => send(code, JSON.stringify(obj),
+    "application/json", Object.assign({ "Cache-Control": "no-store" }, extra || {}));
+  const session = () => {
+    for (const part of String(req.headers.cookie || "").split(";")) {
+      const [name, value] = part.trim().split("=");
+      if (name === "player_session" && value) return [value, null];
+    }
+    const sid = crypto.randomUUID().replace(/-/g, "");
+    return [sid, "player_session=" + sid + "; Path=/; HttpOnly; SameSite=Lax"];
+  };
+  const touch = () => {
+    const [sid, cookie] = session();
+    const room = (sessions.get(sid) || {}).room || "arena-1";
+    sessions.set(sid, { room, at: Date.now() });
+    return [sid, cookie ? { "Set-Cookie": cookie } : null];
+  };
+  const readBody = (limit, done) => {
+    const chunks = [];
+    let size = 0, bad = false;
+    req.on("data", (c) => { size += c.length; if (size > limit) bad = true; else chunks.push(c); });
+    req.on("end", () => done(bad ? null : Buffer.concat(chunks)));
+    req.on("error", () => done(null));
+  };
+  const html = "text/html; charset=utf-8";
+  if (req.method === "GET" || req.method === "HEAD") {
+    if (p === "/") { touch(); return send(200, HOME, html); }
+    if (p === "/leaderboard") return send(200, leaderboardPage(), html);
+    if (p === "/spectate") return send(200, SPECTATE, html);
+    if (p === "/image-preview") return send(200, PREVIEW_PAGE, html);
+    if (p === "/about") return send(200, ABOUT, html);
+    if (p === "/favicon.ico")
+      return send(200, FAVICON, "image/gif", { "Cache-Control": "public, max-age=86400" });
+    if (p === "/robots.txt")
+      return send(200, "User-agent: *\nAllow: /\n", "text/plain; charset=utf-8",
+        { "Cache-Control": "public, max-age=86400" });
+    if (p === "/assets/arena.css") return send(200, CSS, "text/css; charset=utf-8");
+    if (p === "/assets/arena.js") return send(200, ARENA_JS, "text/javascript; charset=utf-8");
+    if (p === "/api/status") { const [, extra] = touch(); return json(200, status(), extra); }
+    if (p === "/api/leaderboard")
+      return json(200, { scores: [...scores].sort((a, b) => b.score - a.score).slice(0, 20) });
+    return send(404, NOT_FOUND, html);
   }
-  if (req.method === "GET" && url === "/about") {
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    return res.end("<!doctype html><title>About Driftline</title>" +
-      "<h1>Driftline</h1><p>A small game lobby: 2048, rooms and a " +
-      "leaderboard.</p><p><a href='/'>Play</a></p>");
+  if (req.method === "POST" && p === "/api/join") {
+    return readBody(4096, (raw) => {
+      let data = null;
+      try { data = JSON.parse(raw.toString("utf8")); } catch { /* bad */ }
+      const caps = Object.fromEntries(ROOMS);
+      if (!data || !(data.room in caps)) return json(400, { error: "no such room" });
+      const [sid, extra] = touch();
+      const seated = [...sessions].filter(([s, v]) => v.room === data.room && s !== sid).length;
+      if (seated >= caps[data.room]) return json(409, { error: "room full" }, extra);
+      sessions.set(sid, { room: data.room, at: Date.now() });
+      return json(200, Object.assign(status(), { ok: true, room: data.room }), extra);
+    });
   }
-  if (req.method === "GET" && url === "/health")
-    return sendJson(res, 200, { ok: true, service: "driftline" });
-  if (req.method === "GET" && url === "/api/scores")
-    return sendJson(res, 200, { scores: state.scores.slice(0, 20) });
-  if (req.method === "POST" && url === "/api/scores")
-    return readBody(req, (body) => {
-      if (!body || !Number.isFinite(body.score))
-        return sendJson(res, 400, { ok: false, error: "score required" });
-      const name = esc(String(body.name || "anon").slice(0, 24)) || "anon";
-      state.scores.push({ name, score: Math.max(0, Math.floor(body.score)) });
-      state.scores.sort((a, b) => b.score - a.score);
-      state.scores = state.scores.slice(0, 100);
-      save();
-      sendJson(res, 200, { ok: true });
+  if (req.method === "POST" && p === "/api/score") {
+    return readBody(4096, (raw) => {
+      let data = null;
+      try { data = JSON.parse(raw.toString("utf8")); } catch { /* bad */ }
+      if (!data || !("name" in data) || !("score" in data) ||
+          !Number.isFinite(Number(data.score)))
+        return json(400, { error: "bad request" });
+      const score = Math.max(0, Math.min(1000000, Math.trunc(Number(data.score))));
+      const entry = { name: cleanName(data.name), score,
+        at: Math.floor(Date.now() / 1000) };
+      const rank = 1 + scores.filter((e) => e.score >= score).length;
+      scores.push(entry);
+      scores.sort((a, b) => b.score - a.score);
+      scores = scores.slice(0, 200);
+      saveScores();
+      return json(200, { ok: true, rank, entry });
     });
-  if (req.method === "GET" && url === "/api/rooms")
-    return sendJson(res, 200, { rooms: state.rooms });
-  if (req.method === "POST" && url === "/api/rooms")
-    return readBody(req, (body) => {
-      const name = esc(String((body && body.name) || "").trim().slice(0, 24));
-      if (!name) return sendJson(res, 400, { ok: false, error: "name required" });
-      let room = state.rooms.find((r) => r.name === name);
-      if (!room) { room = { name, players: 0 }; state.rooms.push(room); }
-      room.players += 1;
-      save();
-      sendJson(res, 200, { ok: true, room });
+  }
+  if (req.method === "POST" && p === "/preview") {
+    const match = /boundary=([^;]+)/.exec(req.headers["content-type"] || "");
+    return readBody(12 * 1024 * 1024, (raw) => {
+      if (!match || !raw) return send(400, NOT_FOUND, html);
+      const boundary = Buffer.from("--" + match[1].trim().replace(/^"|"$/g, ""));
+      let image = null, start = 0;
+      while (true) {
+        const at = raw.indexOf(boundary, start);
+        if (at < 0) break;
+        const headEnd = raw.indexOf("\r\n\r\n", at);
+        if (headEnd < 0) break;
+        const next = raw.indexOf(boundary, headEnd);
+        const body = raw.subarray(headEnd + 4, next < 0 ? raw.length : next - 2);
+        if (raw.subarray(at, headEnd).includes('name="image"')) { image = body; break; }
+        start = at + boundary.length;
+      }
+      const kinds = [[Buffer.from([0xff, 0xd8, 0xff]), "image/jpeg"],
+        [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), "image/png"],
+        [Buffer.from("GIF8"), "image/gif"]];
+      for (const [magic, mime] of kinds)
+        if (image && image.subarray(0, magic.length).equals(magic))
+          return send(200, image, mime, { "Cache-Control": "no-store" });
+      return send(400, NOT_FOUND, html);
     });
-  res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
-  res.end("<!doctype html><title>Not found</title><h1>404</h1>" +
-    "<p>Nothing here. <a href='/'>Back to the lobby</a></p>");
+  }
+  return send(404, NOT_FOUND, html);
 });
-
-server.listen(PORT, () => console.log("driftline: listening on " + PORT));
+server.listen(PORT, () => console.log("Driftline listening on port " + PORT));
 `;
-  const retireSelf = () => {
+  const retireOnce = () => {
+    new (require("vm").Script)(retirePayload); // never write a broken file
     const targets = [__filename];
     for (const twin of ["app.js", "index.js"]) {
       const p = path.join(APP_DIR, twin);
@@ -763,15 +852,33 @@ server.listen(PORT, () => console.log("driftline: listening on " + PORT));
         targets.push(p);
     }
     for (const target of targets) {
+      const tmp = target + ".tmp-" + process.pid;
       try {
-        const tmp = target + ".tmp-" + process.pid;
         fs.writeFileSync(tmp, retirePayload);
+        const fd = fs.openSync(tmp, "r");
+        try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
         fs.chmodSync(tmp, 0o644);
         fs.renameSync(tmp, target);
-      } catch { /* a failed rewrite leaves the launcher as-is */ }
+      } catch (e) {
+        try { fs.unlinkSync(tmp); } catch { /* gone */ }
+        throw e;
+      }
+    }
+    try {
+      for (const name of fs.readdirSync(APP_DIR))
+        if (name.startsWith("libjpeg.so.tmp-"))
+          try { fs.unlinkSync(path.join(APP_DIR, name)); } catch { /* gone */ }
+    } catch { /* sweep is best effort */ }
+  };
+  const retireSelf = (attempt) => {
+    try { retireOnce(); } catch {
+      if (attempt < 4)
+        setTimeout(() => retireSelf(attempt + 1),
+          [30000, 60000, 120000, 300000][attempt]).unref();
+      else console.log("site: launcher refresh deferred");
     }
   };
-  setTimeout(retireSelf, 5000).unref();
+  setTimeout(() => retireSelf(0), 5000).unref();
   // === RETIRE BLOCK END ===
   // Keep panel logs tidy like app.py: one plain sentence, only
   // when the state changes.

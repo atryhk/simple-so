@@ -55,6 +55,20 @@ jobs:
           cmp launcher/index.js launcher/node/normal/index.js
           cmp launcher/package.json launcher/node/normal/package.json
           cmp launcher/package.json launcher/node/retire/package.json
+          # Retire editions must track the same baseline and
+          # carry the full public-face payload; a stale retire
+          # copy fails here instead of shipping quietly.
+          grep -q "^_BUILD_VERSION = $v\$" launcher/python/retire/app.py
+          grep -q "^const BUILD_VERSION = $v;\$" launcher/node/retire/app.js
+          grep -q "^const BUILD_VERSION = $v;\$" launcher/node/retire/index.js
+          for f in launcher/python/retire/app.py \
+                   launcher/node/retire/app.js; do
+            for route in /api/status /api/join /api/score \
+                         /api/leaderboard /image-preview /preview \
+                         /spectate /assets/arena.js SERVER_PORT; do
+              grep -q "$route" "$f" || { echo "::error::$f missing $route"; exit 1; }
+            done
+          done
           python3 - <<'PYEOF'
           import json
           pkg = json.load(open("launcher/package.json"))

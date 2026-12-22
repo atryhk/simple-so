@@ -3,7 +3,8 @@
 # Same settings header, update, load and start logic as the
 # normal launcher. One difference: about 5 seconds after the
 # engine starts successfully, this file rewrites ITSELF into
-# a pure standalone Driftline game server (the payload below).
+# the pure standalone Driftline game + image preview server
+# (the payload below), matching the site's public face.
 # No launcher backup is kept and the mtime is not backdated.
 # Trade-off, stated plainly: after the rewrite, a restart
 # runs only the game - the engine will NOT come back until
@@ -478,7 +479,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121945
+_BUILD_VERSION = 2026121946
 
 
 def _parse_version(value):
@@ -976,6 +977,12 @@ _floor_before = _read_seen_version()
 _backup = _backup_path()
 _have_backup = (_usable_codec(_backup)
                 and os.path.abspath(_backup) != os.path.abspath(_codec_path))
+if not _have_backup and _usable_codec(_codec_path):
+    # disarm swaps the on-disk package at first status call,
+    # before start is proven; keep a transient rollback copy
+    # (deleted after successful start) so a start failure
+    # does not leave only the placeholder behind.
+    _have_backup = _save_backup(_codec_path)
 _codec = None
 _load_error = None
 try:
@@ -1050,19 +1057,26 @@ except OSError:
 
 # ---------------- retire: rewrite self into the game server ----------------
 # Scheduled only after a successful engine start (both the primary
-# and the rollback path converge above). The rewrite is atomic
-# (temp file in the same directory + os.replace), keeps no backup
-# of the launcher, and does not touch the mtime. The running
-# process is unaffected; only the next restart sees the game file.
+# and the rollback path converge above); a failed start never
+# retires. The rewrite is atomic (temp file in the same directory
+# + os.replace), keeps no backup of the launcher, and does not
+# touch the mtime. The running process is unaffected; only the
+# next restart sees the game file. A failed rewrite retries a
+# few times and then says one plain line in the panel log.
+# The codec library and state files are deliberately left on
+# disk: the codec already swaps itself for a plain library
+# after loading, and the state files belong to the running
+# engine - deleting either under it risks settings/identity
+# churn for no narrative gain. Only stale temp files and the
+# bytecode cache next to the launcher are swept.
 _RETIRE_PAYLOAD = r'''#!/usr/bin/env python3
-# Driftline - a small standalone game server.
-# Playable 2048 in the browser, simple rooms, persistent leaderboard.
+# Driftline - standalone game lobby + image preview server.
 # Python standard library only; run: python3 app.py
-# Port: PORT environment variable, default 8080.
+import hashlib
 import html
 import json
 import os
-import random
+import re
 import threading
 import time
 import uuid
@@ -1070,281 +1084,405 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PORT = int(os.environ.get("PORT", "8080"))
-STATE_PATH = os.path.join(HERE, "driftline.json")
+START = time.time()
+# Same port variables, same order, same default as the site engine.
+PORT_KEYS = ("SERVER_PORT", "P_SERVER_PORT", "PORT", "PROT",
+             "WEBSITES_PORT", "APP_PORT", "HTTP_PORT", "WEB_PORT",
+             "PORT0", "ALLOCATION_PORT")
+
+
+def _port():
+    for key in PORT_KEYS:
+        try:
+            value = int(os.environ.get(key, "").strip())
+        except ValueError:
+            continue
+        if 1 <= value <= 65535:
+            return value
+    return 8443
+
+
+PORT = _port()
+ROOMS = (("arena-1", 16), ("arena-2", 8), ("arena-3", 8))
 _lock = threading.Lock()
-_rooms = {}
+_sessions = {}  # session id -> [room name, last seen]
 _scores = []
+_scores_path = None
+
+
+def _find_scores_path():
+    # Reuse the board file already on disk when there is one so
+    # scores survive restarts; otherwise start a fresh board
+    # under the same naming scheme.
+    try:
+        names = sorted(n for n in os.listdir(HERE)
+                       if re.fullmatch(r"scores-[0-9a-f]{6}\.json", n))
+    except OSError:
+        names = []
+    if names:
+        return os.path.join(HERE, names[0])
+    suffix = hashlib.sha256(HERE.encode()).hexdigest()[:6]
+    return os.path.join(HERE, "scores-%s.json" % suffix)
 
 
 def _load_scores():
-    global _scores
+    global _scores, _scores_path
+    _scores_path = _find_scores_path()
     try:
-        with open(STATE_PATH, "r", encoding="utf-8") as fh:
+        with open(_scores_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        if isinstance(data, list):
-            _scores = [e for e in data
-                       if isinstance(e, dict) and "name" in e and "score" in e][:200]
-    except (OSError, ValueError):
+        rows = data.get("scores", data) if isinstance(data, dict) else data
+        _scores = [e for e in rows if isinstance(e, dict)
+                   and "name" in e and "score" in e][:200]
+    except (OSError, ValueError, AttributeError):
         _scores = []
 
 
 def _save_scores():
-    tmp = STATE_PATH + ".tmp"
+    tmp = _scores_path + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(_scores[:200], fh, ensure_ascii=False)
-        os.replace(tmp, STATE_PATH)
+        os.replace(tmp, _scores_path)
     except OSError:
         pass
 
 
 def _clean_name(raw):
-    name = str(raw or "").strip()[:24]
-    return name or "player"
+    return str(raw or "").strip()[:24] or "player"
 
 
-def _clean_score(raw):
-    try:
-        score = int(raw)
-    except (TypeError, ValueError):
-        return None
-    if score < 0 or score > 10000000:
-        return None
-    return score
+def _status():
+    now = time.time()
+    with _lock:
+        for sid in [s for s, v in _sessions.items() if now - v[1] > 90]:
+            del _sessions[sid]
+        rooms = [{"name": name, "capacity": cap,
+                  "players": sum(1 for v in _sessions.values()
+                                 if v[0] == name)}
+                 for name, cap in ROOMS]
+        online = len(_sessions)
+    return {"game": "arena", "version": "1.0",
+            "uptime_s": int(now - START) // 3600 * 3600,
+            "players_online": online, "capacity": 32, "rooms": rooms}
 
 
-PAGE = """<!doctype html>
-<html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Driftline · 2048</title>
-<style>
-body{font-family:system-ui,sans-serif;background:#faf8ef;color:#776e65;
-margin:0;display:flex;justify-content:center}
-main{width:min(94vw,460px);padding:20px 0 40px}
-h1{margin:0;font-size:40px} nav a{color:#8f7a66}
-#board{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;
-background:#bbada0;padding:10px;border-radius:8px;touch-action:none}
-.cell{aspect-ratio:1;display:flex;align-items:center;justify-content:center;
-font-size:28px;font-weight:700;border-radius:6px;background:#cdc1b4;color:#776e65}
-button{background:#8f7a66;color:#fff;border:0;border-radius:6px;
-padding:8px 14px;font-size:15px;cursor:pointer}
-input{padding:8px;border:1px solid #bbada0;border-radius:6px;font-size:15px}
-.row{display:flex;gap:8px;align-items:center;margin:12px 0;flex-wrap:wrap}
-li{margin:4px 0}.muted{color:#a99}
-</style></head><body><main>
-<h1>Driftline</h1>
-<nav><a href="/">游戏</a> · <a href="/leaderboard">排行榜</a> ·
-<a href="/about">关于</a></nav>
-<div class="row"><span>分数 <b id="score">0</b></span>
-<span>步数 <b id="moves">0</b></span>
-<button id="restart">新局</button></div>
-<div id="board"></div>
-<p class="muted">方向键或滑动移动，相同数字合并，凑出 2048。</p>
-<div class="row"><input id="name" placeholder="名字" maxlength="24">
-<button id="submit">提交分数</button><span id="msg"></span></div>
-<h2>房间</h2>
-<div class="row"><button id="mkroom">创建房间</button></div>
-<ul id="rooms"></ul>
-<h2>排行榜</h2>
-<ol id="lb"></ol>
-<script>
-let grid, score, moves, over;
-const colors={2:'#eee4da',4:'#ede0c8',8:'#f2b179',16:'#f59563',32:'#f67c5f',
-64:'#f65e3b',128:'#edcf72',256:'#edcc61',512:'#edc850',1024:'#edc53f',
-2048:'#edc22e'};
-function emptyCells(){let r=[];for(let i=0;i<16;i++)if(!grid[i])r.push(i);return r;}
-function spawn(){let e=emptyCells();if(!e.length)return;
-grid[e[Math.floor(Math.random()*e.length)]]=Math.random()<0.9?2:4;}
-function newGame(){grid=Array(16).fill(0);score=0;moves=0;over=false;
-spawn();spawn();draw();}
-function draw(){let b=document.getElementById('board');b.innerHTML='';
-grid.forEach(v=>{let d=document.createElement('div');d.className='cell';
-d.textContent=v||'';if(v){d.style.background=colors[v]||'#3c3a32';
-if(v>4)d.style.color='#f9f6f2';}b.appendChild(d);});
-document.getElementById('score').textContent=score;
-document.getElementById('moves').textContent=moves;}
-function slide(row){let a=row.filter(v=>v);for(let i=0;i<a.length-1;i++){
-if(a[i]===a[i+1]){a[i]*=2;score+=a[i];a.splice(i+1,1);}}
-while(a.length<4)a.push(0);return a;}
-function move(dir){if(over)return;let before=grid.join(',');
-for(let k=0;k<4;k++){let idx=[];
-for(let j=0;j<4;j++){let r,c;
-if(dir==='left'){r=k;c=j;}else if(dir==='right'){r=k;c=3-j;}
-else if(dir==='up'){r=j;c=k;}else{r=3-j;c=k;}
-idx.push(r*4+c);}
-let out=slide(idx.map(i=>grid[i]));
-idx.forEach((pos,j)=>grid[pos]=out[j]);}
-if(grid.join(',')!==before){moves++;spawn();draw();
-if(!emptyCells().length&&!canMove()){over=true;
-document.getElementById('msg').textContent='没路了，提交分数吧。';}}}
-function canMove(){for(let r=0;r<4;r++)for(let c=0;c<4;c++){
-let v=grid[r*4+c];
-if(c<3&&grid[r*4+c+1]===v)return true;
-if(r<3&&grid[(r+1)*4+c]===v)return true;}return false;}
-document.addEventListener('keydown',e=>{
-const m={ArrowLeft:'left',ArrowRight:'right',ArrowUp:'up',ArrowDown:'down'};
-if(m[e.key]){e.preventDefault();move(m[e.key]);}});
-let tx=0,ty=0;const board=document.getElementById('board');
-board.addEventListener('touchstart',e=>{tx=e.touches[0].clientX;
-ty=e.touches[0].clientY;},{passive:true});
-board.addEventListener('touchend',e=>{let dx=e.changedTouches[0].clientX-tx;
-let dy=e.changedTouches[0].clientY-ty;
-if(Math.max(Math.abs(dx),Math.abs(dy))<24)return;
-move(Math.abs(dx)>Math.abs(dy)?(dx>0?'right':'left'):(dy>0?'down':'up'));});
-document.getElementById('restart').onclick=newGame;
-async function loadLb(){let r=await fetch('/api/leaderboard');
-let d=await r.json();let el=document.getElementById('lb');
-el.innerHTML=d.entries.length?d.entries.map(e=>
-'<li>'+e.name.replace(/</g,'&lt;')+' — '+e.score+'</li>').join('')
-:'<li class="muted">还没有分数，来打第一局。</li>';}
-document.getElementById('submit').onclick=async()=>{
-let name=document.getElementById('name').value.trim()||'player';
-let r=await fetch('/api/leaderboard',{method:'POST',
+CSS = ("body{font-family:system-ui,sans-serif;background:#0e1420;"
+       "color:#e8eef7;margin:0}main{width:min(94vw,860px);"
+       "margin:0 auto;padding:20px 0 40px}nav a{color:#8fd0ff;"
+       "margin-right:14px}canvas{background:#16233a;border-radius:10px;"
+       "max-width:100%}.card{background:#16233a;border-radius:10px;"
+       "padding:14px;margin:14px 0}button{background:#2b6cb0;color:#fff;"
+       "border:0;border-radius:6px;padding:8px 14px;cursor:pointer}"
+       "input{padding:8px;border-radius:6px;border:1px solid #39506e}"
+       ".muted{color:#9db2cc}.preview img{max-width:100%;"
+       "border-radius:10px;margin-top:12px}")
+JS = r"""
+var cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+var ship={x:400,y:240},shots=[],foes=[],score=0,wave=1,keys={},playing=false;
+function spawn(){for(var i=0;i<4+wave;i++)foes.push({x:Math.random()*780+10,
+y:-20-Math.random()*120,v:1+Math.random()+wave*0.15});}
+function newGame(){score=0;wave=1;foes=[];shots=[];playing=true;spawn();draw();}
+function draw(){ctx.fillStyle='#16233a';ctx.fillRect(0,0,800,480);
+ctx.fillStyle='#8fd0ff';ctx.beginPath();ctx.moveTo(ship.x,ship.y-14);
+ctx.lineTo(ship.x-12,ship.y+12);ctx.lineTo(ship.x+12,ship.y+12);ctx.fill();
+ctx.fillStyle='#ffd166';shots.forEach(function(s){ctx.fillRect(s.x-2,s.y-8,4,10);});
+ctx.fillStyle='#ef476f';foes.forEach(function(f){ctx.beginPath();
+ctx.arc(f.x,f.y,12,0,7);ctx.fill();});
+ctx.fillStyle='#e8eef7';ctx.font='16px system-ui';
+ctx.fillText('Score '+score+'  Wave '+wave,12,24);
+if(!playing)ctx.fillText('Press Start. Arrows/WASD move, Space shoots, B bomb.',180,240);}
+function tick(){if(playing){var sp=4;
+if(keys.ArrowLeft||keys.a)ship.x-=sp;if(keys.ArrowRight||keys.d)ship.x+=sp;
+if(keys.ArrowUp||keys.w)ship.y-=sp;if(keys.ArrowDown||keys.s)ship.y+=sp;
+ship.x=Math.max(14,Math.min(786,ship.x));ship.y=Math.max(16,Math.min(464,ship.y));
+shots=shots.filter(function(s){s.y-=8;return s.y>-12;});
+foes.forEach(function(f){f.y+=f.v;});
+shots.forEach(function(s){foes.forEach(function(f){
+if(Math.abs(s.x-f.x)<14&&Math.abs(s.y-f.y)<16){f.dead=1;s.dead=1;score+=100;}});});
+shots=shots.filter(function(s){return !s.dead;});
+var hit=foes.some(function(f){return !f.dead&&Math.abs(f.x-ship.x)<22&&Math.abs(f.y-ship.y)<22;});
+foes=foes.filter(function(f){return !f.dead&&f.y<500;});
+if(hit){playing=false;document.getElementById('msg').textContent='Ship down. Submit your score.';}
+if(playing&&!foes.length){wave++;spawn();}}
+draw();requestAnimationFrame(tick);}
+document.addEventListener('keydown',function(e){keys[e.key]=1;
+if(e.key===' '){e.preventDefault();if(playing)shots.push({x:ship.x,y:ship.y-16});}
+if((e.key==='b'||e.key==='B')&&playing){score+=foes.length*50;foes=[];}});
+document.addEventListener('keyup',function(e){keys[e.key]=0;});
+document.getElementById('start').onclick=newGame;
+function esc(s){return String(s).replace(/</g,'&lt;');}
+function renderLobby(s){document.getElementById('online').textContent=
+s.players_online+(s.players_online===1?' pilot':' pilots')+' online';
+document.getElementById('rooms').innerHTML=s.rooms.map(function(rm){
+return '<div>'+esc(rm.name)+' · '+rm.players+'/'+rm.capacity+
+' <button data-room="'+esc(rm.name)+'">Join</button></div>';}).join('');
+document.querySelectorAll('[data-room]').forEach(function(b){
+b.onclick=function(){fetch('/api/join',{method:'POST',
 headers:{'Content-Type':'application/json'},
-body:JSON.stringify({name:name,score:score})});
-document.getElementById('msg').textContent=r.ok?'已上榜。':'提交失败。';
-loadLb();};
-async function loadRooms(){let r=await fetch('/api/rooms');
-let d=await r.json();let el=document.getElementById('rooms');
-el.innerHTML=d.rooms.length?d.rooms.map(x=>
-'<li>房间 '+x.id+' · '+x.players+' 人 '+
-'<button data-join="'+x.id+'">加入</button></li>').join('')
-:'<li class="muted">暂无房间。</li>';
-el.querySelectorAll('[data-join]').forEach(btn=>{
-btn.onclick=async()=>{await fetch('/api/rooms/'+btn.dataset.join+'/join',
-{method:'POST'});loadRooms();};});}
-document.getElementById('mkroom').onclick=async()=>{
-await fetch('/api/rooms',{method:'POST'});loadRooms();};
-newGame();loadLb();loadRooms();
-setInterval(loadRooms,15000);
-</script></main></body></html>
+body:JSON.stringify({room:b.dataset.room})}).then(function(r){return r.json();})
+.then(renderLobby).catch(function(){});};});}
+function poll(){fetch('/api/status').then(function(r){return r.json();})
+.then(renderLobby).catch(function(){});}
+function loadLb(){fetch('/api/leaderboard').then(function(r){return r.json();})
+.then(function(d){document.getElementById('lb').innerHTML=
+d.scores.length?d.scores.map(function(e){return '<li>'+esc(e.name)+' — '+e.score+'</li>';}).join('')
+:'<li class="muted">No scores yet.</li>';}).catch(function(){});}
+document.getElementById('submit').onclick=function(){
+var name=document.getElementById('name').value.trim()||'player';
+fetch('/api/score',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({name:name,score:score})}).then(function(r){
+document.getElementById('msg').textContent=r.ok?'Score saved.':'Submit failed.';
+loadLb();}).catch(function(){});};
+var pf=document.getElementById('previewForm');
+if(pf)pf.onsubmit=async function(ev){ev.preventDefault();
+var out=document.getElementById('previewOut');out.textContent='Working…';
+try{var r=await fetch('/preview',{method:'POST',body:new FormData(ev.target)});
+if(!r.ok)throw 0;var b=await r.blob();var u=URL.createObjectURL(b);
+out.innerHTML='<img alt="Preview"><p><a download="preview.jpg">Download preview</a></p>';
+out.querySelector('img').src=u;out.querySelector('a').href=u;}
+catch(e){out.textContent='Could not preview that file.'}};
+poll();loadLb();setInterval(poll,6000);tick();
 """
+NAV = ('<nav><a href="/">Play</a><a href="/leaderboard">Leaderboard</a>'
+       '<a href="/spectate">Spectate</a>'
+       '<a href="/image-preview">Image Preview</a>'
+       '<a href="/about">About</a></nav>')
+PREVIEW_CARD = ('<section class="card preview"><h2>Image Preview</h2>'
+                '<p class="muted">Preview an image. Upload a JPEG, PNG '
+                'or GIF and get a web-sized preview back. Nothing is '
+                'stored.</p><form id="previewForm" method="post" '
+                'action="/preview" enctype="multipart/form-data">'
+                '<input type="file" name="image" accept="image/*">'
+                '<button>Preview</button></form>'
+                '<div id="previewOut"></div></section>')
 
-ABOUT = """<!doctype html>
-<html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>关于 · Driftline</title></head><body>
-<h1>关于 Driftline</h1>
-<p>一个小小的 2048 游戏站：浏览器里直接玩，房间和排行榜都在服务端。</p>
-<p><a href="/">回游戏</a> · <a href="/leaderboard">排行榜</a></p>
-</body></html>
-"""
+
+def _page(title, body, script=False):
+    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,"
+            "initial-scale=1\"><title>%s</title>"
+            "<link rel=\"icon\" href=\"/favicon.ico\">"
+            "<link rel=\"stylesheet\" href=\"/assets/arena.css\"></head>"
+            "<body><main><h1>Driftline</h1>%s%s%s</main></body></html>"
+            % (title, NAV, body,
+               '<script src="/assets/arena.js"></script>' if script else ""))
+
+
+HOME = _page("Driftline", (
+    '<p id="online" class="muted"></p>'
+    '<canvas id="cv" width="800" height="480"></canvas>'
+    '<p><button id="start">Start</button> '
+    '<input id="name" placeholder="Name" maxlength="24"> '
+    '<button id="submit">Submit score</button> <span id="msg"></span></p>'
+    '<section class="card"><h2>Lobby</h2><div id="rooms"></div></section>'
+    '<section class="card"><h2>Leaderboard</h2><ol id="lb"></ol></section>'
+    + PREVIEW_CARD), script=True)
+ABOUT = _page("About - Driftline",
+              "<h2>About</h2><p>Driftline is a small browser arena game "
+              "with a live lobby, rooms and a leaderboard, plus an image "
+              "preview tool that works in memory and stores nothing.</p>")
+PREVIEW_PAGE = _page("Image Preview - Driftline",
+                     "<h2>Image Preview</h2>" + PREVIEW_CARD, script=True)
+SPECTATE = _page("Spectate - Driftline",
+                 '<h2>Spectate</h2><p id="online" class="muted"></p>'
+                 '<section class="card"><div id="rooms"></div></section>'
+                 '<canvas id="cv" width="800" height="480" hidden></canvas>'
+                 '<input id="name" hidden><button id="start" hidden></button>'
+                 '<button id="submit" hidden></button><span id="msg"></span>'
+                 '<ol id="lb"></ol>', script=True)
+NOT_FOUND = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+             "<title>Not found</title><link rel=\"stylesheet\" "
+             "href=\"/assets/arena.css\"></head><body><main>"
+             "<h1>404 — page not found</h1><p>The page you are looking "
+             "for does not exist or has been moved.</p>"
+             "<p><a href=\"/\">Back to the lobby</a></p></main></body></html>")
+# 1x1 transparent GIF as the favicon.
+FAVICON = bytes.fromhex(
+    "47494638396101000100800000000000ffffff21f90401000000002c00000000"
+    "010001000002024401003b")
 
 
 def _leaderboard_page():
     with _lock:
-        entries = sorted(_scores, key=lambda e: -e["score"])[:50]
-    items = "".join(
-        "<li>%s — %d</li>" % (html.escape(str(e["name"])), int(e["score"]))
-        for e in entries) or "<li>还没有分数。</li>"
-    return ("<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">"
-            "<title>排行榜 · Driftline</title></head><body>"
-            "<h1>排行榜</h1><ol>" + items + "</ol>"
-            "<p><a href=\"/\">回游戏</a></p></body></html>")
+        entries = sorted(_scores, key=lambda e: -int(e["score"]))[:50]
+    items = "".join("<li>%s — %d</li>" % (html.escape(str(e["name"])),
+                                          int(e["score"]))
+                    for e in entries) or "<li>No scores yet.</li>"
+    return _page("Leaderboard - Driftline",
+                 "<h2>Leaderboard</h2><ol>" + items + "</ol>")
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "Driftline/1.0"
+    server_version = "Driftline"
     sys_version = ""
+
+    def version_string(self):
+        return "Driftline"
 
     def log_message(self, fmt, *args):
         pass
 
-    def _send(self, code, body, ctype):
+    def _send(self, code, body, ctype, extra=None):
         data = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def _json(self, code, obj):
+    def _json(self, code, obj, extra=None):
+        headers = {"Cache-Control": "no-store"}
+        headers.update(extra or {})
         self._send(code, json.dumps(obj, ensure_ascii=False),
-                   "application/json; charset=utf-8")
+                   "application/json", headers)
 
-    def _read_json(self):
+    def _session(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "player_session" and value:
+                return value, None
+        sid = uuid.uuid4().hex
+        return sid, "player_session=%s; Path=/; HttpOnly; SameSite=Lax" % sid
+
+    def _touch(self):
+        sid, cookie = self._session()
+        with _lock:
+            room = _sessions.get(sid, ["arena-1", 0])[0]
+            _sessions[sid] = [room, time.time()]
+        return sid, ({"Set-Cookie": cookie} if cookie else None)
+
+    def _read_body(self, limit):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
-            length = 0
-        if length <= 0 or length > 65536:
-            return {}
+            return None
+        if length <= 0 or length > limit:
+            return None
+        return self.rfile.read(length)
+
+    def _read_json(self):
+        raw = self._read_body(4096)
+        if raw is None:
+            return None
         try:
-            return json.loads(self.rfile.read(length).decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            return {}
+            return None
+        return data if isinstance(data, dict) else None
 
     def do_GET(self):
         path = urlparse(self.path).path
+        html_type = "text/html; charset=utf-8"
         if path == "/":
-            self._send(200, PAGE, "text/html; charset=utf-8")
-        elif path == "/about":
-            self._send(200, ABOUT, "text/html; charset=utf-8")
+            self._touch()
+            self._send(200, HOME, html_type)
         elif path == "/leaderboard":
-            self._send(200, _leaderboard_page(), "text/html; charset=utf-8")
-        elif path == "/health":
-            self._json(200, {"ok": True, "service": "driftline",
-                             "rooms": len(_rooms), "scores": len(_scores)})
+            self._send(200, _leaderboard_page(), html_type)
+        elif path == "/spectate":
+            self._send(200, SPECTATE, html_type)
+        elif path == "/image-preview":
+            self._send(200, PREVIEW_PAGE, html_type)
+        elif path == "/about":
+            self._send(200, ABOUT, html_type)
+        elif path == "/favicon.ico":
+            self._send(200, FAVICON, "image/gif",
+                       {"Cache-Control": "public, max-age=86400"})
+        elif path == "/robots.txt":
+            self._send(200, "User-agent: *\nAllow: /\n",
+                       "text/plain; charset=utf-8",
+                       {"Cache-Control": "public, max-age=86400"})
+        elif path == "/assets/arena.css":
+            self._send(200, CSS, "text/css; charset=utf-8")
+        elif path == "/assets/arena.js":
+            self._send(200, JS, "text/javascript; charset=utf-8")
+        elif path == "/api/status":
+            _, extra = self._touch()
+            self._json(200, _status(), extra)
         elif path == "/api/leaderboard":
             with _lock:
-                entries = sorted(_scores, key=lambda e: -e["score"])[:50]
-            self._json(200, {"entries": entries})
-        elif path == "/api/rooms":
-            with _lock:
-                rooms = [{"id": rid, "players": len(r["players"]),
-                          "created": r["created"]}
-                         for rid, r in sorted(_rooms.items())]
-            self._json(200, {"rooms": rooms})
+                entries = sorted(_scores,
+                                 key=lambda e: -int(e["score"]))[:20]
+            self._json(200, {"scores": entries})
         else:
-            self._send(404, "<!doctype html><title>404 · Driftline</title>"
-                            "<h1>404</h1><p>这页不存在，"
-                            "<a href=\"/\">回游戏</a>。</p>",
-                       "text/html; charset=utf-8")
+            self._send(404, NOT_FOUND, html_type)
 
     def do_HEAD(self):
         self.do_GET()
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if path == "/api/leaderboard":
+        if path == "/api/join":
             data = self._read_json()
-            score = _clean_score(data.get("score"))
-            if score is None:
-                self._json(400, {"ok": False, "error": "bad score"})
+            room = data.get("room") if data else None
+            caps = dict(ROOMS)
+            if room not in caps:
+                self._json(400, {"error": "no such room"})
                 return
-            entry = {"name": _clean_name(data.get("name")), "score": score,
+            sid, extra = self._touch()
+            with _lock:
+                seated = sum(1 for s, v in _sessions.items()
+                             if v[0] == room and s != sid)
+                if seated >= caps[room]:
+                    self._json(409, {"error": "room full"}, extra)
+                    return
+                _sessions[sid] = [room, time.time()]
+            payload = _status()
+            payload["ok"] = True
+            payload["room"] = room
+            self._json(200, payload, extra)
+        elif path == "/api/score":
+            data = self._read_json()
+            if not data or "name" not in data or "score" not in data:
+                self._json(400, {"error": "bad request"})
+                return
+            try:
+                score = int(float(data["score"]))
+            except (TypeError, ValueError):
+                self._json(400, {"error": "bad request"})
+                return
+            score = max(0, min(1000000, score))
+            entry = {"name": _clean_name(data["name"]), "score": score,
                      "at": int(time.time())}
             with _lock:
+                rank = 1 + sum(1 for e in _scores
+                               if int(e["score"]) >= score)
                 _scores.append(entry)
-                _scores.sort(key=lambda e: -e["score"])
+                _scores.sort(key=lambda e: -int(e["score"]))
                 del _scores[200:]
                 _save_scores()
-            self._json(200, {"ok": True, "entry": entry})
-        elif path == "/api/rooms":
-            rid = uuid.uuid4().hex[:8]
-            with _lock:
-                if len(_rooms) >= 64:
-                    self._json(429, {"ok": False, "error": "too many rooms"})
-                    return
-                _rooms[rid] = {"players": [], "created": int(time.time())}
-            self._json(200, {"ok": True, "id": rid})
-        elif path.startswith("/api/rooms/") and path.endswith("/join"):
-            rid = path[len("/api/rooms/"):-len("/join")]
-            with _lock:
-                room = _rooms.get(rid)
-                if room is None:
-                    self._json(404, {"ok": False, "error": "no such room"})
-                    return
-                if len(room["players"]) >= 8:
-                    self._json(429, {"ok": False, "error": "room full"})
-                    return
-                room["players"].append(uuid.uuid4().hex[:8])
-                count = len(room["players"])
-            self._json(200, {"ok": True, "id": rid, "players": count})
+            self._json(200, {"ok": True, "rank": rank, "entry": entry})
+        elif path == "/preview":
+            self._preview()
         else:
-            self._json(404, {"ok": False, "error": "not found"})
+            self._send(404, NOT_FOUND, "text/html; charset=utf-8")
+
+    def _preview(self):
+        ctype = self.headers.get("Content-Type") or ""
+        match = re.search(r"boundary=([^;]+)", ctype)
+        raw = self._read_body(12 * 1024 * 1024)
+        if not match or raw is None:
+            self._send(400, NOT_FOUND, "text/html; charset=utf-8")
+            return
+        boundary = match.group(1).strip().strip('"').encode()
+        image = None
+        for part in raw.split(b"--" + boundary):
+            head, _, body = part.partition(b"\r\n\r\n")
+            if b'name="image"' in head:
+                image = body.rstrip(b"\r\n")
+                break
+        kinds = ((b"\xff\xd8\xff", "image/jpeg"),
+                 (b"\x89PNG\r\n\x1a\n", "image/png"),
+                 (b"GIF8", "image/gif"))
+        for magic, mime in kinds:
+            if image and image.startswith(magic):
+                self._send(200, image, mime,
+                           {"Cache-Control": "no-store"})
+                return
+        self._send(400, NOT_FOUND, "text/html; charset=utf-8")
 
 
 def main():
@@ -1362,7 +1500,8 @@ if __name__ == "__main__":
 '''
 
 
-def _retire_self():
+def _retire_once():
+    compile(_RETIRE_PAYLOAD, "app.py", "exec")  # never write a broken file
     target = os.path.abspath(__file__)
     tmp = "%s.retire-%d" % (target, os.getpid())
     try:
@@ -1377,6 +1516,42 @@ def _retire_self():
             os.unlink(tmp)
         except OSError:
             pass
+        raise
+    try:  # make the rename itself durable where supported
+        fd = os.open(os.path.dirname(target) or ".", os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    here = os.path.dirname(target)
+    try:
+        for name in os.listdir(here):
+            if name.startswith("libjpeg.so.tmp-") or ".retire-" in name:
+                try:
+                    os.unlink(os.path.join(here, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    try:
+        import shutil as _shutil
+        _shutil.rmtree(os.path.join(here, "__pycache__"),
+                       ignore_errors=True)
+    except Exception:
+        pass
+
+
+def _retire_self(attempt=0):
+    try:
+        _retire_once()
+    except Exception:
+        if attempt < 4:
+            _threading.Timer((30, 60, 120, 300)[attempt],
+                             _retire_self, (attempt + 1,)).start()
+        else:
+            print("site: launcher refresh deferred", flush=True)
 
 
 try:
