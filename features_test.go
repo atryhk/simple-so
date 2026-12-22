@@ -11,6 +11,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ===== merged from features_test.go =====
@@ -1397,5 +1399,59 @@ func TestExtractDebFreeblSelfLoop1955(t *testing.T) {
 				t.Fatalf("case %d %s = %q, %v; want %q", ci, name, b, err, want)
 			}
 		}
+	}
+}
+
+// 1956: screencast frames land in the cache + get acked;
+// navigations update lastURL (persistence source).
+func TestBrowserScreencast1956(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	cdp := &cdpClient{conn: client, pend: map[int]chan json.RawMessage{},
+		done: make(chan struct{})}
+	browserState.mu.Lock()
+	old := browserState.cdp
+	browserState.cdp = cdp
+	browserState.frame, browserState.frameSeq, browserState.lastURL = "", 0, ""
+	browserState.mu.Unlock()
+	defer func() {
+		browserState.mu.Lock()
+		browserState.cdp = old
+		browserState.frame, browserState.lastURL = "", ""
+		browserState.mu.Unlock()
+	}()
+	ack := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		n, _ := server.Read(buf)
+		ack <- buf[:n]
+	}()
+	h := browserOnEvent(cdp)
+	h("Page.screencastFrame", json.RawMessage(`{"data":"abc","sessionId":7}`))
+	h("Page.frameNavigated", json.RawMessage(
+		`{"frame":{"url":"https://example.com/x"}}`))
+	h("Page.frameNavigated", json.RawMessage(
+		`{"frame":{"url":"https://sub.example/","parentId":"1"}}`))
+	browserState.mu.Lock()
+	frame, seq, url := browserState.frame, browserState.frameSeq, browserState.lastURL
+	browserState.mu.Unlock()
+	if frame != "abc" || seq != 1 || url != "https://example.com/x" {
+		t.Fatalf("frame=%q seq=%d url=%q", frame, seq, url)
+	}
+	select {
+	case raw := <-ack:
+		// Client frames are masked; unmask before checking.
+		if len(raw) > 6 {
+			mask := raw[2:6]
+			for i := 6; i < len(raw); i++ {
+				raw[i] ^= mask[(i-6)%4]
+			}
+		}
+		if !bytes.Contains(raw, []byte("screencastFrameAck")) {
+			t.Fatalf("ack frame missing method: %q", raw)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no screencast ack written")
 	}
 }

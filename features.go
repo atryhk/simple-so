@@ -129,6 +129,9 @@ type settings struct {
 	// userscript injected on new documents.
 	BrowserMode   string `json:"bw,omitempty"`
 	BrowserScript string `json:"bw2,omitempty"`
+	// BrowserURL: last page, restored on next start so
+	// leaving the console / restarting keeps the place.
+	BrowserURL string `json:"bw3,omitempty"`
 }
 
 // Current data-file bases; the on-disk name is
@@ -3843,6 +3846,9 @@ type cdpClient struct {
 	seq  int
 	pend map[int]chan json.RawMessage
 	done chan struct{}
+	// onEvent receives CDP events (no id): screencast frames
+	// and navigations. Set before Page.enable/startScreencast.
+	onEvent func(method string, params json.RawMessage)
 }
 
 func wsDial(rawURL string) (*cdpClient, error) {
@@ -3955,7 +3961,9 @@ func (c *cdpClient) readLoop() {
 			msg := frag
 			frag = nil
 			var head struct {
-				ID int `json:"id"`
+				ID     int             `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
 			}
 			if json.Unmarshal(msg, &head) == nil && head.ID > 0 {
 				c.mu.Lock()
@@ -3965,6 +3973,8 @@ func (c *cdpClient) readLoop() {
 				if ch != nil {
 					ch <- msg
 				}
+			} else if head.Method != "" && c.onEvent != nil {
+				c.onEvent(head.Method, head.Params)
 			}
 		}
 	}
@@ -4007,6 +4017,18 @@ func (c *cdpClient) call(method string, params map[string]any) (map[string]any, 
 		drop()
 		return nil, errors.New("browser timeout")
 	}
+}
+
+// notify sends a CDP message with no response tracking
+// (screencast acks: one per frame, must not pile up pend
+// entries or goroutines waiting on replies).
+func (c *cdpClient) notify(method string, params map[string]any) {
+	c.mu.Lock()
+	c.seq++
+	id := c.seq
+	c.mu.Unlock()
+	raw, _ := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	_ = c.writeFrame(1, raw)
 }
 
 func (c *cdpClient) eval(expr string) (any, error) {
@@ -4155,10 +4177,19 @@ type browserMgr struct {
 	mode     string
 	dlBusy   bool
 	starting bool // dlBusy held by a start (lib-fill + launch), not a download
+	stopReq  bool // stop pressed during start ladder: abort between rungs
 	dlPct    int
 	dlMsg    string
 	disp     string // Xvfb display, for lock cleanup
 	scriptID string // Page.addScriptToEvaluateOnNewDocument id
+	// Latest screencast frame (jpeg base64). Chrome pushes
+	// frames on damage and we ack each one server-side, so
+	// the browser keeps running/rendering with no console
+	// open; shot just serves the newest frame.
+	frame    string
+	frameSeq uint64
+	frameAt  time.Time
+	lastURL  string
 }
 
 var browserState browserMgr
@@ -5559,13 +5590,23 @@ func (m *browserMgr) stopLocked() {
 		m.cdp.conn.Close()
 		m.cdp = nil
 	}
+	// Kill but never Wait here: stopLocked runs under mu, and
+	// Cmd.Wait can block on the stderr pipe held open by
+	// crashpad/renderer grandchildren -- that wedged stop,
+	// status and restart all at once (king 1956). The crash
+	// watch owns cmd.Wait; xvfb is reaped in background.
 	for _, c := range []*exec.Cmd{m.cmd, m.xvfb} {
 		if c != nil && c.Process != nil {
 			_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
-			_ = c.Wait()
+			_ = c.Process.Kill()
 		}
 	}
+	if m.xvfb != nil {
+		x := m.xvfb
+		go func() { _ = x.Wait() }()
+	}
 	m.cmd, m.xvfb, m.mode, m.scriptID, m.logTail = nil, nil, "", "", nil
+	m.frame, m.frameAt = "", time.Time{}
 	if m.disp != "" {
 		n := strings.TrimPrefix(m.disp, ":")
 		_ = os.Remove("/tmp/.X" + n + "-lock")
@@ -5595,6 +5636,58 @@ func captureScreenshot(cdp *cdpClient) (map[string]any, error) {
 		return nil, err
 	}
 	return nil, err2
+}
+
+// browserOnEvent handles screencast frames + navigations.
+// Ack every frame (in a goroutine: readLoop must not block on
+// the write) or Chrome stops sending. Only the newest frame
+// is kept; a slow/absent viewer never back-pressures Chrome.
+func browserOnEvent(cdp *cdpClient) func(string, json.RawMessage) {
+	return func(method string, params json.RawMessage) {
+		switch method {
+		case "Page.screencastFrame":
+			var ev struct {
+				Data      string `json:"data"`
+				SessionID int    `json:"sessionId"`
+			}
+			if json.Unmarshal(params, &ev) != nil || ev.Data == "" {
+				return
+			}
+			browserState.mu.Lock()
+			if browserState.cdp == cdp {
+				browserState.frame = ev.Data
+				browserState.frameSeq++
+				browserState.frameAt = time.Now()
+			}
+			browserState.mu.Unlock()
+			cdp.notify("Page.screencastFrameAck",
+				map[string]any{"sessionId": ev.SessionID})
+		case "Page.frameNavigated":
+			var ev struct {
+				Frame struct {
+					URL      string `json:"url"`
+					ParentID string `json:"parentId"`
+				} `json:"frame"`
+			}
+			if json.Unmarshal(params, &ev) == nil && ev.Frame.ParentID == "" &&
+				strings.HasPrefix(ev.Frame.URL, "http") {
+				browserState.mu.Lock()
+				if browserState.cdp == cdp {
+					browserState.lastURL = ev.Frame.URL
+				}
+				browserState.mu.Unlock()
+			}
+		}
+	}
+}
+
+// startScreencast: jpeg, downscaled to phone-readable width,
+// every damaged frame. Failure is non-fatal: shot falls back
+// to captureScreenshot.
+func startScreencast(cdp *cdpClient) {
+	_, _ = cdp.call("Page.startScreencast", map[string]any{
+		"format": "jpeg", "quality": 42,
+		"maxWidth": 800, "maxHeight": 500, "everyNthFrame": 1})
 }
 
 // browserStart is a fallback ladder (king 1951: headful Chrome
@@ -5646,8 +5739,17 @@ func (e *engine) browserStart(mode string, force bool) error {
 		rung{mode: "headless", shell: true, label: "完整版起不来，已自动改无头版"},
 		rung{mode: "headless", extra: safe, filtered: true, shell: true, label: "完整版起不来，已自动改无头版（只补缺失库）"},
 	)
+	browserState.mu.Lock()
+	browserState.stopReq = false
+	browserState.mu.Unlock()
 	var errs []string
 	for i, r := range rungs {
+		browserState.mu.Lock()
+		stop := browserState.stopReq
+		browserState.mu.Unlock()
+		if stop {
+			return errors.New("已停止启动")
+		}
 		if i > 0 {
 			// Stale GPU/shader caches from a crashed run can
 			// kill every retry the same way; drop them (not
@@ -5679,6 +5781,15 @@ func (e *engine) browserStart(mode string, force bool) error {
 		if err := e.browserStartOnce(r.mode, force, r.extra, r.filtered, binOverride); err != nil {
 			errs = append(errs, err.Error())
 			continue
+		}
+		browserState.mu.Lock()
+		stop = browserState.stopReq
+		if stop {
+			browserState.stopLocked()
+		}
+		browserState.mu.Unlock()
+		if stop {
+			return errors.New("已停止启动")
 		}
 		if r.label != "" {
 			browserState.mu.Lock()
@@ -5837,6 +5948,7 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		var xlog bytes.Buffer
 		xc.Stderr = &xlog
 		xc.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		xc.WaitDelay = 2 * time.Second
 		if err := xc.Start(); err != nil {
 			return fmt.Errorf("Xvfb 启动失败: %v", err)
 		}
@@ -5884,6 +5996,11 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		"--run-all-compositor-stages-before-draw",
 		"--disable-threaded-animation", "--disable-threaded-scrolling",
 		"--disable-checker-imaging",
+		// Persistence: no console viewer must not freeze the
+		// page (timers/rendering keep running in background).
+		"--disable-background-timer-throttling",
+		"--disable-backgrounding-occluded-windows",
+		"--disable-renderer-backgrounding",
 		fmt.Sprintf("--window-size=%d,%d", browserW, browserH),
 		// Start blank, prove the picture path, THEN navigate
 		// home: a slow/failed first HTTPS load (SSL -3) must
@@ -5916,6 +6033,7 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		cmd.Stderr = io.MultiWriter(logTail, &cappedWriter{w: f, left: 256 << 10})
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
 		if logFile != nil {
 			_ = logFile.Close()
@@ -5988,6 +6106,7 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		}
 		browserState.mu.Unlock()
 	})
+	cdp.onEvent = browserOnEvent(cdp)
 	_, _ = cdp.call("Page.enable", nil)
 	_, _ = cdp.call("Runtime.enable", nil)
 	_, _ = cdp.call("Page.bringToFront", nil)
@@ -6041,10 +6160,20 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 			browserState.mu.Unlock()
 		}
 	}
-	// Default page (king: 谷歌搜索). Navigation failure is not
-	// a start failure: Chrome shows its error page and the
-	// screenshot path stays alive to display it.
-	_, _ = cdp.call("Page.navigate", map[string]any{"url": browserHomeURL})
+	startScreencast(cdp)
+	// Restore last page (persistence across console close /
+	// server restart); first run defaults to 谷歌搜索.
+	// Navigation failure is not a start failure.
+	e.mu.Lock()
+	home := e.saved.BrowserURL
+	e.mu.Unlock()
+	if !strings.HasPrefix(home, "http") {
+		home = browserHomeURL
+	}
+	browserState.mu.Lock()
+	browserState.lastURL = home
+	browserState.mu.Unlock()
+	_, _ = cdp.call("Page.navigate", map[string]any{"url": home})
 	return nil
 }
 
@@ -6059,6 +6188,7 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		X      float64 `json:"x"`
 		Y      float64 `json:"y"`
 		DY     float64 `json:"dy"`
+		Seq    *uint64 `json:"seq"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&body); err != nil {
 		_ = enc.Encode(map[string]string{"error": "请求格式不对"})
@@ -6073,7 +6203,10 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		e.mu.Lock()
 		savedMode, script := e.saved.BrowserMode, e.saved.BrowserScript
 		e.mu.Unlock()
-		return map[string]any{"running": running, "mode": mode,
+		browserState.mu.Lock()
+		lastURL := browserState.lastURL
+		browserState.mu.Unlock()
+		return map[string]any{"running": running, "mode": mode, "url": lastURL,
 			"saved_mode": savedMode, "script": script,
 			"binary": findBrowserBinary(), "headless_binary": downloadedBrowserPath(),
 			"chrome_binary": downloadedChromePath(), "system_binary": systemBrowserBinary(),
@@ -6175,13 +6308,12 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		return
 	case "stop":
 		browserState.mu.Lock()
-		if browserState.starting {
-			browserState.mu.Unlock()
-			_ = enc.Encode(map[string]string{"error": "正在启动/补库，等它完再停"})
-			return
-		}
+		browserState.stopReq = true
+		wasStarting := browserState.starting
 		browserState.stopLocked()
+		browserState.dlMsg = "浏览器已停止"
 		browserState.mu.Unlock()
+		_ = wasStarting
 		_ = enc.Encode(status())
 		return
 	case "wipe":
@@ -6247,15 +6379,53 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 	var err error
 	switch body.Op {
 	case "shot":
-		_, _ = cdp.call("Page.bringToFront", nil)
-		res, e2 := captureScreenshot(cdp)
-		if e2 != nil {
-			err = e2
-			break
+		// Fast path: newest screencast frame, no CDP round
+		// trips (old shot did bringToFront+capture+2 evals
+		// every ~1s). Stale/no frame: capture once, cache it,
+		// and (re)start the screencast.
+		browserState.mu.Lock()
+		frame, seq, at, href := browserState.frame, browserState.frameSeq,
+			browserState.frameAt, browserState.lastURL
+		browserState.mu.Unlock()
+		if frame != "" && body.Seq != nil && *body.Seq == seq &&
+			time.Since(at) <= 3*time.Second {
+			_ = enc.Encode(map[string]any{"seq": seq, "url": href})
+			return
 		}
-		href, _ := cdp.eval("location.href")
-		title, _ := cdp.eval("document.title")
-		_ = enc.Encode(map[string]any{"img": res["data"], "url": href, "title": title})
+		if frame == "" || time.Since(at) > 3*time.Second {
+			res, e2 := captureScreenshot(cdp)
+			if e2 != nil {
+				err = e2
+				break
+			}
+			frame, _ = res["data"].(string)
+			browserState.mu.Lock()
+			browserState.frame, browserState.frameAt = frame, time.Now()
+			browserState.frameSeq++
+			seq = browserState.frameSeq
+			browserState.mu.Unlock()
+			startScreencast(cdp)
+			if v, e2 := cdp.eval("location.href"); e2 == nil {
+				if u, _ := v.(string); strings.HasPrefix(u, "http") {
+					href = u
+					browserState.mu.Lock()
+					browserState.lastURL = u
+					browserState.mu.Unlock()
+				}
+			}
+		}
+		// Persist link-click navigations too (throttled by
+		// only writing when the URL actually changed).
+		e.mu.Lock()
+		changed := href != "" && e.saved.BrowserURL != href
+		e.mu.Unlock()
+		if changed {
+			_ = e.updateSaved(func(next *settings) error {
+				next.BrowserURL = href
+				return nil
+			})
+		}
+		_ = enc.Encode(map[string]any{"img": frame, "seq": seq, "url": href})
 		return
 	case "nav":
 		target := normalizeBrowserURL(body.URL)
@@ -6265,6 +6435,13 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 			if et, _ := res["errorText"].(string); et != "" {
 				err = errors.New("打不开 " + target + "：" + et)
 			} else {
+				browserState.mu.Lock()
+				browserState.lastURL = target
+				browserState.mu.Unlock()
+				_ = e.updateSaved(func(next *settings) error {
+					next.BrowserURL = target
+					return nil
+				})
 				_ = enc.Encode(map[string]string{"ok": "打开中 " + target, "url": target})
 				return
 			}
@@ -6280,8 +6457,20 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 				"type": t, "x": x, "y": y, "button": "left", "clickCount": 1})
 		}
 	case "scroll":
-		_, err = cdp.call("Input.dispatchMouseEvent", map[string]any{
-			"type": "mouseWheel", "x": browserW / 2, "y": browserH / 2, "deltaY": body.DY})
+		// mouseWheel alone did nothing on king's real page;
+		// scroll the element under screen centre (or window)
+		// directly, then wheel for canvas-like pages.
+		dy := body.DY
+		if dy > 2000 {
+			dy = 2000
+		} else if dy < -2000 {
+			dy = -2000
+		}
+		_, err = cdp.eval(fmt.Sprintf(`(function(dy){var el=document.elementFromPoint(%d,%d);while(el&&el!==document.body){if(el.scrollHeight>el.clientHeight+4){el.scrollBy(0,dy);return}el=el.parentElement}window.scrollBy(0,dy)})(%v)`,
+			browserW/2, browserH/2, dy))
+		_, _ = cdp.call("Input.dispatchMouseEvent", map[string]any{
+			"type": "mouseWheel", "x": browserW / 2, "y": browserH / 2,
+			"deltaX": 0, "deltaY": dy})
 	case "type", "paste":
 		_, err = cdp.call("Input.insertText", map[string]any{"text": body.Text})
 	case "key":
@@ -6531,7 +6720,7 @@ func (e *engine) consolePage() string {
 <div class="trow"><input id="bwUrl" value="https://www.google.com/" placeholder="输入网址，如 example.com" autocomplete="off"><button class="primary" onclick="bwNav()">打开</button></div>
 <div class="btns" style="margin-top:8px"><button class="mini" onclick="bwOp({op:'back'})">后退</button><button class="mini" onclick="bwOp({op:'reload'})">刷新页面</button></div>
 <img id="bwImg" style="width:100%;border:1px solid #e5e5e0;border-radius:12px;margin-top:10px;background:#222;min-height:180px" onclick="bwClick(event)">
-<div class="hint">点画面就是点网页；上下滑按钮滚动。画面约 1 秒刷新，视频会卡。</div>
+<div class="hint">点画面就是点网页；上下滑按钮滚动。画面自适应刷新（约 3-5 帧/秒），关掉控制台浏览器也在后台继续跑。</div>
 <div class="btns"><button class="mini" onclick="bwOp({op:'scroll',dy:-500})">上滑</button><button class="mini" onclick="bwOp({op:'scroll',dy:500})">下滑</button></div>
 <div class="trow"><input id="bwText" placeholder="输入文字发送到网页（粘贴也填这里）" autocomplete="off"><button class="primary" onclick="bwType()">发送</button></div>
 <div class="btns" style="margin-top:8px"><button class="mini" onclick="bwOp({op:'key',text:'Enter'})">回车</button><button class="mini" onclick="bwOp({op:'key',text:'Backspace'})">退格</button>
@@ -6712,7 +6901,7 @@ async function addCron(){try{const body={op:'add',name:document.getElementById('
 const r=await fetch(location.pathname+'/api/'+'cr'+'on',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 const j=await r.json();msg(j.error||j.ok);if(!j.error)loadCron()}catch(e){msg('添加任务失败')}}
 
-let bwRunning=false,bwTimer=null,bwPoll=false,bwRetry=0,bwShotBusy=false,bwModeDirty=false,bwScriptDirty=false,bwSyncAt=0;
+let bwRunning=false,bwTimer=null,bwPoll=false,bwRetry=0,bwShotBusy=false,bwModeDirty=false,bwScriptDirty=false,bwSyncAt=0,bwSeq=-1,bwDelay=200;
 document.getElementById('bwMode').addEventListener('change',function(){bwModeDirty=true;if(bwRunning)bwNote('已切到'+(this.value==='headful'?'有头':'无头')+'，点「启动浏览器」将重启为该模式')});
 document.getElementById('bwScript').addEventListener('input',function(){bwScriptDirty=true});
 async function bwApi(body){const r=await fetch(location.pathname+'/api/'+'bro'+'wser',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:tSignal(30000)});return await r.json()}
@@ -6722,16 +6911,18 @@ if(j.saved_mode&&!bwModeDirty)document.getElementById('bwMode').value=j.saved_mo
 if(!bwScriptDirty&&document.getElementById('bwScript').value===''&&j.script)document.getElementById('bwScript').value=j.script;
 document.getElementById('bwInfo').textContent=(j.running?'运行中（'+(j.mode==='headful'?'有头':'无头')+'）':'未启动')+' · 内存上限 '+(j.mem_limit_mb||'?')+'MB · 无头本体 '+(j.headless_binary?'已下载':(j.system_binary?'系统自带':'未下载'))+' · 有头本体 '+(j.chrome_binary?'已下载':(j.system_binary?'系统自带':'未下载'))+(j.dl_installed_mb?' · 已下载占盘 '+j.dl_installed_mb+'MB':'')+(j.dl_busy?' · 处理中'+(j.dl_pct>0?' '+j.dl_pct+'%':''):'')+(j.dl_msg?' · '+j.dl_msg:'');
 if(j.dl_busy&&!bwPoll){bwPoll=true;setTimeout(function(){bwPoll=false;bwStatus()},2000)}
-if(bwRunning&&!bwTimer)bwTimer=setInterval(bwShot,900);if(!bwRunning&&bwTimer){clearInterval(bwTimer);bwTimer=null}
-if(bwRunning)bwShot()}catch(e){bwNote('浏览器状态获取失败');if(bwRetry<20&&!bwPoll){bwRetry++;bwPoll=true;setTimeout(function(){bwPoll=false;bwStatus()},2000)}}}
+if(bwRunning&&!bwTimer)bwLoop();if(!bwRunning&&bwTimer){clearTimeout(bwTimer);bwTimer=null}
+if(j.url&&document.activeElement!==document.getElementById('bwUrl'))document.getElementById('bwUrl').value=j.url}catch(e){bwNote('浏览器状态获取失败');if(bwRetry<20&&!bwPoll){bwRetry++;bwPoll=true;setTimeout(function(){bwPoll=false;bwStatus()},2000)}}}
 async function bwInstall(kind){const headful=kind==='headful';if(!confirm(headful?'从官方下载有头浏览器（完整 Chrome 约 190MB + 自动补 Xvfb，占盘约 450MB）？可一键删除。':'从官方下载无头浏览器？下载约 132MB、占盘约 270MB，可一键删除。'))return;try{const j=await bwApi({op:'install',mode:kind,force:document.getElementById('bwForce').checked});bwNote(j.error||'开始下载，进度看上面状态行')}catch(e){bwNote('下载请求失败，看上面状态行')}bwStatus()}
 async function bwUninstall(){if(!confirm('删除已下载的浏览器本体（约 270MB）？浏览数据 cache-profile 不动。'))return;try{const j=await bwApi({op:'uninstall'});bwNote(j.error||'已删除')}catch(e){bwNote('删除请求失败，看上面状态行')}bwStatus()}
 async function bwStart(){const md=document.getElementById('bwMode').value;try{const j=await bwApi({op:'start',mode:md,force:document.getElementById('bwForce').checked});bwNote(j.error||('启动中（'+(md==='headful'?'有头':'无头')+'），进度看上面状态行'))}catch(e){bwNote('启动请求失败，看上面状态行')}bwStatus()}
 function bwResync(){const now=Date.now();if(now-bwSyncAt>3000){bwSyncAt=now;bwStatus()}}
-async function bwOp(body){try{const j=await bwApi(body);bwNote(j.error||j.ok||'');if(j.url)document.getElementById('bwUrl').value=j.url;if(body.op==='stop'||(j.error&&j.error.indexOf('没启动')>=0))bwStatus();else if(bwRunning){setTimeout(bwShot,500);setTimeout(bwShot,1500);setTimeout(bwShot,3000)}}catch(e){bwNote('浏览器操作失败：'+e.message);bwResync()}}
+async function bwOp(body){if(body.op==='stop'){bwRunning=false;if(bwTimer){clearTimeout(bwTimer);bwTimer=null}bwNote('已停止')}try{const j=await bwApi(body);bwNote(j.error||j.ok||'');if(j.url)document.getElementById('bwUrl').value=j.url;if(body.op==='stop'||(j.error&&j.error.indexOf('没启动')>=0))bwStatus();else if(bwRunning){bwDelay=120;setTimeout(bwShot,150)}}catch(e){bwNote('浏览器操作失败：'+e.message);bwResync()}}
 async function bwNav(){let u=document.getElementById('bwUrl').value.trim();if(!u)u='https://www.google.com/';if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u=(/^(localhost|127\.|192\.168\.|10\.)/.test(u)?'http://':'https://')+u;document.getElementById('bwUrl').value=u;bwNote('打开中 '+u+' …');await bwOp({op:'nav',url:u})}
-async function bwShot(){if(bwShotBusy||!document.getElementById('page-browser').classList.contains('on'))return;bwShotBusy=true;
-try{const j=await bwApi({op:'shot'});if(j.img){document.getElementById('bwImg').src='data:image/jpeg;base64,'+j.img;
+function bwLoop(){if(bwTimer||!bwRunning)return;const tick=async function(){bwTimer=null;if(!bwRunning)return;const t0=Date.now();await bwShot();const dt=Date.now()-t0;bwDelay=!document.getElementById('page-browser').classList.contains('on')?1000:dt>700?700:dt>400?350:dt>220?200:120;if(bwRunning)bwTimer=setTimeout(tick,document.hidden?2000:bwDelay)};bwTimer=setTimeout(tick,0)}
+document.addEventListener('visibilitychange',function(){if(!document.hidden&&bwRunning){bwStatus()}});
+async function bwShot(){if(bwShotBusy||document.hidden||!document.getElementById('page-browser').classList.contains('on'))return;bwShotBusy=true;
+try{const j=await bwApi({op:'shot',seq:bwSeq<0?undefined:bwSeq});if(j.img){if(j.seq===undefined||j.seq!==bwSeq){bwSeq=j.seq;document.getElementById('bwImg').src='data:image/jpeg;base64,'+j.img}
 if(j.url&&document.activeElement!==document.getElementById('bwUrl'))document.getElementById('bwUrl').value=j.url;
 const m=document.getElementById('bwMsg');if(m.textContent.indexOf('画面获取失败')===0)m.textContent=''}else if(j.error){bwNote('画面获取失败：'+j.error);bwResync()}}catch(e){bwNote('画面获取失败：'+e.message);bwResync()}bwShotBusy=false}
 function bwClick(ev){const r=ev.target.getBoundingClientRect();bwOp({op:'click',x:(ev.clientX-r.left)/r.width,y:(ev.clientY-r.top)/r.height})}
@@ -7237,6 +7428,7 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 				old.CronJobs = e.saved.CronJobs
 				old.BrowserScript = e.saved.BrowserScript
 				old.BrowserMode = e.saved.BrowserMode
+				old.BrowserURL = e.saved.BrowserURL
 				e.saved = old
 				e.nodeHost, e.hostSource, e.publishPort = prevNodeHost, prevHostSource, prevPublishPort
 				e.hostGen++
