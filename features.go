@@ -4031,13 +4031,57 @@ func downloadedBrowserPath() string {
 	return ""
 }
 
-func findBrowserBinary() string {
+func downloadedChromePath() string {
+	matches, _ := filepath.Glob(filepath.Join(consoleFileRoot(), browserDlDir, "*", "chrome"))
+	for _, m := range matches {
+		if info, err := os.Stat(m); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return m
+		}
+	}
+	return ""
+}
+
+func systemBrowserBinary() string {
 	dirs := []string{consoleFileRoot(), filepath.Join(consoleFileRoot(), "browser")}
 	dirs = append(dirs, filepath.SplitList("/usr/local/bin:/usr/bin:/bin:/opt/google/chrome")...)
-	if p := findBrowserIn(dirs); p != "" {
+	return findBrowserIn(dirs)
+}
+
+func findBrowserBinary() string {
+	if p := systemBrowserBinary(); p != "" {
 		return p
 	}
-	return downloadedBrowserPath()
+	if p := downloadedBrowserPath(); p != "" {
+		return p
+	}
+	return downloadedChromePath()
+}
+
+// browserBinaryFor picks a binary that can actually serve the
+// mode: headful needs a full Chrome (the downloaded headless
+// shell cannot), headless takes anything. Second result says
+// whether it is our download (libs may need auto-fill).
+func browserBinaryFor(mode string) (string, bool) {
+	sys := systemBrowserBinary()
+	if mode == "headful" {
+		if sys != "" {
+			return sys, false
+		}
+		if p := downloadedChromePath(); p != "" {
+			return p, true
+		}
+		return "", false
+	}
+	if sys != "" {
+		return sys, false
+	}
+	if p := downloadedBrowserPath(); p != "" {
+		return p, true
+	}
+	if p := downloadedChromePath(); p != "" {
+		return p, true
+	}
+	return "", false
 }
 
 // --- one-click headless browser download (default: nothing) ---
@@ -4057,7 +4101,7 @@ func browserDlPlatform(arch string) string {
 	return ""
 }
 
-func pickBrowserDlURL(index []byte, platform string) (string, string, error) {
+func pickBrowserDlURL(index []byte, platform, kind string) (string, string, error) {
 	var doc struct {
 		Channels map[string]struct {
 			Version   string `json:"version"`
@@ -4074,7 +4118,11 @@ func pickBrowserDlURL(index []byte, platform string) (string, string, error) {
 	if !ok {
 		return "", "", errors.New("下载索引里没有 Stable 通道")
 	}
-	for _, d := range stable.Downloads["chrome-headless-shell"] {
+	key := "chrome-headless-shell"
+	if kind == "headful" {
+		key = "chrome"
+	}
+	for _, d := range stable.Downloads[key] {
 		if d.Platform != platform {
 			continue
 		}
@@ -4084,7 +4132,7 @@ func pickBrowserDlURL(index []byte, platform string) (string, string, error) {
 		}
 		return d.URL, stable.Version, nil
 	}
-	return "", "", fmt.Errorf("官方没有 %s 的无头浏览器包", platform)
+	return "", "", fmt.Errorf("官方没有 %s 的浏览器包（%s）", platform, key)
 }
 
 func unzipBrowser(zipPath, dest string) error {
@@ -4272,6 +4320,18 @@ var sonamePkg = map[string]string{
 	"libasound.so.2": "libasound2", "libcairo.so.2": "libcairo2",
 	"libpango-1.0.so.0": "libpango-1.0-0", "libcups.so.2": "libcups2",
 	"fontconfig": "libfontconfig1", "libfontconfig.so.1": "libfontconfig1",
+	"libpixman-1.so.0": "libpixman-1-0", "libXau.so.6": "libxau6",
+	"libXdmcp.so.6": "libxdmcp6", "libXfont2.so.2": "libxfont2",
+	"libGL.so.1": "libgl1", "libgcrypt.so.20": "libgcrypt20",
+	"libselinux.so.1": "libselinux1", "libsystemd.so.0": "libsystemd0",
+	"libunwind.so.8": "libunwind8", "libxkbfile.so.1": "libxkbfile1",
+	"libXaw.so.7": "libxaw7", "libXt.so.6": "libxt6",
+	"libfontenc.so.1": "libfontenc1", "libbsd.so.0": "libbsd0",
+	"libmd.so.0": "libmd0", "libgpg-error.so.0": "libgpg-error0",
+	"libaudit.so.1": "libaudit1", "libpcre2-8.so.0": "libpcre2-8-0",
+	"libgtk-3.so.0": "libgtk-3-0", "libgdk-3.so.0": "libgtk-3-0",
+	"libvulkan.so.1": "libvulkan1", "libxshmfence.so.1": "libxshmfence1",
+	"libwayland-client.so.0": "libwayland-client0",
 }
 
 // Seed closure: the shell's deb.deps minus tools/fonts/gtk
@@ -4292,7 +4352,7 @@ var browserLibSkip = map[string]bool{
 	"debconf": true, "dpkg": true, "coreutils": true, "ucf": true,
 	"sensible-utils": true, "fontconfig": true, "fontconfig-config": true,
 	"xkb-data": true, "libdrm-common": true, "tzdata": true,
-	"libpam0g": true, "libpam-modules": true, "libaudit1": true,
+	"libpam0g": true, "libpam-modules": true,
 }
 
 type debPkg struct {
@@ -4354,26 +4414,28 @@ func fetchDebIndex(client *http.Client) (*debIndex, error) {
 	}
 	idx := &debIndex{base: base, pkgs: map[string]debPkg{}, prov: map[string]string{}}
 	for _, suite := range []string{"jammy", "jammy-updates", "jammy-security"} {
-		u := base + "dists/" + suite + "/main/binary-" + arch + "/Packages.gz"
-		resp, err := client.Get(u)
-		if err != nil {
-			return nil, fmt.Errorf("拉依赖库索引失败: %v", err)
+		for _, comp := range []string{"main", "universe"} {
+			u := base + "dists/" + suite + "/" + comp + "/binary-" + arch + "/Packages.gz"
+			resp, err := client.Get(u)
+			if err != nil {
+				return nil, fmt.Errorf("拉依赖库索引失败: %v", err)
+			}
+			raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+			resp.Body.Close()
+			if err != nil || resp.StatusCode != 200 {
+				return nil, errors.New("拉依赖库索引失败（网络或源异常）")
+			}
+			gz, err := gzip.NewReader(bytes.NewReader(raw))
+			if err != nil {
+				return nil, err
+			}
+			plain, err := io.ReadAll(io.LimitReader(gz, 128<<20))
+			gz.Close()
+			if err != nil {
+				return nil, err
+			}
+			parseDebIndex(plain, idx)
 		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-		resp.Body.Close()
-		if err != nil || resp.StatusCode != 200 {
-			return nil, errors.New("拉依赖库索引失败（网络或源异常）")
-		}
-		gz, err := gzip.NewReader(bytes.NewReader(raw))
-		if err != nil {
-			return nil, err
-		}
-		plain, err := io.ReadAll(io.LimitReader(gz, 128<<20))
-		gz.Close()
-		if err != nil {
-			return nil, err
-		}
-		parseDebIndex(plain, idx)
 	}
 	if len(idx.pkgs) == 0 {
 		return nil, errors.New("依赖库索引为空")
@@ -4418,9 +4480,9 @@ func (idx *debIndex) closure(seeds []string) []string {
 
 // extractDebLibs unpacks a .deb (ar + data.tar.zst/xz/gz) and
 // drops every *.so* into libDir flattened, fonts into fontDir.
-func extractDebLibs(deb []byte, libDir, fontDir string) error {
+func debTarReader(deb []byte) (*tar.Reader, func(), error) {
 	if len(deb) < 8 || string(deb[:8]) != "!<arch>\n" {
-		return errors.New("不是 deb 包")
+		return nil, nil, errors.New("不是 deb 包")
 	}
 	var dataName string
 	var data []byte
@@ -4429,7 +4491,7 @@ func extractDebLibs(deb []byte, libDir, fontDir string) error {
 		name := strings.TrimSpace(string(hdr[0:16]))
 		size, err := strconv.Atoi(strings.TrimSpace(string(hdr[48:58])))
 		if err != nil || size < 0 || off+60+size > len(deb) {
-			return errors.New("deb 结构损坏")
+			return nil, nil, errors.New("deb 结构损坏")
 		}
 		if strings.HasPrefix(name, "data.tar") {
 			dataName, data = name, deb[off+60:off+60+size]
@@ -4437,32 +4499,41 @@ func extractDebLibs(deb []byte, libDir, fontDir string) error {
 		off += 60 + size + size%2
 	}
 	if data == nil {
-		return errors.New("deb 里没有 data.tar")
+		return nil, nil, errors.New("deb 里没有 data.tar")
 	}
 	var rd io.Reader = bytes.NewReader(data)
+	closer := func() {}
 	switch {
 	case strings.HasSuffix(dataName, ".zst"):
 		zr, err := zstd.NewReader(rd)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		defer zr.Close()
+		closer = func() { zr.Close() }
 		rd = zr
 	case strings.HasSuffix(dataName, ".xz"):
 		xr, err := xz.NewReader(rd)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		rd = xr
 	case strings.HasSuffix(dataName, ".gz"):
 		gr, err := gzip.NewReader(rd)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		defer gr.Close()
+		closer = func() { gr.Close() }
 		rd = gr
 	}
-	tr := tar.NewReader(rd)
+	return tar.NewReader(rd), closer, nil
+}
+
+func extractDebLibs(deb []byte, libDir, fontDir string) error {
+	tr, closer, err := debTarReader(deb)
+	if err != nil {
+		return err
+	}
+	defer closer()
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -4501,6 +4572,118 @@ func extractDebLibs(deb []byte, libDir, fontDir string) error {
 			}
 		}
 	}
+}
+
+// extractDebTree unpacks a .deb preserving paths under dest
+// (Xvfb binary, xkbcomp, xkb data). Docs/man dropped, path
+// traversal and absolute/escaping symlinks refused.
+func extractDebTree(deb []byte, dest string) error {
+	tr, closer, err := debTarReader(deb)
+	if err != nil {
+		return err
+	}
+	defer closer()
+	var total int64
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		clean := filepath.Clean("/" + h.Name)
+		if strings.HasPrefix(clean, "/usr/share/doc/") ||
+			strings.HasPrefix(clean, "/usr/share/man/") ||
+			strings.HasPrefix(clean, "/usr/share/lintian/") {
+			continue
+		}
+		target := filepath.Join(dest, clean)
+		if target != dest && !strings.HasPrefix(target, dest+string(filepath.Separator)) {
+			return fmt.Errorf("deb 路径不合规: %s", h.Name)
+		}
+		switch h.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeSymlink:
+			if filepath.IsAbs(h.Linkname) {
+				continue
+			}
+			_ = os.MkdirAll(filepath.Dir(target), 0o755)
+			_ = os.Remove(target)
+			_ = os.Symlink(h.Linkname, target)
+		case tar.TypeReg, tar.TypeRegA:
+			total += h.Size
+			if total > 256<<20 {
+				return errors.New("deb 解压体积超限")
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			mode := h.FileInfo().Mode().Perm()
+			if mode == 0 {
+				mode = 0o644
+			}
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(out, io.LimitReader(tr, 256<<20))
+			if cerr := out.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// fetchDeb downloads one package with hash check (shared by
+// the lib fill and the Xvfb tree install).
+func (idx *debIndex) fetchDeb(client *http.Client, name string) ([]byte, error) {
+	p, ok := idx.pkgs[name]
+	if !ok {
+		if prov := idx.prov[name]; prov != "" {
+			p, ok = idx.pkgs[prov]
+		}
+	}
+	if !ok {
+		return nil, fmt.Errorf("库源里没有 %s", name)
+	}
+	var raw []byte
+	var err error
+	var status int
+	for attempt := 0; attempt < 5; attempt++ {
+		var resp *http.Response
+		resp, err = client.Get(idx.base + p.filename)
+		if err != nil {
+			continue
+		}
+		status = resp.StatusCode
+		raw, err = io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		resp.Body.Close()
+		if err == nil && status == 200 {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+	}
+	if err != nil && status == 0 {
+		return nil, fmt.Errorf("下载 %s 失败: %v", name, err)
+	}
+	if err != nil || status != 200 {
+		return nil, fmt.Errorf("下载 %s 失败（源返回 %d）", name, status)
+	}
+	if p.sha256 != "" {
+		sum := sha256.Sum256(raw)
+		if hex.EncodeToString(sum[:]) != p.sha256 {
+			return nil, fmt.Errorf("%s 哈希对不上，已拒绝", name)
+		}
+	}
+	return raw, nil
 }
 
 func (idx *debIndex) installPkgs(client *http.Client, names []string) error {
@@ -4590,20 +4773,27 @@ func (idx *debIndex) installPkgs(client *http.Client, names []string) error {
 	return nil
 }
 
-func smokeBrowser(bin, root string) (string, error) {
+func smokeBrowser(bin, root string, args ...string) (string, error) {
+	if len(args) == 0 {
+		args = []string{"--version"}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--version")
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = browserEnv(root)
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
 
-// ensureBrowserLibs is the check-and-fill loop: smoke, parse
-// the missing soname, install its closure, smoke again.
 func ensureBrowserLibs(bin, root string, client *http.Client) (string, error) {
-	out, err := smokeBrowser(bin, root)
-	if err == nil {
+	return ensureLibs(bin, root, client, browserLibSeeds)
+}
+
+// ensureLibs is the check-and-fill loop: smoke, parse the
+// missing soname, install its closure, smoke again.
+func ensureLibs(bin, root string, client *http.Client, seeds []string, smokeArgs ...string) (string, error) {
+	out, err := smokeBrowser(bin, root, smokeArgs...)
+	if err == nil || strings.Contains(out, "use: X") {
 		return out, nil
 	}
 	if parseMissingLib(out) == "" {
@@ -4615,13 +4805,13 @@ func ensureBrowserLibs(bin, root string, client *http.Client) (string, error) {
 		return "", err
 	}
 	// First pass: whole known closure in one go.
-	if err := idx.installPkgs(client, idx.closure(browserLibSeeds)); err != nil {
+	if err := idx.installPkgs(client, idx.closure(seeds)); err != nil {
 		return "", err
 	}
 	tried := map[string]bool{}
 	for round := 0; round < 16; round++ {
-		out, err = smokeBrowser(bin, root)
-		if err == nil {
+		out, err = smokeBrowser(bin, root, smokeArgs...)
+		if err == nil || strings.Contains(out, "use: X") {
 			return out, nil
 		}
 		soname := parseMissingLib(out)
@@ -4648,6 +4838,101 @@ func ensureBrowserLibs(bin, root string, client *http.Client) (string, error) {
 	return "", fmt.Errorf("补库轮次超限，最后输出：%s", out)
 }
 
+// --- Xvfb auto-fill for headful (king: 有头一键下载) ---
+// Panel images have no X server. We fetch xvfb + xkbcomp +
+// xkb-data .debs into cache-browser/xvfb-root. Xvfb invokes
+// xkbcomp by the compiled-in path /usr/bin/xkbcomp and dies
+// without a keymap, so our downloaded copy gets that one
+// string relocated (same length) to ./xkbdir and runs with
+// cwd=xvfb-root where xkbdir/xkbcomp lives; -xkbdir points
+// at the downloaded xkb data. System Xvfb wins when present.
+var xvfbSeeds = []string{"xvfb", "x11-xkb-utils"}
+
+func xvfbRoot() string {
+	return filepath.Join(consoleFileRoot(), browserDlDir, "xvfb-root")
+}
+
+func patchXvfbBytes(raw []byte) ([]byte, bool) {
+	old := []byte("/usr/bin\x00")
+	i := bytes.Index(raw, old)
+	if i < 0 {
+		return raw, false
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	copy(out[i:], []byte("./xkbdir\x00"))
+	return out, true
+}
+
+// ensureXvfb returns (binary, xkbdir, cwd). Empty xkbdir/cwd
+// means the system Xvfb is used as-is.
+func ensureXvfb(client *http.Client) (string, string, string, error) {
+	if xpath, err := exec.LookPath("Xvfb"); err == nil && fileExists("/usr/bin/xkbcomp") {
+		return xpath, "", "", nil
+	}
+	if fileExists("/usr/bin/Xvfb") && fileExists("/usr/bin/xkbcomp") {
+		return "/usr/bin/Xvfb", "", "", nil
+	}
+	root := consoleFileRoot()
+	xroot := xvfbRoot()
+	bin := filepath.Join(xroot, "usr", "bin", "Xvfb")
+	xkbcomp := filepath.Join(xroot, "usr", "bin", "xkbcomp")
+	xkbdir := filepath.Join(xroot, "usr", "share", "X11", "xkb")
+	if !(fileExists(bin) && fileExists(xkbcomp) && fileExists(filepath.Join(xkbdir, "rules", "evdev"))) {
+		browserState.setDl(93, "有头需要 Xvfb，自动补齐中…")
+		idx, err := fetchDebIndex(client)
+		if err != nil {
+			return "", "", "", err
+		}
+		if err := idx.installPkgs(client, idx.closure(xvfbSeeds)); err != nil {
+			return "", "", "", err
+		}
+		for _, name := range []string{"xvfb", "x11-xkb-utils", "xkb-data"} {
+			raw, err := idx.fetchDeb(client, name)
+			if err != nil {
+				return "", "", "", err
+			}
+			if err := extractDebTree(raw, xroot); err != nil {
+				return "", "", "", fmt.Errorf("解 %s 失败: %v", name, err)
+			}
+		}
+		if !fileExists(bin) || !fileExists(xkbcomp) {
+			return "", "", "", errors.New("Xvfb 包解完却找不到本体")
+		}
+		// Relocate the compiled-in xkbcomp path in our copy.
+		raw, err := os.ReadFile(bin)
+		if err != nil {
+			return "", "", "", err
+		}
+		patched, ok := patchXvfbBytes(raw)
+		if !ok {
+			return "", "", "", errors.New("Xvfb 本体结构异常（找不到 xkbcomp 路径），有头先用不了")
+		}
+		if err := os.WriteFile(bin, patched, 0o755); err != nil {
+			return "", "", "", err
+		}
+		_ = os.MkdirAll(filepath.Join(xroot, "xkbdir"), 0o755)
+		link := filepath.Join(xroot, "xkbdir", "xkbcomp")
+		_ = os.Remove(link)
+		if err := os.Symlink(xkbcomp, link); err != nil {
+			data, rerr := os.ReadFile(xkbcomp)
+			if rerr != nil {
+				return "", "", "", rerr
+			}
+			if err := os.WriteFile(link, data, 0o755); err != nil {
+				return "", "", "", err
+			}
+		}
+	}
+	if _, err := ensureLibs(bin, root, client, xvfbSeeds, "-version"); err != nil {
+		return "", "", "", err
+	}
+	if _, err := ensureLibs(xkbcomp, root, client, xvfbSeeds, "-version"); err != nil {
+		return "", "", "", err
+	}
+	return bin, xkbdir, xroot, nil
+}
+
 // browserHTTPClient only follows redirects to official
 // hosts over https: a hijacked redirect must not swap the
 // browser zip or deb payloads.
@@ -4665,21 +4950,39 @@ func browserHTTPClient() *http.Client {
 	}}
 }
 
-func downloadHeadlessBrowser() error {
+func downloadHeadlessBrowser() error { return downloadBrowser("headless") }
+
+// downloadBrowser fetches the official Chrome for Testing
+// build for the kind: headless shell (~132MB) or full Chrome
+// (~190MB, headful) plus Xvfb auto-fill. Only the matching
+// subdir under cache-browser is replaced; libs/fonts and the
+// other kind survive.
+func downloadBrowser(kind string) error {
 	platform := browserDlPlatform(runtime.GOARCH)
 	if platform == "" {
-		return fmt.Errorf("这个架构（%s）没有官方无头浏览器包", runtime.GOARCH)
+		return fmt.Errorf("这个架构（%s）没有官方浏览器包", runtime.GOARCH)
 	}
 	root := consoleFileRoot()
 	client := browserHTTPClient()
-	// Already downloaded (e.g. 1942 without libs): just run
-	// the check-and-fill loop, don't pull 132MB again.
-	if bin := downloadedBrowserPath(); bin != "" {
-		ver, err := ensureBrowserLibs(bin, root, client)
+	label, binName := "无头浏览器", "chrome-headless-shell"
+	existing := downloadedBrowserPath()
+	if kind == "headful" {
+		label, binName = "有头浏览器（完整版）", "chrome"
+		existing = downloadedChromePath()
+	}
+	// Already downloaded: just run the check-and-fill loops,
+	// don't pull the zip again.
+	if existing != "" {
+		ver, err := ensureBrowserLibs(existing, root, client)
 		if err != nil {
 			return err
 		}
-		browserState.setDl(100, "无头浏览器已就绪（"+ver+"），点启动浏览器")
+		if kind == "headful" {
+			if _, _, _, err := ensureXvfb(client); err != nil {
+				return err
+			}
+		}
+		browserState.setDl(100, label+"已就绪（"+ver+"），点启动浏览器")
 		return nil
 	}
 	browserState.setDl(1, "查询官方最新稳定版…")
@@ -4692,11 +4995,11 @@ func downloadHeadlessBrowser() error {
 	if err != nil || resp.StatusCode != 200 {
 		return errors.New("查询下载索引失败（网络或官方源异常）")
 	}
-	dlURL, version, err := pickBrowserDlURL(index, platform)
+	dlURL, version, err := pickBrowserDlURL(index, platform, kind)
 	if err != nil {
 		return err
 	}
-	browserState.setDl(2, "下载无头浏览器 "+version+"（约 132MB）…")
+	browserState.setDl(2, "下载"+label+" "+version+"…")
 	resp, err = client.Get(dlURL)
 	if err != nil {
 		return fmt.Errorf("下载失败: %v", err)
@@ -4727,7 +5030,7 @@ func downloadHeadlessBrowser() error {
 				return errors.New("下载体积超限，已中止")
 			}
 			if resp.ContentLength > 0 {
-				browserState.setDl(2+int(done*88/resp.ContentLength), "下载无头浏览器 "+version+"…")
+				browserState.setDl(2+int(done*88/resp.ContentLength), "下载"+label+" "+version+"…")
 			}
 		}
 		if rerr == io.EOF {
@@ -4757,7 +5060,7 @@ func downloadHeadlessBrowser() error {
 	// Locate the binary inside the unpacked tree before swapping.
 	found := ""
 	_ = filepath.Walk(tmpDir, func(path string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() && info.Name() == "chrome-headless-shell" {
+		if err == nil && !info.IsDir() && info.Name() == binName {
 			found = path
 		}
 		return nil
@@ -4767,13 +5070,30 @@ func downloadHeadlessBrowser() error {
 		return errors.New("包里没找到浏览器本体，已放弃")
 	}
 	_ = os.Chmod(found, 0o755)
-	dest := filepath.Join(root, browserDlDir)
-	_ = os.RemoveAll(dest)
-	if err := os.Rename(tmpDir, dest); err != nil {
+	// Move only this kind's top dir into cache-browser,
+	// preserving libs/fonts/xvfb-root and the other kind.
+	rel, err := filepath.Rel(tmpDir, found)
+	if err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return err
 	}
+	top := strings.Split(rel, string(filepath.Separator))[0]
+	destRoot := filepath.Join(root, browserDlDir)
+	if err := os.MkdirAll(destRoot, 0o755); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return err
+	}
+	dest := filepath.Join(destRoot, top)
+	_ = os.RemoveAll(dest)
+	if err := os.Rename(filepath.Join(tmpDir, top), dest); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return err
+	}
+	_ = os.RemoveAll(tmpDir)
 	bin := downloadedBrowserPath()
+	if kind == "headful" {
+		bin = downloadedChromePath()
+	}
 	if bin == "" {
 		return errors.New("装完却找不到本体（目录结构异常）")
 	}
@@ -4783,7 +5103,12 @@ func downloadHeadlessBrowser() error {
 	if err != nil {
 		return err
 	}
-	browserState.setDl(100, "无头浏览器 "+version+" 已就绪（"+ver+"），点启动浏览器")
+	if kind == "headful" {
+		if _, _, _, err := ensureXvfb(client); err != nil {
+			return err
+		}
+	}
+	browserState.setDl(100, label+" "+version+" 已就绪（"+ver+"），选"+map[string]string{"headful": "有头", "headless": "无头"}[kind]+"点启动浏览器")
 	return nil
 }
 
@@ -4809,10 +5134,23 @@ func normalizeBrowserURL(raw string) string {
 	if u == "" {
 		return "about:blank"
 	}
-	if !strings.Contains(u, "://") && u != "about:blank" {
-		u = "https://" + u
+	if strings.HasPrefix(u, "about:") || strings.Contains(u, "://") {
+		return u
 	}
-	return u
+	if strings.HasPrefix(u, "//") {
+		return "https:" + u
+	}
+	// Bare host (baidu.com) gets https; localhost / LAN with a
+	// port is usually plain http.
+	host := u
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	if strings.HasPrefix(host, "localhost") || strings.HasPrefix(host, "127.") ||
+		strings.HasPrefix(host, "192.168.") || strings.HasPrefix(host, "10.") {
+		return "http://" + u
+	}
+	return "https://" + u
 }
 
 func (m *browserMgr) stopLocked() {
@@ -4842,16 +5180,16 @@ func (e *engine) browserStart(mode string, force bool) error {
 	if msg := browserGate(mode, e.memLimit(), force); msg != "" {
 		return errors.New(msg)
 	}
-	bin := findBrowserBinary()
+	bin, downloaded := browserBinaryFor(mode)
 	if bin == "" {
+		if mode == "headful" {
+			return errors.New("没找到有头浏览器本体：点上面「一键下载有头浏览器」，或把 chromium 可执行文件放进工作目录")
+		}
 		return errors.New("没找到浏览器本体：点上面「一键下载无头浏览器」，或把 chromium 可执行文件放进工作目录")
 	}
-	if mode == "headful" && strings.Contains(filepath.Base(bin), "headless-shell") {
-		return errors.New("下载的是无头版，只能无头模式；有头需要面板镜像自带完整 Chromium + Xvfb")
-	}
-	// Downloaded shell: check libs and auto-fill before start,
-	// so a 1942 install without libs heals on first start too.
-	if bin == downloadedBrowserPath() {
+	// Downloaded build: check libs and auto-fill before start,
+	// so an install without libs heals on first start too.
+	if downloaded {
 		if _, err := ensureBrowserLibs(bin, consoleFileRoot(),
 			browserHTTPClient()); err != nil {
 			return err
@@ -4887,12 +5225,9 @@ func (e *engine) browserStart(mode string, force bool) error {
 	ln.Close()
 	env := browserEnv(root)
 	if mode == "headful" {
-		xpath, err := exec.LookPath("Xvfb")
+		xpath, xkbdir, xcwd, err := ensureXvfb(browserHTTPClient())
 		if err != nil {
-			if _, e2 := os.Stat("/usr/bin/Xvfb"); e2 != nil {
-				return errors.New("有头模式需要 Xvfb，面板镜像没装；先用无头，或装 Xvfb")
-			}
-			xpath = "/usr/bin/Xvfb"
+			return err
 		}
 		for n := 99; n < 120; n++ {
 			lock := fmt.Sprintf("/tmp/.X%d-lock", n)
@@ -4912,15 +5247,43 @@ func (e *engine) browserStart(mode string, force bool) error {
 		if disp == "" {
 			return errors.New("没有空闲虚拟显示器")
 		}
-		xc := exec.Command(xpath, disp, "-screen", "0", "1280x800x24", "-nolisten", "tcp")
+		xargs := []string{disp, "-screen", "0", "1280x800x24", "-nolisten", "tcp"}
+		if xkbdir != "" {
+			xargs = append(xargs, "-xkbdir", xkbdir)
+		}
+		xc := exec.Command(xpath, xargs...)
 		xc.Env = env
+		if xcwd != "" {
+			xc.Dir = xcwd
+		}
+		var xlog bytes.Buffer
+		xc.Stderr = &xlog
 		xc.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := xc.Start(); err != nil {
 			return fmt.Errorf("Xvfb 启动失败: %v", err)
 		}
 		xvfbCmd = xc
 		env = append(env, "DISPLAY="+disp)
-		time.Sleep(400 * time.Millisecond)
+		// Verify it actually came up; a dead Xvfb otherwise
+		// surfaces as a mute Chrome CDP timeout.
+		alive := false
+		for i := 0; i < 20; i++ {
+			time.Sleep(150 * time.Millisecond)
+			if _, err := os.Stat("/tmp/.X11-unix/X" + strings.TrimPrefix(disp, ":")); err == nil {
+				alive = true
+				break
+			}
+			if xc.ProcessState != nil && xc.ProcessState.Exited() {
+				break
+			}
+		}
+		if !alive {
+			msg := strings.TrimSpace(xlog.String())
+			if len(msg) > 300 {
+				msg = msg[len(msg)-300:]
+			}
+			return fail(fmt.Errorf("Xvfb 没起来：%s", msg))
+		}
 	}
 	args := []string{
 		"--remote-debugging-address=127.0.0.1",
@@ -5032,7 +5395,7 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		e.mu.Unlock()
 		return map[string]any{"running": running, "mode": mode,
 			"saved_mode": savedMode, "script": script,
-			"binary": findBrowserBinary(), "mem_limit_mb": e.memLimit(),
+			"binary": findBrowserBinary(), "chrome_binary": downloadedChromePath(), "mem_limit_mb": e.memLimit(),
 			"dl_busy": dlBusy, "dl_pct": dlPct, "dl_msg": dlMsg,
 			"dl_installed_mb": dirSizeMB(filepath.Join(consoleFileRoot(), browserDlDir))}
 	}
@@ -5076,13 +5439,18 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		_ = enc.Encode(status())
 		return
 	case "install":
-		if msg := browserGate("headless", e.memLimit(), body.Force); msg != "" {
+		kind := "headless"
+		needDisk := uint64(600 << 20)
+		if body.Mode == "headful" {
+			kind, needDisk = "headful", 900<<20
+		}
+		if msg := browserGate(kind, e.memLimit(), body.Force); msg != "" {
 			_ = enc.Encode(map[string]string{"error": msg})
 			return
 		}
 		var st syscall.Statfs_t
-		if syscall.Statfs(consoleFileRoot(), &st) == nil && st.Bavail*uint64(st.Bsize) < 600<<20 {
-			_ = enc.Encode(map[string]string{"error": "磁盘剩余不足 600MB，先清空间再下载浏览器"})
+		if syscall.Statfs(consoleFileRoot(), &st) == nil && st.Bavail*uint64(st.Bsize) < needDisk {
+			_ = enc.Encode(map[string]string{"error": fmt.Sprintf("磁盘剩余不足 %dMB，先清空间再下载浏览器", needDisk>>20)})
 			return
 		}
 		if !browserState.claimBusy(false, "准备下载…") {
@@ -5097,7 +5465,7 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 				}
 			}()
 			msg := ""
-			if err := downloadHeadlessBrowser(); err != nil {
+			if err := downloadBrowser(kind); err != nil {
 				msg = err.Error()
 			}
 			done = true
@@ -5193,11 +5561,15 @@ func (e *engine) serveConsoleBrowser(r *http.Request, enc *json.Encoder) {
 		_ = enc.Encode(map[string]any{"img": res["data"], "url": href, "title": title})
 		return
 	case "nav":
+		target := normalizeBrowserURL(body.URL)
 		var res map[string]any
-		res, err = cdp.call("Page.navigate", map[string]any{"url": normalizeBrowserURL(body.URL)})
+		res, err = cdp.call("Page.navigate", map[string]any{"url": target})
 		if err == nil {
 			if et, _ := res["errorText"].(string); et != "" {
-				err = errors.New("打不开这个网址：" + et)
+				err = errors.New("打不开 " + target + "：" + et)
+			} else {
+				_ = enc.Encode(map[string]string{"ok": "打开中 " + target, "url": target})
+				return
 			}
 		}
 	case "back":
@@ -5454,10 +5826,11 @@ func (e *engine) consolePage() string {
 </section><section class="page" id="page-browser"><div class="card"><h2>浏览器（可选，默认关）</h2>
 <div class="row"><span>模式</span><select id="bwMode"><option value="headless">无头（512MB+）</option><option value="headful">有头 Xvfb（768MB+）</option></select></div>
 <div class="row"><span>强制开启（内存不够也硬开）</span><input type="checkbox" id="bwForce" style="width:auto"></div>
-<div class="btns" style="margin-top:10px"><button class="primary" onclick="bwInstall()">一键下载无头浏览器</button><button onclick="bwUninstall()">删除已下载浏览器</button></div>
-<div class="hint">翼龙镜像本来没浏览器。点下载才从官方拉无头版（下载约 132MB、解压占盘约 270MB，x86/arm64 自动选），不点不占盘；删掉就恢复原样。缺系统库会自动检查补齐（多占约 40MB）。</div>
+<div class="btns" style="margin-top:10px"><button class="primary" onclick="bwInstall('headless')">一键下载无头浏览器</button><button class="primary" onclick="bwInstall('headful')">一键下载有头浏览器</button><button onclick="bwUninstall()">删除已下载浏览器</button></div>
+<div class="hint">翼龙镜像本来没浏览器。点下载才从官方拉：无头版下载约 132MB、占盘约 270MB；有头版是完整 Chrome（下载约 190MB、占盘约 400MB）并自动补 Xvfb 虚拟屏。x86/arm64 自动选，不点不占盘；删掉就恢复原样。缺系统库会自动检查补齐（多占约 40MB）。</div>
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="bwStart()">启动浏览器</button><button onclick="bwOp({op:'stop'})">停止</button></div>
 <div class="hint" id="bwInfo">加载中…</div>
+<div class="hint" id="bwMsg" style="color:#c0392b;font-weight:600"></div>
 <div class="trow"><input id="bwUrl" placeholder="输入网址，如 example.com" autocomplete="off"><button class="primary" onclick="bwNav()">打开</button></div>
 <div class="btns" style="margin-top:8px"><button class="mini" onclick="bwOp({op:'back'})">后退</button><button class="mini" onclick="bwOp({op:'reload'})">刷新页面</button></div>
 <img id="bwImg" style="width:100%;border:1px solid #e5e5e0;border-radius:12px;margin-top:10px;background:#222;min-height:180px" onclick="bwClick(event)">
@@ -5468,8 +5841,8 @@ func (e *engine) consolePage() string {
 <button class="mini" onclick="bwCopy()">复制网页选中文字</button><button class="mini" onclick="bwWipe()">清除浏览器数据</button></div>
 <label>油猴脚本（保存后注入，新页面自动生效）</label><textarea id="bwScript" spellcheck="false" placeholder="// ==UserScript== ..."></textarea>
 <div class="btns" style="margin-top:10px"><button class="primary" onclick="bwSaveScript()">保存并注入脚本</button><button onclick="bwStatus()">刷新状态</button></div>
-<div class="hint">隐蔽性账：默认关、不自启，不开等于没这功能；开启后是真 Chromium 进程（ps/内存看得见）、工作目录留 cache-profile 数据、浏览流量正常出站。本体不打包进程序（小面板形态保住）；一键下载的无头版占盘约 270MB 在 cache-browser，删除即清。有头模式仍需镜像自带完整 Chromium + Xvfb。</div>
-<div class="hint" id="bwMsg" style="color:#c0392b"></div></div>
+<div class="hint">隐蔽性账：默认关、不自启，不开等于没这功能；开启后是真 Chromium 进程（ps/内存看得见）、工作目录留 cache-profile 数据、浏览流量正常出站。本体不打包进程序（小面板形态保住）；一键下载的无头版占盘约 270MB 在 cache-browser，删除即清。有头模式点「一键下载有头浏览器」自动补完整 Chrome + Xvfb。</div>
+</div>
 </section><section class="page" id="page-settings"><div class="card"><h2>常用设置</h2>
 <div class="row"><span>隧道</span><select id="tunnel_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
 <label>隧道端口 <code>ARGO_PORT</code></label><input id="argo_port" inputmode="numeric" placeholder="没填默认 8001">
@@ -5649,18 +6022,19 @@ function bwNote(t){document.getElementById('bwMsg').textContent=t||''}
 async function bwStatus(){try{const j=await bwApi({op:'status'});bwRetry=0;bwRunning=!!j.running;
 if(j.saved_mode&&!bwModeDirty)document.getElementById('bwMode').value=j.saved_mode;
 if(!bwScriptDirty&&document.getElementById('bwScript').value===''&&j.script)document.getElementById('bwScript').value=j.script;
-document.getElementById('bwInfo').textContent=(j.running?'运行中（'+(j.mode==='headful'?'有头':'无头')+'）':'未启动')+' · 内存上限 '+(j.mem_limit_mb||'?')+'MB · 浏览器本体 '+(j.binary||'没找到，点一键下载')+(j.dl_installed_mb?' · 已下载占盘 '+j.dl_installed_mb+'MB':'')+(j.dl_busy?' · 处理中'+(j.dl_pct>0?' '+j.dl_pct+'%':''):'')+(j.dl_msg?' · '+j.dl_msg:'');
+document.getElementById('bwInfo').textContent=(j.running?'运行中（'+(j.mode==='headful'?'有头':'无头')+'）':'未启动')+' · 内存上限 '+(j.mem_limit_mb||'?')+'MB · 浏览器本体 '+(j.binary||'没找到，点一键下载')+(j.dl_installed_mb?' · 已下载占盘 '+j.dl_installed_mb+'MB':'')+(j.chrome_binary?' · 有头本体已下载':' · 有头本体未下载')+(j.dl_busy?' · 处理中'+(j.dl_pct>0?' '+j.dl_pct+'%':''):'')+(j.dl_msg?' · '+j.dl_msg:'');
 if(j.dl_busy&&!bwPoll){bwPoll=true;setTimeout(function(){bwPoll=false;bwStatus()},2000)}
 if(bwRunning&&!bwTimer)bwTimer=setInterval(bwShot,900);if(!bwRunning&&bwTimer){clearInterval(bwTimer);bwTimer=null}
 if(bwRunning)bwShot()}catch(e){bwNote('浏览器状态获取失败');if(bwRetry<20&&!bwPoll){bwRetry++;bwPoll=true;setTimeout(function(){bwPoll=false;bwStatus()},2000)}}}
-async function bwInstall(){if(!confirm('从官方下载无头浏览器？下载约 132MB、占盘约 270MB，可一键删除。'))return;try{const j=await bwApi({op:'install'});bwNote(j.error||'开始下载，进度看上面状态行')}catch(e){bwNote('下载请求失败，看上面状态行')}bwStatus()}
+async function bwInstall(kind){const headful=kind==='headful';if(!confirm(headful?'从官方下载有头浏览器（完整 Chrome 约 190MB + 自动补 Xvfb，占盘约 450MB）？可一键删除。':'从官方下载无头浏览器？下载约 132MB、占盘约 270MB，可一键删除。'))return;try{const j=await bwApi({op:'install',mode:kind,force:document.getElementById('bwForce').checked});bwNote(j.error||'开始下载，进度看上面状态行')}catch(e){bwNote('下载请求失败，看上面状态行')}bwStatus()}
 async function bwUninstall(){if(!confirm('删除已下载的浏览器本体（约 270MB）？浏览数据 cache-profile 不动。'))return;try{const j=await bwApi({op:'uninstall'});bwNote(j.error||'已删除')}catch(e){bwNote('删除请求失败，看上面状态行')}bwStatus()}
 async function bwStart(){try{const j=await bwApi({op:'start',mode:document.getElementById('bwMode').value,force:document.getElementById('bwForce').checked});bwNote(j.error||'启动中，进度看上面状态行')}catch(e){bwNote('启动请求失败，看上面状态行')}bwStatus()}
-async function bwOp(body){try{const j=await bwApi(body);bwNote(j.error||'');if(body.op==='stop')bwStatus();else if(bwRunning)setTimeout(bwShot,400)}catch(e){bwNote('浏览器操作失败')}}
-async function bwNav(){await bwOp({op:'nav',url:document.getElementById('bwUrl').value})}
+async function bwOp(body){try{const j=await bwApi(body);bwNote(j.error||j.ok||'');if(j.url)document.getElementById('bwUrl').value=j.url;if(body.op==='stop')bwStatus();else if(bwRunning){setTimeout(bwShot,500);setTimeout(bwShot,1500);setTimeout(bwShot,3000)}}catch(e){bwNote('浏览器操作失败：'+e.message)}}
+async function bwNav(){let u=document.getElementById('bwUrl').value.trim();if(!u){bwNote('先填网址，如 baidu.com');return}if(!/^[a-z][a-z0-9+.-]*:/i.test(u))u=(/^(localhost|127\.|192\.168\.|10\.)/.test(u)?'http://':'https://')+u;document.getElementById('bwUrl').value=u;bwNote('打开中 '+u+' …');await bwOp({op:'nav',url:u})}
 async function bwShot(){if(bwShotBusy||!document.getElementById('page-browser').classList.contains('on'))return;bwShotBusy=true;
 try{const j=await bwApi({op:'shot'});if(j.img){document.getElementById('bwImg').src='data:image/jpeg;base64,'+j.img;
-if(j.url&&document.activeElement!==document.getElementById('bwUrl'))document.getElementById('bwUrl').value=j.url}}catch(e){}bwShotBusy=false}
+if(j.url&&document.activeElement!==document.getElementById('bwUrl'))document.getElementById('bwUrl').value=j.url;
+const m=document.getElementById('bwMsg');if(m.textContent.indexOf('画面获取失败')===0)m.textContent=''}else if(j.error)bwNote('画面获取失败：'+j.error)}catch(e){bwNote('画面获取失败：'+e.message)}bwShotBusy=false}
 function bwClick(ev){const r=ev.target.getBoundingClientRect();bwOp({op:'click',x:(ev.clientX-r.left)/r.width,y:(ev.clientY-r.top)/r.height})}
 async function bwType(){const t=document.getElementById('bwText').value;await bwOp({op:'paste',text:t});document.getElementById('bwText').value=''}
 async function bwCopy(){try{const j=await bwApi({op:'copy'});if(j.text)copyText(j.text,'选中文字');else bwNote(j.error||'网页里没选中文字')}catch(e){bwNote('复制失败')}}

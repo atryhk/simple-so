@@ -824,6 +824,17 @@ func TestBrowserGateAndURL(t *testing.T) {
 	if got := normalizeBrowserURL("http://a.b/c"); got != "http://a.b/c" {
 		t.Fatalf("url keep scheme: %q", got)
 	}
+	// king 1947: bare baidu.com must open, not sit white.
+	for in, want := range map[string]string{
+		"baidu.com": "https://baidu.com", " www.baidu.com ": "https://www.baidu.com",
+		"//example.com/x": "https://example.com/x", "about:blank": "about:blank",
+		"localhost:8080/a": "http://localhost:8080/a", "192.168.1.1:9000": "http://192.168.1.1:9000",
+		"": "about:blank",
+	} {
+		if got := normalizeBrowserURL(in); got != want {
+			t.Fatalf("normalize %q = %q, want %q", in, got, want)
+		}
+	}
 	dir := t.TempDir()
 	if findBrowserIn([]string{dir}) != "" {
 		t.Fatal("empty dir must find nothing")
@@ -841,16 +852,20 @@ func TestBrowserDownloadPick(t *testing.T) {
 	if browserDlPlatform("amd64") != "linux64" || browserDlPlatform("arm64") != "linux-arm64" || browserDlPlatform("386") != "" {
 		t.Fatal("platform mapping wrong")
 	}
-	index := []byte(`{"channels":{"Stable":{"version":"1.2.3","downloads":{"chrome-headless-shell":[{"platform":"linux64","url":"https://storage.googleapis.com/chrome-for-testing-public/1.2.3/linux64/chrome-headless-shell-linux64.zip"}]}}}}`)
-	u, v, err := pickBrowserDlURL(index, "linux64")
-	if err != nil || v != "1.2.3" || u == "" {
-		t.Fatalf("pick: %q %q %v", u, v, err)
+	index := []byte(`{"channels":{"Stable":{"version":"1.2.3","downloads":{"chrome-headless-shell":[{"platform":"linux64","url":"https://storage.googleapis.com/chrome-for-testing-public/1.2.3/linux64/chrome-headless-shell-linux64.zip"}],"chrome":[{"platform":"linux64","url":"https://storage.googleapis.com/chrome-for-testing-public/1.2.3/linux64/chrome-linux64.zip"},{"platform":"linux-arm64","url":"https://storage.googleapis.com/chrome-for-testing-public/1.2.3/linux-arm64/chrome-linux-arm64.zip"}]}}}}`)
+	u, v, err := pickBrowserDlURL(index, "linux64", "headless")
+	if err != nil || v != "1.2.3" || !strings.Contains(u, "headless-shell") {
+		t.Fatalf("pick headless: %q %q %v", u, v, err)
 	}
-	if _, _, err := pickBrowserDlURL(index, "linux-arm64"); err == nil {
+	u, _, err = pickBrowserDlURL(index, "linux-arm64", "headful")
+	if err != nil || !strings.Contains(u, "chrome-linux-arm64.zip") {
+		t.Fatalf("pick headful arm64: %q %v", u, err)
+	}
+	if _, _, err := pickBrowserDlURL(index, "linux-arm64", "headless"); err == nil {
 		t.Fatal("missing platform must fail")
 	}
-	evil := []byte(`{"channels":{"Stable":{"version":"1","downloads":{"chrome-headless-shell":[{"platform":"linux64","url":"https://evil.example/x.zip"}]}}}}`)
-	if _, _, err := pickBrowserDlURL(evil, "linux64"); err == nil {
+	evil := []byte(`{"channels":{"Stable":{"version":"1","downloads":{"chrome":[{"platform":"linux64","url":"https://evil.example/x.zip"}]}}}}`)
+	if _, _, err := pickBrowserDlURL(evil, "linux64", "headful"); err == nil {
 		t.Fatal("non-official host must be rejected")
 	}
 }
@@ -984,6 +999,58 @@ func TestBrowserLibFill(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(libDir, "readme")); !os.IsNotExist(err) {
 		t.Fatal("non-lib files must not be extracted")
+	}
+	// 1947 headful: deb tree extraction (Xvfb/xkb data) keeps
+	// paths, drops docs, refuses traversal; Xvfb xkbcomp path
+	// relocation is same-length.
+	var tar2 bytes.Buffer
+	gz2 := gzip.NewWriter(&tar2)
+	tw2 := tar.NewWriter(gz2)
+	xv := []byte("bin:/usr/bin\x00:end")
+	_ = tw2.WriteHeader(&tar.Header{Name: "./usr/bin/Xvfb", Mode: 0o755, Size: int64(len(xv))})
+	_, _ = tw2.Write(xv)
+	_ = tw2.WriteHeader(&tar.Header{Name: "./usr/share/X11/xkb/rules/evdev", Mode: 0o644, Size: 2})
+	_, _ = tw2.Write([]byte("ok"))
+	_ = tw2.WriteHeader(&tar.Header{Name: "./usr/share/doc/xvfb/readme", Mode: 0o644, Size: 1})
+	_, _ = tw2.Write([]byte("x"))
+	_ = tw2.Close()
+	_ = gz2.Close()
+	var deb2 bytes.Buffer
+	deb2.WriteString("!<arch>\n")
+	writeAr2 := func(name string, data []byte) {
+		hdr := name
+		for len(hdr) < 16 {
+			hdr += " "
+		}
+		meta := "0           0     0     100644  "
+		size := fmt.Sprint(len(data))
+		for len(size) < 10 {
+			size += " "
+		}
+		deb2.WriteString(hdr + meta + size + "`\n")
+		deb2.Write(data)
+		if len(data)%2 == 1 {
+			deb2.WriteByte('\n')
+		}
+	}
+	writeAr2("debian-binary", []byte("2.0\n"))
+	writeAr2("data.tar.gz", tar2.Bytes())
+	xroot := t.TempDir()
+	if err := extractDebTree(deb2.Bytes(), xroot); err != nil {
+		t.Fatalf("extractDebTree: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(xroot, "usr/share/X11/xkb/rules/evdev")); err != nil || string(b) != "ok" {
+		t.Fatalf("xkb data not extracted: %v %q", err, b)
+	}
+	if _, err := os.Stat(filepath.Join(xroot, "usr/share/doc/xvfb/readme")); !os.IsNotExist(err) {
+		t.Fatal("docs must be dropped")
+	}
+	patched, ok := patchXvfbBytes(xv)
+	if !ok || len(patched) != len(xv) || !bytes.Contains(patched, []byte("./xkbdir\x00")) {
+		t.Fatalf("patchXvfbBytes: ok=%v %q", ok, patched)
+	}
+	if _, ok := patchXvfbBytes([]byte("nope")); ok {
+		t.Fatal("patch must report missing string")
 	}
 }
 
