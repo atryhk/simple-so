@@ -4833,6 +4833,23 @@ func extractDebLibs(deb []byte, libDir, fontDir string) error {
 		target := filepath.Join(dir, base)
 		switch h.Typeflag {
 		case tar.TypeSymlink:
+			// Flattening collision: libnss3 ships the real
+			// libfreebl3.so/.chk in the arch dir AND symlinks
+			// nss/libfreebl3.so -> ../libfreebl3.so. Flattened
+			// by basename that symlink points at itself, and
+			// overwriting the real file with it left a self-loop:
+			// softokn could not load freebl on panels with no
+			// system NSS -> FATAL nss_util nss_error=-8023
+			// (king 1954; locally the system copy masked it).
+			// A symlink whose flattened target is itself, or
+			// that would replace a real file, carries nothing.
+			if filepath.Base(h.Linkname) == base {
+				continue
+			}
+			if info, err := os.Lstat(target); err == nil &&
+				info.Mode()&os.ModeSymlink == 0 {
+				continue
+			}
 			_ = os.Remove(target)
 			_ = os.Symlink(filepath.Base(h.Linkname), target)
 		case tar.TypeReg, tar.TypeRegA:
@@ -5140,7 +5157,19 @@ func browserCertsReady(certDir, libDir string) bool {
 	if err != nil || info.Size() < 10000 {
 		return false
 	}
-	return fileExists(filepath.Join(libDir, "libsoftokn3.chk"))
+	// Stat follows symlinks: a self-loop libfreebl3.so/.chk
+	// left by the pre-1955 flattening fails here (ELOOP), so
+	// already-filled installs re-run the heal and the fixed
+	// extractor overwrites the loops with the real files.
+	for _, name := range []string{
+		"libsoftokn3.chk", "libfreebl3.so", "libfreebl3.chk",
+		"libfreeblpriv3.so", "libfreeblpriv3.chk",
+	} {
+		if !fileExists(filepath.Join(libDir, name)) {
+			return false
+		}
+	}
+	return true
 }
 
 // ensureLibs is the check-and-fill loop: smoke, parse the

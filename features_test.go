@@ -1297,7 +1297,105 @@ func TestXkbcompWrapper1951(t *testing.T) {
 		t.Fatal("bundle without .chk claimed ready")
 	}
 	_ = os.WriteFile(filepath.Join(libDir, "libsoftokn3.chk"), []byte("chk"), 0o644)
+	if browserCertsReady(certDir, libDir) {
+		t.Fatal("bundle+.chk without freebl claimed ready (1955)")
+	}
+	for _, n := range []string{"libfreebl3.so", "libfreebl3.chk",
+		"libfreeblpriv3.so", "libfreeblpriv3.chk"} {
+		_ = os.WriteFile(filepath.Join(libDir, n), []byte("x"), 0o644)
+	}
 	if !browserCertsReady(certDir, libDir) {
-		t.Fatal("bundle+.chk not ready")
+		t.Fatal("bundle+.chk+freebl not ready")
+	}
+	// Self-loop freebl (pre-1955 flattening) must read unready
+	// so the heal re-runs on already-filled installs.
+	_ = os.Remove(filepath.Join(libDir, "libfreebl3.so"))
+	_ = os.Symlink("libfreebl3.so", filepath.Join(libDir, "libfreebl3.so"))
+	if browserCertsReady(certDir, libDir) {
+		t.Fatal("self-loop freebl claimed ready")
+	}
+}
+
+// 1955: libnss3.deb ships real libfreebl3.so/.chk in the arch
+// dir plus nss/libfreebl3.so -> ../libfreebl3.so symlinks.
+// Flattening by basename turned the symlink into a self-loop
+// overwriting the real file; panels without system NSS then
+// died in NSS init (FATAL nss_error=-8023, king 1954) while
+// local runs were masked by the system copy.
+func TestExtractDebFreeblSelfLoop1955(t *testing.T) {
+	build := func(entries []tar.Header, bodies []string) []byte {
+		var tarBuf bytes.Buffer
+		gz := gzip.NewWriter(&tarBuf)
+		tw := tar.NewWriter(gz)
+		for i, h := range entries {
+			hdr := h
+			if hdr.Typeflag == tar.TypeReg {
+				hdr.Size = int64(len(bodies[i]))
+			}
+			_ = tw.WriteHeader(&hdr)
+			if hdr.Typeflag == tar.TypeReg {
+				_, _ = tw.Write([]byte(bodies[i]))
+			}
+		}
+		_ = tw.Close()
+		_ = gz.Close()
+		var deb bytes.Buffer
+		deb.WriteString("!<arch>\n")
+		data := tarBuf.Bytes()
+		hdr := "data.tar.gz"
+		for len(hdr) < 16 {
+			hdr += " "
+		}
+		size := fmt.Sprint(len(data))
+		for len(size) < 10 {
+			size += " "
+		}
+		deb.WriteString(hdr + "0           0     0     100644  " + size + "`\n")
+		deb.Write(data)
+		if len(data)%2 == 1 {
+			deb.WriteByte('\n')
+		}
+		return deb.Bytes()
+	}
+	arch := "./usr/lib/x86_64-linux-gnu/"
+	nss := arch + "nss/"
+	cases := [][]tar.Header{
+		{ // real first, then nss symlink (jammy order)
+			{Name: arch + "libfreebl3.so", Mode: 0o644, Typeflag: tar.TypeReg},
+			{Name: arch + "libfreebl3.chk", Mode: 0o644, Typeflag: tar.TypeReg},
+			{Name: nss + "libfreebl3.so", Typeflag: tar.TypeSymlink, Linkname: "../libfreebl3.so"},
+			{Name: nss + "libfreebl3.chk", Typeflag: tar.TypeSymlink, Linkname: "../libfreebl3.chk"},
+		},
+		{ // symlink first, then real
+			{Name: nss + "libfreebl3.so", Typeflag: tar.TypeSymlink, Linkname: "../libfreebl3.so"},
+			{Name: arch + "libfreebl3.so", Mode: 0o644, Typeflag: tar.TypeReg},
+			{Name: nss + "libfreebl3.chk", Typeflag: tar.TypeSymlink, Linkname: "../libfreebl3.chk"},
+			{Name: arch + "libfreebl3.chk", Mode: 0o644, Typeflag: tar.TypeReg},
+		},
+	}
+	for ci, entries := range cases {
+		base := t.TempDir()
+		libDir := filepath.Join(base, "libs")
+		fontDir := filepath.Join(base, "fonts")
+		_ = os.MkdirAll(libDir, 0o755)
+		_ = os.MkdirAll(fontDir, 0o755)
+		// Pre-seed a self-loop as a pre-1955 install would have.
+		_ = os.Symlink("libfreebl3.so", filepath.Join(libDir, "libfreebl3.so"))
+		bodies := []string{"real-so", "real-chk", "", ""}
+		if ci == 1 {
+			bodies = []string{"", "real-so", "", "real-chk"}
+		}
+		deb := build(entries, bodies)
+		if err := extractDebLibs(deb, libDir, fontDir); err != nil {
+			t.Fatalf("case %d: %v", ci, err)
+		}
+		for name, want := range map[string]string{
+			"libfreebl3.so": "real-so", "libfreebl3.chk": "real-chk",
+		} {
+			b, err := os.ReadFile(filepath.Join(libDir, name))
+			if err != nil || string(b) != want {
+				t.Fatalf("case %d %s = %q, %v; want %q", ci, name, b, err, want)
+			}
+		}
 	}
 }
