@@ -106,7 +106,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121976"
+var buildVersion = "2026121977"
 
 // ---------- state ----------
 
@@ -821,8 +821,12 @@ func udpBufferCapBytes(limitMB int) int {
 		return 4 << 20
 	case tier <= 512:
 		return 8 << 20
-	default:
+	case tier <= 1024:
 		return 16 << 20
+	case tier <= 2048:
+		return 32 << 20
+	default:
+		return 64 << 20
 	}
 }
 
@@ -846,6 +850,97 @@ func raiseUDPBuffers(limitMB int) {
 	capBytes := udpBufferCapBytes(limitMB)
 	raiseSysctlFloor("/proc/sys/net/core/rmem_max", capBytes)
 	raiseSysctlFloor("/proc/sys/net/core/wmem_max", capBytes)
+}
+
+// ownUDPSocketFDs returns this process's UDP socket fds
+// bound to port, via /proc/net/udp{,6} inodes matched
+// against our own fd symlinks.
+func ownUDPSocketFDs(port int) []int {
+	byInode := map[string]int{}
+	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
+		for _, en := range entries {
+			fd, err := strconv.Atoi(en.Name())
+			if err != nil {
+				continue
+			}
+			if link, err := os.Readlink("/proc/self/fd/" + en.Name()); err == nil &&
+				strings.HasPrefix(link, "socket:[") {
+				byInode[strings.TrimSuffix(strings.TrimPrefix(link, "socket:["), "]")] = fd
+			}
+		}
+	}
+	if len(byInode) == 0 {
+		return nil
+	}
+	var fds []int
+	seen := map[int]bool{}
+	for _, table := range []string{"/proc/net/udp", "/proc/net/udp6"} {
+		raw, err := os.ReadFile(table)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n")[1:] {
+			fields := strings.Fields(line)
+			if len(fields) < 10 {
+				continue
+			}
+			local := fields[1]
+			i := strings.LastIndex(local, ":")
+			if i < 0 {
+				continue
+			}
+			p, err := strconv.ParseInt(local[i+1:], 16, 32)
+			if err == nil && int(p) == port {
+				if fd, ok := byInode[fields[9]]; ok && !seen[fd] {
+					seen[fd] = true
+					fds = append(fds, fd)
+				}
+			}
+		}
+	}
+	return fds
+}
+
+// applyUDPBufferSetsockopt sets SO_RCVBUF/SO_SNDBUF on our
+// own UDP socket(s) on port to the tier cap. Raising the
+// sysctl floor alone does not size the socket: quic-go
+// setsockopts its own fixed 8MB desired size at wrap time
+// (clamped by rmem_max, kernel reports double), so big
+// tiers never got the 32/64MiB the tier table promised
+// and the 128MB tier kept 8MB against a 4MiB budget. The
+// HY2 socket is owned by the core in this same process;
+// find it by inode, verify datagram type and local port
+// on the fd itself before touching it (fd-reuse guard),
+// then set cap/2 so the kernel-reported (doubled) size
+// lands on the cap. Best effort: rmem_max may still clamp
+// on read-only-/proc panels, which is the pre-existing
+// behaviour, never a start failure.
+func applyUDPBufferSetsockopt(limitMB, port int) {
+	capBytes := udpBufferCapBytes(limitMB)
+	for _, fd := range ownUDPSocketFDs(port) {
+		typ, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_TYPE)
+		if err != nil || typ != syscall.SOCK_DGRAM {
+			continue
+		}
+		sa, err := syscall.Getsockname(fd)
+		if err != nil {
+			continue
+		}
+		switch a := sa.(type) {
+		case *syscall.SockaddrInet4:
+			if a.Port != port {
+				continue
+			}
+		case *syscall.SockaddrInet6:
+			if a.Port != port {
+				continue
+			}
+		default:
+			continue
+		}
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, capBytes/2)
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, capBytes/2)
+	}
 }
 
 // ---------- environment guard ----------
@@ -3010,17 +3105,22 @@ func (e *engine) buildBoxConfig() []byte {
 		},
 		"content": e.notFoundPage(false),
 	}
-	// QUIC receive windows stay upstream (8MiB/stream +
-	// 20MiB/conn) at every tier for now: 1975 doubled them
-	// on >=1G tiers, but measurement showed flood memory
-	// per connection roughly doubles with the window
-	// (+84MB vs +41-48MB) while the throughput benefit was
-	// never A/B-proven. Reverted in 1976; re-double only
-	// with A/B evidence (pre-registered: <5% gain stays
-	// upstream, >10% keeps both, between keeps stream only).
-	// Per-connection stream cap by memory tier (upstream
-	// default is effectively unbounded); see hy2StreamCap
-	// for the measured per-stream cost behind the numbers.
+	// QUIC receive windows: A/B verdict 2026-12-24 (see
+	// hy2WindowMB) -- stream 16MiB on 256MB+ tiers,
+	// (+28% single-stream at RTT ~100ms), connection
+	// window stays upstream 20MiB (doubling it gained
+	// <5% and doubled flood memory in 1975, reverted
+	// 1976); 128MB survival tier cuts to 2/5MiB as the
+	// aggregate-budget flood bound. Per-connection
+	// stream cap by memory tier
+	// (upstream default is effectively unbounded); see
+	// hy2StreamCap for the measured per-stream cost.
+	if sw, cw := hy2WindowMB(eff.PerfMode, e.memLimit()); sw > 0 {
+		hy2["stream_receive_window"] = sw << 20
+		if cw > 0 {
+			hy2["connection_receive_window"] = cw << 20
+		}
+	}
 	hy2["max_concurrent_streams"] = hy2StreamCap(eff.PerfMode, e.memLimit())
 	if eff.HY2Obfs != "" {
 		hy2["obfs"] = map[string]any{"type": "salamander", "password": eff.HY2Obfs}
@@ -3139,6 +3239,10 @@ func (e *engine) startBox() error {
 	e.mu.Lock()
 	e.box = inst
 	e.mu.Unlock()
+	// Size the HY2 UDP socket buffers to the tier cap now
+	// that the core socket exists (rebuilds re-apply).
+	raiseUDPBuffers(e.memLimit())
+	applyUDPBufferSetsockopt(e.memLimit(), e.port)
 	return nil
 }
 
@@ -5282,40 +5386,7 @@ func missingHost(head []byte) bool {
 // UDP socket on port, via /proc/net/udp{,6} inodes matched
 // against our own fd symlinks.
 func udpPortOwnedBySelf(port int) bool {
-	own := map[string]bool{}
-	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
-		for _, en := range entries {
-			if link, err := os.Readlink("/proc/self/fd/" + en.Name()); err == nil &&
-				strings.HasPrefix(link, "socket:[") {
-				own[strings.TrimSuffix(strings.TrimPrefix(link, "socket:["), "]")] = true
-			}
-		}
-	}
-	if len(own) == 0 {
-		return false
-	}
-	for _, table := range []string{"/proc/net/udp", "/proc/net/udp6"} {
-		raw, err := os.ReadFile(table)
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(raw), "\n")[1:] {
-			fields := strings.Fields(line)
-			if len(fields) < 10 {
-				continue
-			}
-			local := fields[1]
-			i := strings.LastIndex(local, ":")
-			if i < 0 {
-				continue
-			}
-			p, err := strconv.ParseInt(local[i+1:], 16, 32)
-			if err == nil && int(p) == port && own[fields[9]] {
-				return true
-			}
-		}
-	}
-	return false
+	return len(ownUDPSocketFDs(port)) > 0
 }
 
 func (e *engine) checkOnce() (tcpOK, udpOK, httpOK, vmessOK bool) {

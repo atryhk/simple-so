@@ -1781,6 +1781,19 @@ func httpSemForMode(mode string, limitMB int) int {
 // cap is per connection: flood cost is per connection
 // (window-bound), governed elsewhere, not by this cap.
 func hy2StreamCap(mode string, limitMB int) int {
+	// 128MB survival tier (incl. 129-160MB panels, aligned
+	// with maxConn): aggregate budget halves the per-
+	// connection stream cap to 65 -- pp-full per connection
+	// ~17MB instead of ~30MB, idle-full ~3MB; flood is
+	// window-bound and governed by hy2WindowMB. Over-cap
+	// streams queue for credit, no disconnect.
+	if limitMB <= 160 {
+		base := 65
+		if normalizePerfMode(mode) == "eco" {
+			return base / 2
+		}
+		return base
+	}
 	base := memTierMB(limitMB) + 1
 	if base > 2049 {
 		base = 2049
@@ -1789,6 +1802,50 @@ func hy2StreamCap(mode string, limitMB int) int {
 		return base / 2
 	}
 	return base
+}
+
+// hy2WindowMB is the HY2 QUIC receive window pair
+// (stream, connection) in MiB by tier; (0,0) keeps the
+// upstream default (8MiB stream / 20MiB connection).
+//
+// 256MB+ (king: survival form only at 128MB, 256+ knobs
+// open): stream 16MiB, connection upstream 20MiB. A/B
+// measured 2026-12-24 (shim RTT ~100ms, single-connection
+// upload flood, two passes): stream 8->16MiB gained
+// +28%/+28% single-stream throughput; connection
+// 20->40MiB gained only +1.9%/+4.3% at 4 streams, so
+// only the stream window doubles (flood memory is
+// connection-window bound; the 1975 both-doubled form
+// doubled it for <5% gain, reverted 1976). Gain vanishes
+// at RTT <=50ms or links <=~350Mbps where 8MiB does not
+// bind. Eco keeps upstream.
+//
+// 128MB survival tier (limit <=160, aligned with
+// maxConn): stream 2MiB / connection 5MiB, the aggregate
+// -budget component that bounds per-connection flood
+// live heap. Measured anchors: flood at 8/20MiB costs
+// +41-48MB RSS per connection (16 streams saturate it);
+// the receive window is the binding term on the upload
+// side, modelled ~24+1.0xWconn MB (download side +
+// fixed cost is the floor the server window cannot
+// reach), so 5MiB connection window estimates ~29MB per
+// flood connection. Default Brutal upload (50Mbps) sits
+// far below the 2MiB/RTT cap (168Mbps at RTT 100ms);
+// only double-0 BBR high-RTT single-stream upload feels
+// it. Window-cut benefit is modelled, not yet measured
+// -- variant stress is the acceptance gate. Connection
+// count itself has no config-field cap upstream
+// (verified field by field 2026-12-24); a hard aggregate
+// connection cap needs a custom inbound, staged as a
+// separate decision, not smuggled into this batch.
+func hy2WindowMB(mode string, limitMB int) (streamMB, connMB int) {
+	if limitMB <= 160 {
+		return 2, 5
+	}
+	if normalizePerfMode(mode) == "eco" {
+		return 0, 0
+	}
+	return 16, 0
 }
 
 // ---------- memory budget (128MB floor) ----------
@@ -2059,30 +2116,86 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 			gcPercent = 100
 		}
 	case "full":
-		softMB, gcPercent = limitMB-clampHeadroom(limitMB/12, 12, 24), 150
-		if limitMB >= 2048 {
-			gcPercent = 600
-		} else if limitMB >= 1024 {
+		// 128MB survival tier: 6MB margin (122MB soft);
+		// 256+ is off the survival gate (king 2026-12-24:
+		// survival form only at 128, 256+ knobs open), so
+		// headroom is cap/32 clamped [6,24]MB.
+		if limitMB <= 128 {
+			softMB = limitMB - 6
+		} else {
+			softMB = limitMB - clampHeadroom(limitMB/32, 6, 24)
+		}
+		if memTierMB(limitMB) == 256 && softMB > 240 {
+			// 256 full soft capped at the auto 240MB:
+			// past it the tier is GC-gated, not soft-
+			// gated, and the margin is OOM insurance.
+			softMB = 240
+		}
+		// Full GC never below the auto tier table.
+		switch tier := memTierMB(limitMB); {
+		case tier <= 128:
+			gcPercent = 150
+		case tier <= 256:
+			gcPercent = 300
+		case tier <= 512:
 			gcPercent = 200
+		case tier <= 1024:
+			gcPercent = 250
+		default:
+			gcPercent = 600
 		}
 	default: // auto
-		softMB = limitMB - clampHeadroom(limitMB/8, 18, 32)
-		gcPercent = 100
-		if limitMB < 128 {
-			gcPercent = 50
+		// Headroom: below 128 keep the old tight margin;
+		// the 128MB survival tier runs a 120MB soft limit
+		// (8MB margin) paired with the HY2 aggregate
+		// budget that bounds flood live heap (see
+		// hy2WindowForTier); 256+ is off the survival
+		// gate, headroom cap/16 clamped [8,32]MB (256MB
+		// -> 240MB soft, was 224MB: soft-limit+GC was
+		// the measured 256-tier gate, throughput ~37% of
+		// the same load on a big tier); 2G+ tiers reserve
+		// 64-128MB so non-heap growth (stacks, socket
+		// buffers, browser children) does not ride the
+		// hard cap.
+		switch {
+		case limitMB < 128:
+			softMB = limitMB - clampHeadroom(limitMB/8, 18, 32)
+		case limitMB == 128:
+			softMB = 120
+		case limitMB >= 2048:
+			softMB = limitMB - clampHeadroom(limitMB/32, 64, 128)
+		default:
+			softMB = limitMB - clampHeadroom(limitMB/16, 8, 32)
 		}
 		// GCPercent is relative to the live heap (~35MB
-		// idle), not to the cap: GC150 pins the heap goal
-		// near ~90MB even on a 3.2GB panel, so RSS sat at
-		// ~94MB and GC frequency stayed small-panel grade
-		// under multithread load. Scale the percentage
-		// with the tier so the heap goal grows into the
-		// memory the owner actually has; the soft limit
-		// above still bounds it below the cap.
-		if limitMB >= 2048 {
+		// idle), not to the cap: a fixed percentage pins
+		// the heap goal near small-panel size even on a
+		// 3.2GB panel (RSS ~94MB, small-panel GC frequency
+		// under load). Knob table by tier (2026-12-24):
+		// 128:100 256:300 512:200 1G:250 2G:400 3222+:600,
+		// so each tier actually uses its memory; the soft
+		// limit above still bounds the heap below the cap.
+		// Acceptance: loaded RSS 50-85% of soft limit,
+		// GC CPU <15%.
+		switch tier := memTierMB(limitMB); {
+		case limitMB < 128:
+			gcPercent = 50
+		case tier <= 128:
+			gcPercent = 100
+		case tier <= 256:
+			// 256 tier measured soft-limit+GC gated
+			// (RSS pinned at soft, throughput ~37% of
+			// big-tier same load): GC300 lets the soft
+			// limit be the binding gate alone.
+			gcPercent = 300
+		case tier <= 512:
+			gcPercent = 200
+		case tier <= 1024:
+			gcPercent = 250
+		case tier <= 2048:
 			gcPercent = 400
-		} else if limitMB >= 1024 {
-			gcPercent = 150
+		default:
+			gcPercent = 600
 		}
 	}
 	if softMB < 16 {
@@ -2144,17 +2257,50 @@ type memBudgetInfo struct {
 // meminfo / fallback budget): a throttle line far below the
 // cap is exactly the case where RSS looks pinned, and hiding
 // it behind the budget-source note misdiagnoses the panel.
-func memNoteWithHigh(note string, limitMB, highMB int) string {
+func memNoteWithHigh(note string, limitMB, highMB int, intermediate bool) string {
 	if highMB <= 0 || highMB >= limitMB/2 {
 		return note
 	}
 	warn := "系统节流线 memory.high 只有 " + strconv.Itoa(highMB) +
 		" MB，远低于上限 " + strconv.Itoa(limitMB) +
 		" MB：内存涨过节流线会被内核强力回收，RSS 会钉在节流线附近、CPU 烧在回收上，看着像被压住；这是面板/宿主设置，不是本进程的预算。"
+	if intermediate {
+		warn += "预算已按中间组（上限一半）收，免得堆目标远超节流线被内核回收烧 CPU。"
+	}
 	if note == "" {
 		return warn
 	}
 	return note + " " + warn
+}
+
+// memBudgetWithHigh is memBudgetForMode plus the
+// memory.high intermediate group. When the kernel
+// throttle line sits far below the hard cap (high <
+// limit/2), budgeting to the cap lets the heap goal ride
+// far above high and the kernel reclaims under load;
+// budgeting to high itself was measured worse (2026-12-24
+// three-group A/B, max=1024/high=100, same load: by-max
+// 992MiB/GC150 vs by-high 92MiB/GC100 vs intermediate
+// 512MiB/GC150 -- by-high GC CPU 37.8%, throughput -66%,
+// RSS still 178MB >> high because live heap alone
+// exceeded the soft limit; intermediate matched by-max
+// throughput +0.03% with 2.5% lower RSS peak). So budget
+// on half the cap and cap GC at 150: heap goal stays
+// bounded without strangling GC. The 128MB survival tier
+// and an owner-set manual cap are exempt (manual means
+// the owner already stated the real allocation). Kernel
+// throttle events themselves are unverified locally (no
+// cgroup delegation in the test sandbox); this is the
+// GOMEMLIMIT-simulated result.
+func memBudgetWithHigh(limitMB, highMB int, mode string, manual bool) (softMB, gcPercent int) {
+	if manual || limitMB < 256 || highMB <= 0 || highMB >= limitMB/2 {
+		return memBudgetForMode(limitMB, mode)
+	}
+	softMB, gcPercent = memBudgetForMode(limitMB/2, mode)
+	if gcPercent > 150 {
+		gcPercent = 150
+	}
+	return softMB, gcPercent
 }
 
 // applyMemoryBudget sets the Go memory limit from the real
@@ -2199,8 +2345,10 @@ func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 		mode = "auto"
 	}
 	highMB := cgroupHighMB()
-	note = memNoteWithHigh(note, limit, highMB)
-	softMB, gcPercent := memBudgetForMode(limit, mode)
+	intermediate := source != "manual" && limit >= 256 &&
+		highMB > 0 && highMB < limit/2
+	note = memNoteWithHigh(note, limit, highMB, intermediate)
+	softMB, gcPercent := memBudgetWithHigh(limit, highMB, mode, source == "manual")
 	debug.SetMemoryLimit(int64(softMB) << 20)
 	debug.SetGCPercent(gcPercent)
 	recordConsoleDiag(fmt.Sprintf(
@@ -8516,7 +8664,7 @@ func (e *engine) consolePage() string {
 <label>DNS 服务器</label><input id="dns" placeholder="没填默认 1.1.1.1，填 system 用系统解析">
 <label>最大连接数 <small>直连与隧道长连接上限，保存后立即生效</small></label><input id="max_conn" inputmode="numeric" placeholder="没填按性能档位自动">
 <div class="row" style="margin-top:10px"><span>性能/内存档位</span><select id="perf_mode"><option value="">自动（按内存，默认）</option><option value="eco">省电（省内存）</option><option value="balanced">均衡</option><option value="full">全速（吃满性能）</option></select></div>
-<div class="hint">保存立即生效。按探测到的内存上限自动选档（128/256/512MB、1G/2G/4G+）比例缩放：自动软上限 110/224/480/992/2016/4064MB，全速 116/235/488/1000/2024/4072MB 且连接数翻倍，省电为上限的 3/4 且连接数减半。几 GB 的服务器不会被压进小面板档；探测不对时在下面手填实际规格（如 4096）。</div>
+<div class="hint">保存立即生效。按探测到的内存上限自动选档（128/256/512MB、1G/2G/4G+）比例缩放：自动软上限 120/240/480/992/1984/3968MB，全速 122/240/496/1000/2024/4072MB 且连接数翻倍，省电为上限的 3/4 且连接数减半。几 GB 的服务器不会被压进小面板档；探测不对时在下面手填实际规格（如 4096）。</div>
 <label>内存上限 MB <small>手动峰值上限，保存后立即生效</small></label><input id="mem_limit_mb" inputmode="numeric" placeholder="没填自动探测">
 <div class="hint" id="memInfo">内存信息加载中…</div>
 <div class="hint">探测不到或探测不对时手填实际规格（如 256、1024、4096），软上限与连接数按档位比例自动算；清空保存恢复自动探测。无 cgroup 时系统内存总量只按最高 1G 预算，几 GB 的机器手填可吃满。</div>

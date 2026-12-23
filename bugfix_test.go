@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -3110,13 +3111,13 @@ func TestMemBudgetTiers(t *testing.T) {
 		{64, 46, 50},
 		{96, 78, 50},
 		{127, 109, 50},
-		{128, 110, 100},
-		{160, 140, 100},
-		{161, 141, 100},
-		{192, 168, 100},
-		{256, 224, 100},
-		{512, 480, 100},
-		{1024, 992, 150},
+		{128, 120, 100},
+		{160, 150, 300},
+		{161, 151, 300},
+		{192, 180, 300},
+		{256, 240, 300},
+		{512, 480, 200},
+		{1024, 992, 250},
 	} {
 		soft, gc := memBudgetForMode(tc.limit, "auto")
 		if soft != tc.soft || gc != tc.gc {
@@ -3134,15 +3135,15 @@ func TestMemBudgetTiers(t *testing.T) {
 		prev = soft
 	}
 	// End to end: an explicit 256MB allocation must land
-	// on the 224MB soft limit in the runtime, not 192MB.
+	// on the 240MB soft limit in the runtime, not 192MB.
 	defer debug.SetMemoryLimit(1 << 62)
 	defer debug.SetGCPercent(100)
 	b, note := applyMemoryBudget("auto", 256)
-	if b.limitMB != 256 || b.softMB != 224 || b.source != "manual" || note != "" {
-		t.Fatalf("applyMemoryBudget = %+v/%q, want 256/224/manual/no note", b, note)
+	if b.limitMB != 256 || b.softMB != 240 || b.source != "manual" || note != "" {
+		t.Fatalf("applyMemoryBudget = %+v/%q, want 256/240/manual/no note", b, note)
 	}
-	if got := debug.SetMemoryLimit(-1) >> 20; got != 224 {
-		t.Fatalf("runtime soft limit = %dMB, want 224MB", got)
+	if got := debug.SetMemoryLimit(-1) >> 20; got != 240 {
+		t.Fatalf("runtime soft limit = %dMB, want 240MB", got)
 	}
 }
 
@@ -3224,22 +3225,22 @@ func TestPerfModes(t *testing.T) {
 	}{
 		{128, "eco", 96, 50},
 		{128, "balanced", 107, 75},
-		{128, "auto", 110, 100},
-		{128, "", 110, 100},
-		{128, "full", 116, 150},
+		{128, "auto", 120, 100},
+		{128, "", 120, 100},
+		{128, "full", 122, 150},
 		{256, "eco", 192, 50},
 		{256, "balanced", 214, 75},
-		{256, "auto", 224, 100},
-		{256, "full", 235, 150},
-		{512, "full", 488, 150},
+		{256, "auto", 240, 300},
+		{256, "full", 240, 300},
+		{512, "full", 496, 200},
 		{1024, "eco", 768, 50},
 		{1024, "balanced", 976, 100},
-		{1024, "auto", 992, 150},
-		{1024, "full", 1000, 200},
-		{2048, "auto", 2016, 400},
+		{1024, "auto", 992, 250},
+		{1024, "full", 1000, 250},
+		{2048, "auto", 1984, 400},
 		{2048, "full", 2024, 600},
-		{4096, "auto", 4064, 400},
-		{3222, "auto", 3190, 400},
+		{4096, "auto", 3968, 600},
+		{3222, "auto", 3122, 600},
 		{3222, "balanced", 3174, 200},
 		{4096, "full", 4072, 600},
 	} {
@@ -3344,11 +3345,11 @@ func TestManualMemLimitAndDisplay(t *testing.T) {
 	defer debug.SetGCPercent(100)
 	// Manual cap wins over probes and tiers from it.
 	b, note := applyMemoryBudget("full", 128)
-	if b.limitMB != 128 || b.softMB != 116 || b.gc != 150 || b.source != "manual" || note != "" {
-		t.Fatalf("manual full 128 = %+v/%q, want 128/116/gc150/manual", b, note)
+	if b.limitMB != 128 || b.softMB != 122 || b.gc != 150 || b.source != "manual" || note != "" {
+		t.Fatalf("manual full 128 = %+v/%q, want 128/122/gc150/manual", b, note)
 	}
-	if got := debug.SetMemoryLimit(-1) >> 20; got != 116 {
-		t.Fatalf("runtime soft limit = %dMB, want 116MB", got)
+	if got := debug.SetMemoryLimit(-1) >> 20; got != 122 {
+		t.Fatalf("runtime soft limit = %dMB, want 122MB", got)
 	}
 	te := testEngine()
 	// Validation range 32-65535, clearing always allowed.
@@ -3373,13 +3374,13 @@ func TestManualMemLimitAndDisplay(t *testing.T) {
 	// carries RSS/soft/cap and the page the manual input.
 	te.saved.PerfMode, te.saved.MemLimitMB = "full", "128"
 	te.refreshMemBudget()
-	if te.memLimitMB != 128 || te.memSoftMB != 116 || te.memGC != 150 ||
+	if te.memLimitMB != 128 || te.memSoftMB != 122 || te.memGC != 150 ||
 		te.memMode != "full" || te.memSource != "manual" {
 		t.Fatalf("engine budget state = %d/%d/gc%d/%s/%s",
 			te.memLimitMB, te.memSoftMB, te.memGC, te.memMode, te.memSource)
 	}
 	st := te.consoleState()
-	if st["mem_limit_mb"] != 128 || st["mem_soft_mb"] != 116 ||
+	if st["mem_limit_mb"] != 128 || st["mem_soft_mb"] != 122 ||
 		st["mem_mode_label"] != "全速" || st["mem_source_label"] != "手动设置" {
 		t.Fatalf("console memory fields wrong: %v %v %v %v",
 			st["mem_limit_mb"], st["mem_soft_mb"], st["mem_mode_label"], st["mem_source_label"])
@@ -4175,7 +4176,7 @@ func TestFDLimitTarget(t *testing.T) {
 func TestUDPBufferCapTiers(t *testing.T) {
 	for limit, want := range map[int]int{
 		0: 4 << 20, 128: 4 << 20, 256: 8 << 20, 512: 8 << 20,
-		1024: 16 << 20, 8192: 16 << 20,
+		1024: 16 << 20, 2048: 32 << 20, 3222: 64 << 20, 8192: 64 << 20,
 	} {
 		if got := udpBufferCapBytes(limit); got != want {
 			t.Fatalf("udpBufferCapBytes(%d)=%d want %d", limit, got, want)
@@ -4809,15 +4810,15 @@ func TestAudit1974PublishInFlightAfterStop(t *testing.T) {
 // upstream-fixed at every tier; cgroup memory.high far below
 // the cap was invisible in the console.
 func TestAudit1975BigTierScaling(t *testing.T) {
-	if soft, gc := memBudgetForMode(3222, "auto"); soft != 3190 || gc != 400 {
-		t.Fatalf("3222 auto = %d/gc%d, want 3190/gc400", soft, gc)
+	if soft, gc := memBudgetForMode(3222, "auto"); soft != 3122 || gc != 600 {
+		t.Fatalf("3222 auto = %d/gc%d, want 3122/gc600", soft, gc)
 	}
 	// Small tiers unchanged (128MB survival form intact).
-	if soft, gc := memBudgetForMode(128, "auto"); soft != 110 || gc != 100 {
-		t.Fatalf("128 auto = %d/gc%d, want 110/gc100", soft, gc)
+	if soft, gc := memBudgetForMode(128, "auto"); soft != 120 || gc != 100 {
+		t.Fatalf("128 auto = %d/gc%d, want 120/gc100", soft, gc)
 	}
-	if soft, gc := memBudgetForMode(1024, "auto"); soft != 992 || gc != 150 {
-		t.Fatalf("1024 auto = %d/gc%d, want 992/gc150", soft, gc)
+	if soft, gc := memBudgetForMode(1024, "auto"); soft != 992 || gc != 250 {
+		t.Fatalf("1024 auto = %d/gc%d, want 992/gc250", soft, gc)
 	}
 	// Per-source ceiling scales: 300 conns from one source
 	// refused at 128MB tier, admitted at 3222MB tier.
@@ -4839,18 +4840,20 @@ func TestAudit1975BigTierScaling(t *testing.T) {
 				tc.limit, ok, tc.want)
 		}
 	}
-	// HY2 windows: upstream at every tier (1976 reverted
-	// the 1975 >=1G doubling pending A/B throughput proof;
-	// flood memory per connection doubled with the window).
+	// HY2 windows: 1977 A/B verdict -- stream 16MiB on
+	// 256MB+ tiers, connection window upstream 20MiB
+	// (unset); 128MB survival tier stays upstream 8/20.
 	te := testEngine()
-	if cfg := string(te.buildBoxConfig()); strings.Contains(cfg, "stream_receive_window") {
-		t.Fatalf("small tier must keep upstream HY2 windows: %s", cfg)
+	te.memLimitMB = 128
+	if cfg := string(te.buildBoxConfig()); !strings.Contains(cfg, `"stream_receive_window":2097152`) ||
+		!strings.Contains(cfg, `"connection_receive_window":5242880`) {
+		t.Fatalf("128MB tier must cut HY2 windows to 2/5MiB: %s", cfg)
 	}
 	te.memLimitMB = 3222
 	cfg := string(te.buildBoxConfig())
-	if strings.Contains(cfg, "stream_receive_window") ||
+	if !strings.Contains(cfg, `"stream_receive_window":16777216`) ||
 		strings.Contains(cfg, "connection_receive_window") {
-		t.Fatalf("big tier must keep upstream HY2 windows until A/B: %s", cfg)
+		t.Fatalf("big tier must set stream 16MiB only: %s", cfg)
 	}
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -4943,18 +4946,18 @@ func TestAudit1976MasqueradeHeadersLive(t *testing.T) {
 
 func TestAudit1976MemNoteWithHighNotSwallowed(t *testing.T) {
 	base := "内存上限未从系统读到，已按面板上报的 3222 MB 做预算。"
-	got := memNoteWithHigh(base, 3222, 100)
+	got := memNoteWithHigh(base, 3222, 100, true)
 	if !strings.Contains(got, base) || !strings.Contains(got, "memory.high 只有 100") {
 		t.Fatalf("high warning swallowed by base note: %q", got)
 	}
-	if got := memNoteWithHigh("", 3222, 100); !strings.Contains(got, "memory.high 只有 100") {
+	if got := memNoteWithHigh("", 3222, 100, false); !strings.Contains(got, "memory.high 只有 100") {
 		t.Fatalf("high warning missing alone: %q", got)
 	}
 	// No warning when the throttle line is absent or sane.
-	if got := memNoteWithHigh(base, 3222, 0); got != base {
+	if got := memNoteWithHigh(base, 3222, 0, false); got != base {
 		t.Fatalf("note changed with no high: %q", got)
 	}
-	if got := memNoteWithHigh(base, 3222, 3000); got != base {
+	if got := memNoteWithHigh(base, 3222, 3000, false); got != base {
 		t.Fatalf("note changed with sane high: %q", got)
 	}
 }
@@ -4998,10 +5001,10 @@ func TestAudit1976HY2StreamCapByTier(t *testing.T) {
 		limit int
 		want  int
 	}{
-		{"auto", 0, 129}, {"auto", 128, 129}, {"auto", 256, 257},
+		{"auto", 0, 65}, {"auto", 128, 65}, {"auto", 160, 65}, {"auto", 256, 257},
 		{"auto", 512, 513}, {"auto", 1024, 1025}, {"auto", 2048, 2049},
 		{"auto", 3222, 2049}, {"auto", 65536, 2049},
-		{"eco", 128, 64}, {"full", 128, 129}, {"eco", 2048, 1024}, {"full", 3222, 2049},
+		{"eco", 128, 32}, {"full", 128, 65}, {"eco", 2048, 1024}, {"full", 3222, 2049},
 	} {
 		if got := hy2StreamCap(tc.mode, tc.limit); got != tc.want {
 			t.Fatalf("hy2StreamCap(%q,%d) = %d, want %d", tc.mode, tc.limit, got, tc.want)
@@ -5011,7 +5014,7 @@ func TestAudit1976HY2StreamCapByTier(t *testing.T) {
 	// ladder, and the config still prepares.
 	te := testEngine()
 	fillValidIdentity(t, te.st)
-	if cfg := string(te.buildBoxConfig()); !strings.Contains(cfg, `"max_concurrent_streams":129`) {
+	if cfg := string(te.buildBoxConfig()); !strings.Contains(cfg, `"max_concurrent_streams":65`) {
 		t.Fatalf("small-tier stream cap missing: %s", cfg)
 	}
 	te.memLimitMB = 3222
@@ -5022,5 +5025,125 @@ func TestAudit1976HY2StreamCapByTier(t *testing.T) {
 	if _, err := prepareBox(te.buildBoxConfig()); err != nil &&
 		!strings.Contains(err.Error(), "with_utls") {
 		t.Fatalf("prepareBox rejects stream cap config: %v", err)
+	}
+}
+
+// 2026121977 knobs: GC/UDP/headroom tier table, 128MB
+// survival soft 120, 256 off the survival gate, HY2
+// stream window 16MiB at 256+ (conn upstream 20MiB),
+// memory.high intermediate group, Brutal defaults
+// unchanged (no final verdict: G4 three arms tied, small
+// queue/high RTT/low-rate boundaries unmeasured).
+func TestAudit1977Knobs(t *testing.T) {
+	for _, tc := range []struct{ limit, soft, gc int }{
+		{128, 120, 100}, {256, 240, 300}, {512, 480, 200},
+		{1024, 992, 250}, {2048, 1984, 400}, {3222, 3122, 600},
+		{4096, 3968, 600},
+	} {
+		soft, gc := memBudgetForMode(tc.limit, "auto")
+		if soft != tc.soft || gc != tc.gc {
+			t.Fatalf("auto %d = %d/gc%d, want %d/gc%d",
+				tc.limit, soft, gc, tc.soft, tc.gc)
+		}
+	}
+	// Full never below auto on soft or GC at tier sizes.
+	for _, limit := range []int{128, 256, 512, 1024, 2048, 3222} {
+		as, ag := memBudgetForMode(limit, "auto")
+		fs, fg := memBudgetForMode(limit, "full")
+		if fs < as || fg < ag {
+			t.Fatalf("full %d = %d/gc%d below auto %d/gc%d",
+				limit, fs, fg, as, ag)
+		}
+	}
+	// memory.high intermediate: max1024/high100 budgets on
+	// half the cap, GC capped 150; by-high and by-max both
+	// rejected by the three-group A/B. Exempt: manual cap,
+	// 128 tier, high near cap, no high.
+	if soft, gc := memBudgetWithHigh(1024, 100, "auto", false); soft != 480 || gc != 150 {
+		t.Fatalf("high intermediate 1024/100 = %d/gc%d, want 480/gc150", soft, gc)
+	}
+	if soft, gc := memBudgetWithHigh(3222, 100, "auto", false); soft != 1579 || gc != 150 {
+		t.Fatalf("high intermediate 3222/100 = %d/gc%d, want 1579/gc150", soft, gc)
+	}
+	for _, tc := range []struct {
+		limit, high int
+		manual      bool
+	}{{1024, 100, true}, {128, 30, false}, {1024, 600, false}, {1024, 0, false}} {
+		soft, gc := memBudgetWithHigh(tc.limit, tc.high, "auto", tc.manual)
+		wantS, wantG := memBudgetForMode(tc.limit, "auto")
+		if soft != wantS || gc != wantG {
+			t.Fatalf("high exempt %+v = %d/gc%d, want %d/gc%d",
+				tc, soft, gc, wantS, wantG)
+		}
+	}
+	// Window tiers: 128 survival 2/5MiB, 256+ stream
+	// 16MiB/conn upstream, eco big-tier upstream.
+	for _, tc := range []struct {
+		mode         string
+		limit        int
+		wantS, wantC int
+	}{{"auto", 128, 2, 5}, {"auto", 160, 2, 5}, {"eco", 128, 2, 5},
+		{"auto", 256, 16, 0}, {"auto", 3222, 16, 0},
+		{"eco", 3222, 0, 0}, {"full", 256, 16, 0}} {
+		gs, gc := hy2WindowMB(tc.mode, tc.limit)
+		if gs != tc.wantS || gc != tc.wantC {
+			t.Fatalf("hy2WindowMB(%q,%d) = %d/%d, want %d/%d",
+				tc.mode, tc.limit, gs, gc, tc.wantS, tc.wantC)
+		}
+	}
+	te := testEngine()
+	te.memLimitMB = 256
+	cfg := string(te.buildBoxConfig())
+	if !strings.Contains(cfg, `"stream_receive_window":16777216`) ||
+		strings.Contains(cfg, "connection_receive_window") {
+		t.Fatalf("256 tier window config wrong: %s", cfg)
+	}
+	fillValidIdentity(t, te.st)
+	if _, err := prepareBox(te.buildBoxConfig()); err != nil &&
+		!strings.Contains(err.Error(), "with_utls") {
+		t.Fatalf("prepareBox rejects 16MiB stream window: %v", err)
+	}
+	// Brutal defaults untouched: placeholder 50/100 stays.
+	page := te.consolePage()
+	if !strings.Contains(page, "没填默认 50") {
+		t.Fatal("HY2 up placeholder default changed")
+	}
+}
+
+// UDP buffer tier cap must reach the socket via real
+// setsockopt, not only the sysctl floor: quic-go sets its
+// own fixed 8MB desired size, so the floor alone never
+// sized big-tier sockets to the table.
+func TestUDPBufferSetsockopt(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("udp listen unavailable: %v", err)
+	}
+	defer pc.Close()
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	fds := ownUDPSocketFDs(port)
+	if len(fds) == 0 {
+		t.Fatal("own UDP socket fd not found by inode match")
+	}
+	before, err := syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyUDPBufferSetsockopt(2048, port) // cap 32MiB, kernel may clamp
+	after, err := syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after <= before {
+		t.Fatalf("SO_RCVBUF did not grow: before %d after %d", before, after)
+	}
+	// 128MB tier sets down toward its 4MiB cap.
+	applyUDPBufferSetsockopt(128, port)
+	small, err := syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if small >= after || small > 8<<20 {
+		t.Fatalf("128 tier SO_RCVBUF = %d, want below %d and near 4MiB cap", small, after)
 	}
 }
