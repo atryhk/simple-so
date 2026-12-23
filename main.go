@@ -3010,16 +3010,14 @@ func (e *engine) buildBoxConfig() []byte {
 		},
 		"content": e.notFoundPage(false),
 	}
-	// QUIC receive windows: upstream fixed 8MiB/stream +
-	// 20MiB/conn caps single-stream upload at window/RTT
-	// (200ms -> ~336Mbps) regardless of panel size. On
-	// >=1G tiers double both (upload direction; download
-	// is the client's window). Small tiers keep upstream
-	// defaults: in-flight bytes are memory.
-	if e.memLimit() >= 1024 {
-		hy2["stream_receive_window"] = 16 << 20
-		hy2["connection_receive_window"] = 40 << 20
-	}
+	// QUIC receive windows stay upstream (8MiB/stream +
+	// 20MiB/conn) at every tier for now: 1975 doubled them
+	// on >=1G tiers, but measurement showed flood memory
+	// per connection roughly doubles with the window
+	// (+84MB vs +41-48MB) while the throughput benefit was
+	// never A/B-proven. Reverted in 1976; re-double only
+	// with A/B evidence (pre-registered: <5% gain stays
+	// upstream, >10% keeps both, between keeps stream only).
 	// Per-connection stream cap by memory tier (upstream
 	// default is effectively unbounded); see hy2StreamCap
 	// for the measured per-stream cost behind the numbers.

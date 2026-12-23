@@ -4839,16 +4839,18 @@ func TestAudit1975BigTierScaling(t *testing.T) {
 				tc.limit, ok, tc.want)
 		}
 	}
-	// HY2 windows only on >=1G tiers, config still prepares.
+	// HY2 windows: upstream at every tier (1976 reverted
+	// the 1975 >=1G doubling pending A/B throughput proof;
+	// flood memory per connection doubled with the window).
 	te := testEngine()
 	if cfg := string(te.buildBoxConfig()); strings.Contains(cfg, "stream_receive_window") {
 		t.Fatalf("small tier must keep upstream HY2 windows: %s", cfg)
 	}
 	te.memLimitMB = 3222
 	cfg := string(te.buildBoxConfig())
-	if !strings.Contains(cfg, `"stream_receive_window":16777216`) ||
-		!strings.Contains(cfg, `"connection_receive_window":41943040`) {
-		t.Fatalf("big tier HY2 windows missing: %s", cfg)
+	if strings.Contains(cfg, "stream_receive_window") ||
+		strings.Contains(cfg, "connection_receive_window") {
+		t.Fatalf("big tier must keep upstream HY2 windows until A/B: %s", cfg)
 	}
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
