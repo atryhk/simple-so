@@ -34,34 +34,62 @@ jobs:
           cache: true
           cache-dependency-path: go.sum
 
-      # garble + zig are pinned downloads; cache them so a
-      # warm run skips the compile/download entirely
-      # (acceptance: warm Tools ~60s, cold ~5min).
-      - name: Cache tools (garble, zig)
-        id: tools-cache
+      # garble + zig are pinned downloads; cache each
+      # separately and save as soon as it lands, so a cold
+      # run that stalls on one download still warms the
+      # other (a single 10-minute Tools step timed out
+      # twice cold and its cache post was skipped, so the
+      # cache never warmed). Warm acceptance: ~60s.
+      - name: Cache garble
+        id: garble-cache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            ~/go/bin/garble
-            /tmp/zig-x86_64-linux-0.15.1
-          key: tools-${{ runner.os }}-garble-v0.18.0-zig-0.15.1
+          path: ~/go/bin/garble
+          key: tools-${{ runner.os }}-garble-v0.18.0
 
-      - name: Tools (garble, zig, xz)
-        timeout-minutes: 10
+      - name: Cache zig
+        id: zig-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/zig-x86_64-linux-0.15.1
+          key: tools-${{ runner.os }}-zig-0.15.1
+
+      - name: Tools apt (xz, libjpeg)
+        timeout-minutes: 6
         run: |
           set -euo pipefail
-          echo "tools start $(date -u +%H:%M:%S) cache-hit=${{ steps.tools-cache.outputs.cache-hit }}"
+          echo "apt start $(date -u +%H:%M:%S)"
           if ! dpkg -s xz-utils libjpeg-turbo8 >/dev/null 2>&1; then
-            echo "apt $(date -u +%H:%M:%S)"
             sudo timeout 180 apt-get update -qq
             sudo timeout 180 apt-get install -y -qq xz-utils libjpeg-turbo8
           fi
+          echo "apt done $(date -u +%H:%M:%S)"
+
+      - name: Tools garble
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          echo "garble start $(date -u +%H:%M:%S) cache-hit=${{ steps.garble-cache.outputs.cache-hit }}"
           if [ ! -x "$HOME/go/bin/garble" ]; then
-            echo "garble install $(date -u +%H:%M:%S)"
             timeout 300 go install mvdan.cc/garble@v0.18.0
           fi
+          test -x "$HOME/go/bin/garble"
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+          echo "garble done $(date -u +%H:%M:%S)"
+
+      - name: Save garble cache
+        if: always() && steps.garble-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/go/bin/garble
+          key: tools-${{ runner.os }}-garble-v0.18.0
+
+      - name: Tools zig
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          echo "zig start $(date -u +%H:%M:%S) cache-hit=${{ steps.zig-cache.outputs.cache-hit }}"
           if [ ! -x /tmp/zig-x86_64-linux-0.15.1/zig ]; then
-            echo "zig download $(date -u +%H:%M:%S)"
             curl -fsSL --connect-timeout 15 --max-time 240 \
               --retry 2 --retry-delay 5 --retry-all-errors \
               --speed-limit 10240 --speed-time 30 \
@@ -70,30 +98,16 @@ jobs:
             echo "c61c5da6edeea14ca51ecd5e4520c6f4189ef5250383db33d01848293bfafe05  /tmp/zig.tar.xz" | sha256sum -c -
             tar -xJf /tmp/zig.tar.xz -C /tmp
           fi
-          test -x "$HOME/go/bin/garble"
           test -x /tmp/zig-x86_64-linux-0.15.1/zig
-          echo "tools done $(date -u +%H:%M:%S)"
           echo "/tmp/zig-x86_64-linux-0.15.1" >> "$GITHUB_PATH"
-          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+          echo "zig done $(date -u +%H:%M:%S)"
 
-      # Save even when a later step fails, so one cold run
-      # warms the cache; only when both binaries landed.
-      - name: Tools present?
-        id: tools-present
-        if: always() && steps.tools-cache.outputs.cache-hit != 'true'
-        run: |
-          if [ -x "$HOME/go/bin/garble" ] && [ -x /tmp/zig-x86_64-linux-0.15.1/zig ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Save tools cache
-        if: always() && steps.tools-present.outputs.present == 'true'
+      - name: Save zig cache
+        if: always() && steps.zig-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: |
-            ~/go/bin/garble
-            /tmp/zig-x86_64-linux-0.15.1
-          key: tools-${{ runner.os }}-garble-v0.18.0-zig-0.15.1
+          path: /tmp/zig-x86_64-linux-0.15.1
+          key: tools-${{ runner.os }}-zig-0.15.1
 
       - name: Vet and test
         run: |
