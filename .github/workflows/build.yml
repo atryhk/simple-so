@@ -38,7 +38,8 @@ jobs:
       # warm run skips the compile/download entirely
       # (acceptance: warm Tools ~60s, cold ~5min).
       - name: Cache tools (garble, zig)
-        uses: actions/cache@v4
+        id: tools-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/go/bin/garble
@@ -49,16 +50,20 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
+          echo "tools start $(date -u +%H:%M:%S) cache-hit=${{ steps.tools-cache.outputs.cache-hit }}"
           if ! dpkg -s xz-utils libjpeg-turbo8 >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq xz-utils libjpeg-turbo8
+            echo "apt $(date -u +%H:%M:%S)"
+            sudo timeout 180 apt-get update -qq
+            sudo timeout 180 apt-get install -y -qq xz-utils libjpeg-turbo8
           fi
           if [ ! -x "$HOME/go/bin/garble" ]; then
-            go install mvdan.cc/garble@v0.18.0
+            echo "garble install $(date -u +%H:%M:%S)"
+            timeout 300 go install mvdan.cc/garble@v0.18.0
           fi
           if [ ! -x /tmp/zig-x86_64-linux-0.15.1/zig ]; then
-            curl -fsSL --connect-timeout 15 --max-time 300 \
-              --retry 3 --retry-delay 5 --retry-all-errors \
+            echo "zig download $(date -u +%H:%M:%S)"
+            curl -fsSL --connect-timeout 15 --max-time 240 \
+              --retry 2 --retry-delay 5 --retry-all-errors \
               --speed-limit 10240 --speed-time 30 \
               -o /tmp/zig.tar.xz \
               https://ziglang.org/download/0.15.1/zig-x86_64-linux-0.15.1.tar.xz
@@ -67,8 +72,28 @@ jobs:
           fi
           test -x "$HOME/go/bin/garble"
           test -x /tmp/zig-x86_64-linux-0.15.1/zig
+          echo "tools done $(date -u +%H:%M:%S)"
           echo "/tmp/zig-x86_64-linux-0.15.1" >> "$GITHUB_PATH"
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
+
+      # Save even when a later step fails, so one cold run
+      # warms the cache; only when both binaries landed.
+      - name: Tools present?
+        id: tools-present
+        if: always() && steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ -x "$HOME/go/bin/garble" ] && [ -x /tmp/zig-x86_64-linux-0.15.1/zig ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save tools cache
+        if: always() && steps.tools-present.outputs.present == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/go/bin/garble
+            /tmp/zig-x86_64-linux-0.15.1
+          key: tools-${{ runner.os }}-garble-v0.18.0-zig-0.15.1
 
       - name: Vet and test
         run: |
