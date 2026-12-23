@@ -9,6 +9,7 @@ on:
     # file changes in the same push, this build still runs.
     paths-ignore:
       - "launcher/**"
+      - "CHANGELOG.md"
   workflow_dispatch:
 
 permissions:
