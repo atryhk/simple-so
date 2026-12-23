@@ -1763,6 +1763,34 @@ func httpSemForMode(mode string, limitMB int) int {
 	return base
 }
 
+// hy2StreamCap caps concurrent QUIC streams per HY2
+// connection by memory tier. Upstream defaults to 1<<60
+// streams, so one connection could pin unbounded stream
+// state. Measured 2026-12-24 (sing-box v1.14.10 harness,
+// loopback, two passes): idle stream ~37KB heap + 3
+// goroutines + 1 fd; active ping-pong heap is scale-
+// dependent (~340KB/stream at 16, ~165KB at 256, ~73KB at
+// 1024 -- the connection window amortises). The auth
+// stream occupies one slot, hence tier+1: 128MB->129
+// (pp-full ~30MB, ~23% of tier), 256->257 (~55MB),
+// 512->513, 1G->1025, 2G+->2049 ceiling (past that a
+// single connection is a flood shape; fd/goroutines bind
+// first). Exceeding the cap queues for stream credit, it
+// does not disconnect. Eco halves; full does not double --
+// the cap already sits at the ~20% budget line. Note the
+// cap is per connection: flood cost is per connection
+// (window-bound), governed elsewhere, not by this cap.
+func hy2StreamCap(mode string, limitMB int) int {
+	base := memTierMB(limitMB) + 1
+	if base > 2049 {
+		base = 2049
+	}
+	if normalizePerfMode(mode) == "eco" {
+		return base / 2
+	}
+	return base
+}
+
 // ---------- memory budget (128MB floor) ----------
 
 // cgroupPaths parses /proc/self/cgroup content into the
@@ -2110,6 +2138,25 @@ type memBudgetInfo struct {
 	mode, source        string
 }
 
+// memNoteWithHigh appends the memory.high throttle warning
+// to whatever budget note already exists. The warning must
+// never be swallowed by an earlier note (panel-reported /
+// meminfo / fallback budget): a throttle line far below the
+// cap is exactly the case where RSS looks pinned, and hiding
+// it behind the budget-source note misdiagnoses the panel.
+func memNoteWithHigh(note string, limitMB, highMB int) string {
+	if highMB <= 0 || highMB >= limitMB/2 {
+		return note
+	}
+	warn := "系统节流线 memory.high 只有 " + strconv.Itoa(highMB) +
+		" MB，远低于上限 " + strconv.Itoa(limitMB) +
+		" MB：内存涨过节流线会被内核强力回收，RSS 会钉在节流线附近、CPU 烧在回收上，看着像被压住；这是面板/宿主设置，不是本进程的预算。"
+	if note == "" {
+		return warn
+	}
+	return note + " " + warn
+}
+
 // applyMemoryBudget sets the Go memory limit from the real
 // allocation, probing in order: owner-set manual cap
 // (console/env), cgroup hard/soft cap, panel-reported
@@ -2152,11 +2199,7 @@ func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 		mode = "auto"
 	}
 	highMB := cgroupHighMB()
-	if highMB > 0 && highMB < limit/2 && note == "" {
-		note = "系统节流线 memory.high 只有 " + strconv.Itoa(highMB) +
-			" MB，远低于上限 " + strconv.Itoa(limit) +
-			" MB：内存涨过节流线会被内核强力回收，RSS 会钉在节流线附近、CPU 烧在回收上，看着像被压住；这是面板/宿主设置，不是本进程的预算。"
-	}
+	note = memNoteWithHigh(note, limit, highMB)
 	softMB, gcPercent := memBudgetForMode(limit, mode)
 	debug.SetMemoryLimit(int64(softMB) << 20)
 	debug.SetGCPercent(gcPercent)

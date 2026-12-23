@@ -2291,6 +2291,12 @@ func TestJitteredSpreads(t *testing.T) {
 // front door into the injected inbound (no loopback socket) and
 // fetches a local HTTP target through it.
 func TestRealityInjectEndToEnd(t *testing.T) {
+	if os.Getenv("SIMPLE_SKIP_E2E") == "1" {
+		// CI skips this e2e via -skip; the env gate is the
+		// local equivalent. It needs real egress to the
+		// borrowed dest and a live box.
+		t.Skip("SIMPLE_SKIP_E2E=1")
+	}
 	// The reality handshake dials the borrowed dest directly;
 	// sandboxes with proxy-only egress cannot complete it in
 	// either the old loopback or the injected form.
@@ -2314,7 +2320,7 @@ func TestRealityInjectEndToEnd(t *testing.T) {
 	e.cfgRaw = e.buildBoxConfig()
 	if err := e.startBox(); err != nil {
 		if strings.Contains(err.Error(), "with_utls") {
-			t.Skip("reality needs with_utls build tag (CI test leg); run with -tags 'with_utls with_quic' for e2e")
+			t.Skip("reality needs with_utls build tag; run with -tags 'with_utls with_quic' for e2e")
 		}
 		t.Fatal(err)
 	}
@@ -4241,11 +4247,11 @@ func TestBoxConfigMasqueradeAndRealityWindow(t *testing.T) {
 	if realityCfg["max_time_difference"] != "5m" {
 		t.Fatalf("reality time window: %v", realityCfg)
 	}
-	// Config must still parse through the real sing-box
+	// Config must construct through the real sing-box
 	// option layer (masquerade string form + duration).
-	// CI vet/test runs without build tags: there prepareBox
-	// stops at the missing-uTLS gate, which still proves the
-	// config parsed (unknown fields fail earlier, as config:).
+	// CI runs with the shipped tags, so there this is a
+	// true construction assertion; a local untagged run
+	// stops at the missing-uTLS gate and is tolerated.
 	if _, err := prepareBox(raw); err != nil &&
 		!strings.Contains(err.Error(), "with_utls") {
 		t.Fatalf("prepareBox rejects new config: %v", err)
@@ -4890,5 +4896,129 @@ func TestAudit1975BigTierScaling(t *testing.T) {
 		if !strings.Contains(page, want) {
 			t.Fatalf("console page missing %q", want)
 		}
+	}
+}
+
+// 2026121976 audit batch (姝宝): masquerade dead headers,
+// memory.high note swallow. HY2 stream cap test joins here
+// once the tier numbers are measured.
+func TestAudit1976MasqueradeHeadersLive(t *testing.T) {
+	e := testEngine()
+	fillValidIdentity(t, e.st)
+	raw := e.buildBoxConfig()
+	var cfg struct {
+		Inbounds []map[string]any `json:"inbounds"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range cfg.Inbounds {
+		if in["tag"] != "hy2" {
+			continue
+		}
+		masq, ok := in["masquerade"].(map[string]any)
+		if !ok {
+			t.Fatalf("hy2 masquerade missing: %v", in)
+		}
+		// Measured live 2026-12-24: despite upstream
+		// WriteHeader-before-Add, the http3 writer buffers
+		// the status line, so these headers reach the wire
+		// and match the TCP 404 face. Pin them present.
+		hdrs, ok := masq["headers"].(map[string]any)
+		if !ok || len(hdrs) != 3 {
+			t.Fatalf("masquerade headers missing: %v", masq)
+		}
+		for _, k := range []string{"Cache-Control", "Content-Type", "X-Content-Type-Options"} {
+			if _, ok := hdrs[k]; !ok {
+				t.Fatalf("masquerade header %s missing: %v", k, hdrs)
+			}
+		}
+		if masq["type"] != "string" || masq["status_code"] != float64(404) {
+			t.Fatalf("masquerade not static 404: %v", masq)
+		}
+	}
+}
+
+func TestAudit1976MemNoteWithHighNotSwallowed(t *testing.T) {
+	base := "内存上限未从系统读到，已按面板上报的 3222 MB 做预算。"
+	got := memNoteWithHigh(base, 3222, 100)
+	if !strings.Contains(got, base) || !strings.Contains(got, "memory.high 只有 100") {
+		t.Fatalf("high warning swallowed by base note: %q", got)
+	}
+	if got := memNoteWithHigh("", 3222, 100); !strings.Contains(got, "memory.high 只有 100") {
+		t.Fatalf("high warning missing alone: %q", got)
+	}
+	// No warning when the throttle line is absent or sane.
+	if got := memNoteWithHigh(base, 3222, 0); got != base {
+		t.Fatalf("note changed with no high: %q", got)
+	}
+	if got := memNoteWithHigh(base, 3222, 3000); got != base {
+		t.Fatalf("note changed with sane high: %q", got)
+	}
+}
+
+func TestAudit1976TCP404HeaderFaceAligned(t *testing.T) {
+	e := testEngine()
+	rec := httptest.NewRecorder()
+	e.write404(rec, false)
+	res := rec.Result()
+	for k, want := range map[string]string{
+		"Cache-Control":          "no-store",
+		"Content-Type":           "text/html; charset=utf-8",
+		"X-Content-Type-Options": "nosniff",
+	} {
+		if got := res.Header.Get(k); got != want {
+			t.Fatalf("write404 %s = %q, want %q", k, got, want)
+		}
+	}
+	if res.Header.Get("Content-Length") == "" {
+		t.Fatal("write404 missing Content-Length")
+	}
+	// Raw-400 face carries the same header set (plus
+	// Connection: close, which the handler form leaves to
+	// the server): no extra/missing face headers.
+	raw := e.badRequestResponse()
+	for _, want := range []string{
+		"Cache-Control: no-store\r\n",
+		"Content-Type: text/html; charset=utf-8\r\n",
+		"X-Content-Type-Options: nosniff\r\n",
+		"Content-Length: ",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("badRequestResponse missing %q", want)
+		}
+	}
+}
+
+func TestAudit1976HY2StreamCapByTier(t *testing.T) {
+	for _, tc := range []struct {
+		mode  string
+		limit int
+		want  int
+	}{
+		{"auto", 0, 129}, {"auto", 128, 129}, {"auto", 256, 257},
+		{"auto", 512, 513}, {"auto", 1024, 1025}, {"auto", 2048, 2049},
+		{"auto", 3222, 2049}, {"auto", 65536, 2049},
+		{"eco", 128, 64}, {"full", 128, 129}, {"eco", 2048, 1024}, {"full", 3222, 2049},
+	} {
+		if got := hy2StreamCap(tc.mode, tc.limit); got != tc.want {
+			t.Fatalf("hy2StreamCap(%q,%d) = %d, want %d", tc.mode, tc.limit, got, tc.want)
+		}
+	}
+	// Wired into the HY2 inbound config at both ends of the
+	// ladder, and the config still prepares.
+	te := testEngine()
+	fillValidIdentity(t, te.st)
+	if cfg := string(te.buildBoxConfig()); !strings.Contains(cfg, `"max_concurrent_streams":129`) {
+		t.Fatalf("small-tier stream cap missing: %s", cfg)
+	}
+	te.memLimitMB = 3222
+	cfg := string(te.buildBoxConfig())
+	if !strings.Contains(cfg, `"max_concurrent_streams":2049`) {
+		t.Fatalf("big-tier stream cap missing: %s", cfg)
+	}
+	if _, err := prepareBox(te.buildBoxConfig()); err != nil &&
+		!strings.Contains(err.Error(), "with_utls") {
+		t.Fatalf("prepareBox rejects stream cap config: %v", err)
 	}
 }

@@ -106,7 +106,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121975"
+var buildVersion = "2026121976"
 
 // ---------- state ----------
 
@@ -2993,6 +2993,13 @@ func (e *engine) buildBoxConfig() []byte {
 	// proxy to the origin mux -- it carries subscription,
 	// console and WS routes, and its /healthz trusts loopback
 	// callers, which a masquerade proxy would forge.
+	// Headers match the TCP plain-404 face. Upstream's
+	// handler calls WriteHeader before adding them, but
+	// the http3 writer buffers the status line until Write,
+	// so they do reach the wire -- measured 2026-12-24 with
+	// unauthenticated HTTP/3 probes (all three headers plus
+	// Content-Length and Date, no Server). Do not remove
+	// them as "dead": that would strip the h3 face.
 	hy2["masquerade"] = map[string]any{
 		"type":        "string",
 		"status_code": 404,
@@ -3013,6 +3020,10 @@ func (e *engine) buildBoxConfig() []byte {
 		hy2["stream_receive_window"] = 16 << 20
 		hy2["connection_receive_window"] = 40 << 20
 	}
+	// Per-connection stream cap by memory tier (upstream
+	// default is effectively unbounded); see hy2StreamCap
+	// for the measured per-stream cost behind the numbers.
+	hy2["max_concurrent_streams"] = hy2StreamCap(eff.PerfMode, e.memLimit())
 	if eff.HY2Obfs != "" {
 		hy2["obfs"] = map[string]any{"type": "salamander", "password": eff.HY2Obfs}
 	}
@@ -3394,6 +3405,9 @@ func (e *engine) write404(w http.ResponseWriter, door bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Length", strconv.Itoa(len(page)))
+	// Same header set as the raw-400 face (badRequestResponse):
+	// one site face for unknown path and malformed probe alike.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusNotFound)
 	_, _ = io.WriteString(w, page)
 }
