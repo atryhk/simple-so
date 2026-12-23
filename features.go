@@ -712,9 +712,9 @@ func parseArgoAuth(v string) (argoCred, bool, bool) {
 	// the normal invalid-value fallthrough instead of writing
 	// a credentials file the connector rejects opaquely (or
 	// silently trimming into a different secret than pasted).
-	if cred.AccountTag != strings.TrimSpace(cred.AccountTag) ||
-		cred.TunnelSecret != strings.TrimSpace(cred.TunnelSecret) ||
-		cred.TunnelID != strings.TrimSpace(cred.TunnelID) {
+	if strings.ContainsAny(cred.AccountTag, " \t\r\n") ||
+		strings.ContainsAny(cred.TunnelSecret, " \t\r\n") ||
+		strings.ContainsAny(cred.TunnelID, " \t\r\n") {
 		return argoCred{}, true, false
 	}
 	return cred, true, true
@@ -1433,14 +1433,14 @@ func (e *engine) halfPairNote() string {
 	domain := cleanHostCandidate(e.cfg("argo_domain"))
 	auth := e.cfg("argo_auth")
 	switch {
-	case domain != "" && auth == "":
-		return "固定隧道只填了域名、缺密钥，已降级为临时隧道；补上密钥才走固定。"
-	case domain == "" && auth != "":
-		return "固定隧道只填了密钥、缺域名，已降级为临时隧道；补上域名才走固定。"
 	case domain == "trycloudflare.com":
 		return "固定隧道域名填的是 trycloudflare.com 本身（没有子域名），那不是固定域名，已按临时隧道运行；填自己的固定域名才走固定。"
 	case domain != "" && strings.HasSuffix(domain, ".trycloudflare.com"):
 		return "固定隧道域名是临时域名形态（*.trycloudflare.com 是临时隧道发的，不是固定域名），已按临时隧道运行；填自己的固定域名才走固定。"
+	case domain != "" && auth == "":
+		return "固定隧道只填了域名、缺密钥，已降级为临时隧道；补上密钥才走固定。"
+	case domain == "" && auth != "":
+		return "固定隧道只填了密钥、缺域名，已降级为临时隧道；补上域名才走固定。"
 	}
 	return ""
 }
@@ -1454,21 +1454,45 @@ func (e *engine) halfPairNote() string {
 // breaks confusingly when one layer is later cleared.
 func configConflictNotes(saved, launcher settings) []string {
 	var notes []string
+	// Panel-generic fallbacks are not owner intent for this
+	// key: a panel that auto-sets PUBLIC_HOST/NAME alongside
+	// the owner's real alias is not a conflict.
+	panelGeneric := map[string]bool{"PUBLIC_HOST": true, "NAME": true}
 	for key, names := range envAliases {
 		if len(names) < 2 {
 			continue
 		}
+		// Env aliases only matter when the env layer actually
+		// wins: a saved/launcher value masks every alias, so
+		// naming a "current" alias then would be false and
+		// could talk the owner into deleting the live one.
+		if _, src := cfgSource(saved, launcher, key); src != "env" {
+			continue
+		}
 		var filled []string
 		seen := map[string]bool{}
+		winner := ""
 		for _, name := range names {
-			if v := strings.TrimSpace(envGet(name)); v != "" {
-				filled = append(filled, name)
-				seen[v] = true
+			if panelGeneric[name] {
+				continue
+			}
+			v := strings.TrimSpace(envGet(name))
+			if v == "" {
+				continue
+			}
+			filled = append(filled, name)
+			norm := strings.ToLower(v)
+			norm = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(norm, "https://"), "http://"), "/")
+			seen[norm] = true
+			// The winner is the first VALID alias (invalid
+			// values fall through), not merely the first filled.
+			if winner == "" && cfgValidValue(key, v) {
+				winner = name
 			}
 		}
-		if len(filled) >= 2 && len(seen) >= 2 {
+		if len(filled) >= 2 && len(seen) >= 2 && winner != "" {
 			notes = append(notes, "配置冲突：环境变量 "+strings.Join(filled, "、")+
-				" 都填了且不一样（"+key+"），当前按顺序用 "+filled[0]+
+				" 都填了且不一样（"+key+"），当前用 "+winner+
 				"，其余不生效；删掉不用的那个免得改错地方。")
 		}
 	}
@@ -1476,6 +1500,14 @@ func configConflictNotes(saved, launcher settings) []string {
 		{"argo_domain", "argo_auth", "固定隧道域名/密钥"},
 		{"bot_token", "chat_id", "TG 机器人/接收"},
 	} {
+		// A tombstone-cleared half disables the pair outright;
+		// there is no assembled pair to warn about.
+		if pair.a == "argo_domain" && saved.ArgoAuthCleared && saved.ArgoAuth == "" {
+			continue
+		}
+		if pair.a == "bot_token" && saved.TGCleared && saved.BotToken == "" && saved.ChatID == "" {
+			continue
+		}
 		av, asrc := cfgSource(saved, launcher, pair.a)
 		bv, bsrc := cfgSource(saved, launcher, pair.b)
 		if av != "" && bv != "" && asrc != "" && bsrc != "" && asrc != bsrc {
@@ -4152,10 +4184,33 @@ func (e *engine) runClaimedCronJob(j cronJob, manual bool) {
 // <hex>", browser download), so housekeeping never deletes a
 // user file that merely contains ".tmp-".
 func ownTempName(name string) bool {
-	if name == ".tmp-browser-dl.zip" ||
-		strings.HasPrefix(name, ".tmp-browser-dl-") &&
-			strings.HasSuffix(name, ".zip") {
+	if name == ".tmp-browser-dl.zip" {
 		return true
+	}
+	// Browser download zips are exactly
+	// .tmp-browser-dl-<pid>-<12 hex>.zip; a user file that
+	// merely shares the prefix is not housekeeping's.
+	if strings.HasPrefix(name, ".tmp-browser-dl-") && strings.HasSuffix(name, ".zip") {
+		mid := name[len(".tmp-browser-dl-") : len(name)-len(".zip")]
+		pid, hex, ok := strings.Cut(mid, "-")
+		if ok && pid != "" && len(hex) == 12 {
+			digits := true
+			for _, c := range pid {
+				if c < '0' || c > '9' {
+					digits = false
+				}
+			}
+			hexOK := true
+			for _, c := range hex {
+				if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+					hexOK = false
+				}
+			}
+			if digits && hexOK {
+				return true
+			}
+		}
+		return false
 	}
 	isHex := func(s string) bool {
 		if s == "" {
@@ -4182,6 +4237,34 @@ func ownTempName(name string) bool {
 			}
 		}
 		return isHex(hex)
+	}
+	return false
+}
+
+// ownBrowserTempDir matches only the browser install temp
+// trees this service creates at the root: MkdirTemp's
+// .tmp-browser-new-<digits>, swapDirAtomic's trash
+// .tmp-browser-old-<12 hex>, and the pre-1973 fixed name.
+// A user directory like .tmp-browser-backup is never ours.
+func ownBrowserTempDir(name string) bool {
+	if name == ".tmp-browser-new" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(name, ".tmp-browser-new-"); ok && rest != "" {
+		for _, c := range rest {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	if rest, ok := strings.CutPrefix(name, ".tmp-browser-old-"); ok && len(rest) == 12 {
+		for _, c := range rest {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -4216,7 +4299,7 @@ func cleanupOldFiles(dir string, now time.Time) int {
 				// .log/.bad-* contents are not housekeeping's.
 				return filepath.SkipDir
 			}
-			if strings.HasPrefix(name, ".tmp-browser-") && !browserBusy {
+			if ownBrowserTempDir(name) && filepath.Dir(path) == dir && !browserBusy {
 				if info, err := en.Info(); err == nil && now.Sub(info.ModTime()) > time.Hour {
 					if os.RemoveAll(path) == nil {
 						removed++
@@ -4246,7 +4329,7 @@ func cleanupOldFiles(dir string, now time.Time) int {
 			// The browser zip gets a longer leash and is never
 			// touched while a download is running.
 			limit := time.Hour
-			if strings.HasPrefix(name, ".tmp-browser-dl-") {
+			if name == ".tmp-browser-dl.zip" || strings.HasPrefix(name, ".tmp-browser-dl-") {
 				if browserBusy {
 					return nil
 				}
@@ -8293,7 +8376,7 @@ func (e *engine) consolePage() string {
 <div class="hint">Argo 节点入口，可填域名、IP 或域名:端口；端口任意 1-65535，不填端口默认 443。多条入口用逗号分隔（最多 8 条），每条生成一组 Argo 节点。</div>
 <label>订阅路径</label><input id="sub_path" placeholder="没填用默认">
 <div class="row" style="margin-top:10px"><span>重启隧道</span><button style="padding:7px 14px" onclick="act('refresh')">重启（会断连重连）</button></div>
-<div class="hint">重启会先断开当前隧道再重新注册：固定隧道域名不变、但连接会中断片刻；临时隧道重连后域名可能换新，节点要重新复制。没事别点。</div>
+<div class="hint">手动刷新只对临时隧道有效：会先断开再重新注册，域名可能换新，节点要重新复制。固定隧道断线会自动重连，手动刷新无效。没事别点。</div>
 <div class="row"><span>强制重启服务器</span><button id="restartBtn" style="padding:7px 14px" onclick="forceRestart(this)">强制重启</button></div>
 <div class="hint">整个进程退出由面板重新拉起，会顺带拉最新版；点一次变确认、5 秒内再点一次才执行。</div>
 <div class="row"><span>TG 通知</span><select id="tg_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
@@ -8610,7 +8693,7 @@ func (e *engine) consoleState() map[string]any {
 	dataAlarm, dataFails := e.tunnelDataAlarm, e.tunnelDataFails
 	e.mu.Unlock()
 	if dataAlarm {
-		warnings = append(warnings, fmt.Sprintf("固定隧道数据面连续 %d 轮不通，Argo 三节点已下线；未降级临时隧道（固定域名是身份，不擅自换）。检查固定域名解析/源站端口/隧道协议；手动刷新对固定隧道无效，改配置保存或强制重启服务器可重连。", dataFails))
+		warnings = append(warnings, fmt.Sprintf("固定隧道数据面连续 %d 轮不通，Argo 三节点已下线；未降级临时隧道（固定域名是身份，不擅自换）。检查固定域名解析/源站端口/隧道协议；手动刷新对固定隧道无效，真改动一个隧道配置保存（原样保存不重连）或强制重启服务器可重连。", dataFails))
 	}
 	if fixedDegraded {
 		warnings = append(warnings, "固定隧道上次未注册成功，已降级为临时隧道；改固定域名/密钥/协议后保存会自动重试固定。")

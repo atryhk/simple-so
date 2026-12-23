@@ -106,7 +106,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121973"
+var buildVersion = "2026121974"
 
 // ---------- state ----------
 
@@ -1530,7 +1530,7 @@ func loadState(sni string) (*state, error) {
 			// the whole REALITY pair over a damaged pbk field.
 			st.PublicKey = pub
 			changed = true
-			noteRepair("REALITY public key was missing/invalid and has been re-derived from the private key (published pbk unchanged)")
+			noteRepair("REALITY public key was missing/invalid and has been re-derived from the private key (pbk now matches the surviving private key)")
 		} else {
 			priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 			if err != nil {
@@ -3076,7 +3076,7 @@ func (e *engine) buildBoxConfig() []byte {
 }
 
 // prepareBox parses and constructs a box without starting it.
-// Verified against sing-box v1.14.4 source: box.New builds the
+// Verified against sing-box v1.14.10 source: box.New builds the
 // managers/inbounds and validates TLS/config, but listeners
 // only bind in Start (inbound Start stage). So a rebuild can
 // construct the replacement first and keep the old box serving
@@ -7599,6 +7599,9 @@ func (e *engine) publishNodes() {
 	}
 	e.publishMu.Lock()
 	defer e.publishMu.Unlock()
+	if e.stopping() {
+		return // quit closed while queued on publishMu
+	}
 	// Fingerprint re-check: rendering, the notes write (fsync)
 	// and the TG hand-off are not instantaneous, and state can
 	// move underneath (registration, console save, country
@@ -7635,6 +7638,9 @@ func (e *engine) publishNodes() {
 				bundle = fresh
 				continue
 			}
+		}
+		if e.stopping() {
+			return
 		}
 		path := e.notesPath()
 		contentHash := sha256.Sum256([]byte(b.String()))
@@ -7684,6 +7690,9 @@ func (e *engine) publishNodes() {
 			logf("site: ready")
 		} else if !ready {
 			e.readyLogged = false
+		}
+		if e.stopping() {
+			return
 		}
 		e.tgNotifyBundle(false, bundle)
 		return
@@ -7760,7 +7769,8 @@ func engineStop() {
 	// quiesce so a Stop->Start cannot run two tunnel
 	// supervisors over the shared upstream globals.
 	done := make(chan struct{})
-	go func() { g.wg.Wait(); close(done) }()
+	stopping := g
+	go func() { stopping.wg.Wait(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(15 * time.Second):

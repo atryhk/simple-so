@@ -4705,3 +4705,90 @@ func TestEmptyNodeSetRefusedPublish(t *testing.T) {
 		t.Fatal("empty snapshot claims ready")
 	}
 }
+
+func TestAudit1974Features(t *testing.T) {
+	// F1: cleanup temp shapes are exact; user lookalikes survive.
+	for _, name := range []string{".tmp-browser-dl-keep.zip", ".tmp-browser-dl-123-xyz.zip", ".tmp-browser-backup"} {
+		if ownTempName(name) && strings.HasSuffix(name, ".zip") {
+			t.Fatalf("ownTempName claimed user file %s", name)
+		}
+	}
+	if !ownTempName(".tmp-browser-dl-123-0123456789ab.zip") {
+		t.Fatal("real browser zip temp not recognized")
+	}
+	if ownBrowserTempDir(".tmp-browser-backup") || ownBrowserTempDir(".tmp-browser-new-abc") {
+		t.Fatal("ownBrowserTempDir claimed user dir")
+	}
+	if !ownBrowserTempDir(".tmp-browser-new-123456") || !ownBrowserTempDir(".tmp-browser-old-0123456789ab") {
+		t.Fatal("real browser temp dir not recognized")
+	}
+	dir := t.TempDir()
+	keep := filepath.Join(dir, ".tmp-browser-backup")
+	if err := os.MkdirAll(keep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keep, "keep.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-3 * time.Hour)
+	_ = os.Chtimes(keep, old, old)
+	cleanupOldFiles(dir, time.Now())
+	if _, err := os.Stat(filepath.Join(keep, "keep.txt")); err != nil {
+		t.Fatalf("cleanup deleted user dir: %v", err)
+	}
+	// F3: internal whitespace in JSON credential fields rejected.
+	for _, v := range []string{
+		`{"AccountTag":"ta g","TunnelSecret":"sec","TunnelID":"00000000-0000-4000-8000-000000000001"}`,
+		"{\"AccountTag\":\"tag\",\"TunnelSecret\":\"se\\nc\",\"TunnelID\":\"00000000-0000-4000-8000-000000000001\"}",
+	} {
+		if _, isJSON, ok := parseArgoAuth(v); !isJSON || ok {
+			t.Fatalf("internal-whitespace credential accepted: %q", v)
+		}
+	}
+	// F2: saved layer masks env aliases -- no false "current" claim.
+	t.Setenv("ARGO_DOMAIN", "a.example.com")
+	t.Setenv("TUNNEL_DOMAIN", "b.example.com")
+	notes := configConflictNotes(settings{ArgoDomain: "saved.example.com"}, settings{})
+	if joined := strings.Join(notes, "\n"); strings.Contains(joined, "配置冲突") {
+		t.Fatalf("masked env aliases still conflict-warned: %q", joined)
+	}
+	// First alias invalid, second valid: winner is the second.
+	t.Setenv("ARGO_DOMAIN", "nodot")
+	notes = configConflictNotes(settings{}, settings{})
+	if joined := strings.Join(notes, "\n"); !strings.Contains(joined, "当前用 TUNNEL_DOMAIN") {
+		t.Fatalf("winner not first valid alias: %q", joined)
+	}
+	// Same value after cleaning is not a conflict.
+	t.Setenv("ARGO_DOMAIN", "https://b.example.com/")
+	notes = configConflictNotes(settings{}, settings{})
+	if joined := strings.Join(notes, "\n"); strings.Contains(joined, "配置冲突") {
+		t.Fatalf("cleaned-equal aliases conflict-warned: %q", joined)
+	}
+}
+
+func TestAudit1974PublishInFlightAfterStop(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	e := &engine{
+		quit: make(chan struct{}), coreHealthy: true,
+		nodeHost: "203.0.113.9", publishPort: 8443,
+		st: &state{UUID: "00000000-0000-4000-8000-000000000001", VariantSalt: "0123456789abcdef"},
+	}
+	e.publishMu.Lock()
+	done := make(chan struct{})
+	go func() { e.publishNodes(); close(done) }()
+	// Let publish queue on publishMu, then stop begins.
+	time.Sleep(50 * time.Millisecond)
+	close(e.quit)
+	e.publishMu.Unlock()
+	<-done
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, en := range entries {
+		if strings.HasSuffix(en.Name(), ".dat") {
+			t.Fatalf("stopping engine wrote notes file %s", en.Name())
+		}
+	}
+}
