@@ -106,7 +106,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121974"
+var buildVersion = "2026121975"
 
 // ---------- state ----------
 
@@ -1741,6 +1741,7 @@ type engine struct {
 	memLimitMB       int
 	memSoftMB        int
 	memGC            int
+	memHighMB        int // cgroup memory.high throttle line, 0 = none
 	memMode          string
 	memSource        string
 	memNote          string // console-only note when the memory limit could not be read
@@ -3001,6 +3002,16 @@ func (e *engine) buildBoxConfig() []byte {
 			"X-Content-Type-Options": {"nosniff"},
 		},
 		"content": e.notFoundPage(false),
+	}
+	// QUIC receive windows: upstream fixed 8MiB/stream +
+	// 20MiB/conn caps single-stream upload at window/RTT
+	// (200ms -> ~336Mbps) regardless of panel size. On
+	// >=1G tiers double both (upload direction; download
+	// is the client's window). Small tiers keep upstream
+	// defaults: in-flight bytes are memory.
+	if e.memLimit() >= 1024 {
+		hy2["stream_receive_window"] = 16 << 20
+		hy2["connection_receive_window"] = 40 << 20
 	}
 	if eff.HY2Obfs != "" {
 		hy2["obfs"] = map[string]any{"type": "salamander", "password": eff.HY2Obfs}
@@ -4588,9 +4599,19 @@ func (e *engine) acquireConnKey(key string) bool {
 	// easily exceed double digits; MAX_CONN_PER_IP overrides.
 	// Still capped at half the total below, so small tiers
 	// keep their old bound.
+	// Per-source ceiling scales with the memory tier too:
+	// a fixed 256 on a 3.2GB panel (maxConn 8192) refused
+	// the 257th connection from one NAT/household while
+	// the total budget sat nearly empty.
 	perCeil := 256
-	if e.perfMode() == "full" {
+	switch ml := e.memLimit(); {
+	case ml >= 2048:
+		perCeil = 1024
+	case ml >= 1024:
 		perCeil = 512
+	}
+	if e.perfMode() == "full" {
+		perCeil *= 2
 	}
 	perOverride := envInt("MAX_CONN_PER_IP", 0)
 	// Registered before the lock so it runs after unlock:

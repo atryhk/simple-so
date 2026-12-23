@@ -3230,10 +3230,12 @@ func TestPerfModes(t *testing.T) {
 		{1024, "balanced", 976, 100},
 		{1024, "auto", 992, 150},
 		{1024, "full", 1000, 200},
-		{2048, "auto", 2016, 150},
-		{2048, "full", 2024, 200},
-		{4096, "auto", 4064, 150},
-		{4096, "full", 4072, 200},
+		{2048, "auto", 2016, 400},
+		{2048, "full", 2024, 600},
+		{4096, "auto", 4064, 400},
+		{3222, "auto", 3190, 400},
+		{3222, "balanced", 3174, 200},
+		{4096, "full", 4072, 600},
 	} {
 		soft, gc := memBudgetForMode(tc.limit, tc.mode)
 		if soft != tc.soft || gc != tc.gc {
@@ -4789,6 +4791,104 @@ func TestAudit1974PublishInFlightAfterStop(t *testing.T) {
 	for _, en := range entries {
 		if strings.HasSuffix(en.Name(), ".dat") {
 			t.Fatalf("stopping engine wrote notes file %s", en.Name())
+		}
+	}
+}
+
+// 2026121975: big-memory tier must actually scale. GCPercent
+// is relative to live heap, so GC150 pinned the heap goal
+// near ~90MB on a 3222MB panel (RSS ~94, small-panel GC
+// frequency under load); per-source conn ceiling was fixed
+// 256 while maxConn scaled to 8192; HY2 QUIC windows were
+// upstream-fixed at every tier; cgroup memory.high far below
+// the cap was invisible in the console.
+func TestAudit1975BigTierScaling(t *testing.T) {
+	if soft, gc := memBudgetForMode(3222, "auto"); soft != 3190 || gc != 400 {
+		t.Fatalf("3222 auto = %d/gc%d, want 3190/gc400", soft, gc)
+	}
+	// Small tiers unchanged (128MB survival form intact).
+	if soft, gc := memBudgetForMode(128, "auto"); soft != 110 || gc != 100 {
+		t.Fatalf("128 auto = %d/gc%d, want 110/gc100", soft, gc)
+	}
+	if soft, gc := memBudgetForMode(1024, "auto"); soft != 992 || gc != 150 {
+		t.Fatalf("1024 auto = %d/gc%d, want 992/gc150", soft, gc)
+	}
+	// Per-source ceiling scales: 300 conns from one source
+	// refused at 128MB tier, admitted at 3222MB tier.
+	for _, tc := range []struct {
+		limit int
+		want  bool
+	}{{128, false}, {3222, true}} {
+		e := &engine{memLimitMB: tc.limit, connGov: newConnGovernor(),
+			saved: settings{TunnelProbe: func() *bool { f := false; return &f }()}}
+		ok := true
+		for i := 0; i < 300; i++ {
+			if !e.acquireConnKey("peer:203.0.113.9") {
+				ok = false
+				break
+			}
+		}
+		if ok != tc.want {
+			t.Fatalf("per-source 300 conns at limit %d admitted=%v, want %v",
+				tc.limit, ok, tc.want)
+		}
+	}
+	// HY2 windows only on >=1G tiers, config still prepares.
+	te := testEngine()
+	if cfg := string(te.buildBoxConfig()); strings.Contains(cfg, "stream_receive_window") {
+		t.Fatalf("small tier must keep upstream HY2 windows: %s", cfg)
+	}
+	te.memLimitMB = 3222
+	cfg := string(te.buildBoxConfig())
+	if !strings.Contains(cfg, `"stream_receive_window":16777216`) ||
+		!strings.Contains(cfg, `"connection_receive_window":41943040`) {
+		t.Fatalf("big tier HY2 windows missing: %s", cfg)
+	}
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	te.st.PrivateKey = base64.RawURLEncoding.EncodeToString(priv.Bytes())
+	te.st.PublicKey = base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
+	cert, key, err := selfSigned("www.iij.ad.jp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	te.st.CertPEM, te.st.KeyPEM = cert, key
+	if _, err := prepareBox(te.buildBoxConfig()); err != nil &&
+		!strings.Contains(err.Error(), "with_utls") {
+		t.Fatalf("prepareBox rejects HY2 window config: %v", err)
+	}
+	// memory.high reader: hard 3222 + high 100 surfaces 100,
+	// budget limit stays 3222 (visibility, not shrink).
+	root := t.TempDir()
+	mk := func(rel, content string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("docker/panel/memory.max", "3378511872") // ~3222MB
+	mk("docker/panel/memory.high", "104857600") // 100MB
+	proc := "0::/docker/panel\n"
+	if got := cgroupHighMBAt(proc, root); got != 100 {
+		t.Fatalf("cgroupHighMBAt = %d, want 100", got)
+	}
+	if got := cgroupLimitMBAt(proc, root); got != 3222 {
+		t.Fatalf("cgroupLimitMBAt = %d, want 3222 (high must not shrink)", got)
+	}
+	mk("docker/panel/memory.high", "max")
+	if got := cgroupHighMBAt(proc, root); got != 0 {
+		t.Fatalf("cgroupHighMBAt max = %d, want 0", got)
+	}
+	// Console labels the RSS scope.
+	page := te.consolePage()
+	for _, want := range []string{"主进程 RSS / 上限 MB", "系统节流线", "不含浏览器等子进程"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("console page missing %q", want)
 		}
 	}
 }

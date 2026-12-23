@@ -1590,6 +1590,7 @@ func (e *engine) refreshMemBudget() {
 	b, note := applyMemoryBudget(e.perfMode(), e.manualMemLimitMB())
 	e.memMu.Lock()
 	e.memLimitMB, e.memSoftMB, e.memGC = b.limitMB, b.softMB, b.gc
+	e.memHighMB = b.highMB
 	e.memMode, e.memSource, e.memNote = b.mode, b.source, note
 	e.memMu.Unlock()
 	e.refreshHTTPBudget()
@@ -1704,6 +1705,12 @@ func (e *engine) memSnapshot() (limit, soft, gc int, mode, source, note string) 
 	e.memMu.RLock()
 	defer e.memMu.RUnlock()
 	return e.memLimitMB, e.memSoftMB, e.memGC, e.memMode, e.memSource, e.memNote
+}
+
+func (e *engine) memHighSnapshot() int {
+	e.memMu.RLock()
+	defer e.memMu.RUnlock()
+	return e.memHighMB
 }
 
 func (e *engine) maxConn() int {
@@ -1877,6 +1884,45 @@ func cgroupLimitMB() int {
 	return cgroupLimitMBAt(string(raw), "/sys/fs/cgroup")
 }
 
+// cgroupHighMBAt reads the cgroup throttle line (v2
+// memory.high, v1 memory.soft_limit_in_bytes), minimum
+// along the ancestor chain, 0 = none/unreadable. The hard
+// cap stays the budget limit (a high below max must not
+// silently shrink the tier), but a high far below the cap
+// is where the kernel starts heavy reclaim: RSS pins near
+// it and CPU burns in reclaim while the console showed
+// only the cap. Surface it instead of guessing.
+func cgroupHighMBAt(procCgroup, sysRoot string) int {
+	paths := cgroupPaths(procCgroup)
+	best := int64(0)
+	consider := func(n int64, ok bool) {
+		if ok && (best == 0 || n < best) {
+			best = n
+		}
+	}
+	if dir, ok := paths[""]; ok {
+		for _, anc := range cgroupAncestors(sysRoot, dir) {
+			consider(readCgroupInt(anc + "/memory.high"))
+		}
+	}
+	if dir, ok := paths["memory"]; ok {
+		for _, anc := range cgroupAncestors(sysRoot+"/memory", dir) {
+			consider(readCgroupInt(anc + "/memory.soft_limit_in_bytes"))
+		}
+	}
+	consider(readCgroupInt(sysRoot + "/memory.high"))
+	consider(readCgroupInt(sysRoot + "/memory/memory.soft_limit_in_bytes"))
+	if best == 0 {
+		return 0
+	}
+	return int(best >> 20)
+}
+
+func cgroupHighMB() int {
+	raw, _ := os.ReadFile("/proc/self/cgroup")
+	return cgroupHighMBAt(string(raw), "/sys/fs/cgroup")
+}
+
 // cpuQuotaAt mirrors cgroupLimitMBAt for CPU quota (v2 cpu.max
 // "quota period", v1 cfs quota/period), minimum along the
 // ancestor chain. 0 = unlimited or unreadable.
@@ -1979,12 +2025,16 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 		softMB, gcPercent = limitMB*3/4, 50
 	case "balanced":
 		softMB, gcPercent = limitMB-clampHeadroom(limitMB/6, 18, 48), 75
-		if limitMB >= 1024 {
+		if limitMB >= 2048 {
+			gcPercent = 200
+		} else if limitMB >= 1024 {
 			gcPercent = 100
 		}
 	case "full":
 		softMB, gcPercent = limitMB-clampHeadroom(limitMB/12, 12, 24), 150
-		if limitMB >= 1024 {
+		if limitMB >= 2048 {
+			gcPercent = 600
+		} else if limitMB >= 1024 {
 			gcPercent = 200
 		}
 	default: // auto
@@ -1993,7 +2043,17 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 		if limitMB < 128 {
 			gcPercent = 50
 		}
-		if limitMB >= 1024 {
+		// GCPercent is relative to the live heap (~35MB
+		// idle), not to the cap: GC150 pins the heap goal
+		// near ~90MB even on a 3.2GB panel, so RSS sat at
+		// ~94MB and GC frequency stayed small-panel grade
+		// under multithread load. Scale the percentage
+		// with the tier so the heap goal grows into the
+		// memory the owner actually has; the soft limit
+		// above still bounds it below the cap.
+		if limitMB >= 2048 {
+			gcPercent = 400
+		} else if limitMB >= 1024 {
 			gcPercent = 150
 		}
 	}
@@ -2046,6 +2106,7 @@ func meminfoLimitMB(content string) int {
 // memory display and diag.
 type memBudgetInfo struct {
 	limitMB, softMB, gc int
+	highMB              int // cgroup throttle line, 0 = none
 	mode, source        string
 }
 
@@ -2090,14 +2151,20 @@ func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 	if mode == "" {
 		mode = "auto"
 	}
+	highMB := cgroupHighMB()
+	if highMB > 0 && highMB < limit/2 && note == "" {
+		note = "系统节流线 memory.high 只有 " + strconv.Itoa(highMB) +
+			" MB，远低于上限 " + strconv.Itoa(limit) +
+			" MB：内存涨过节流线会被内核强力回收，RSS 会钉在节流线附近、CPU 烧在回收上，看着像被压住；这是面板/宿主设置，不是本进程的预算。"
+	}
 	softMB, gcPercent := memBudgetForMode(limit, mode)
 	debug.SetMemoryLimit(int64(softMB) << 20)
 	debug.SetGCPercent(gcPercent)
 	recordConsoleDiag(fmt.Sprintf(
-		"memory budget limit=%dMB soft=%dMB gc=%d mode=%s source=%s",
-		limit, softMB, gcPercent, mode, source))
+		"memory budget limit=%dMB soft=%dMB gc=%d high=%dMB mode=%s source=%s",
+		limit, softMB, gcPercent, highMB, mode, source))
 	return memBudgetInfo{limitMB: limit, softMB: softMB, gc: gcPercent,
-		mode: mode, source: source}, note
+		highMB: highMB, mode: mode, source: source}, note
 }
 
 // ---------- country prefix ----------
@@ -8316,7 +8383,7 @@ func (e *engine) consolePage() string {
 <div class="card"><div class="row"><span>强制重启服务器（拉最新版）</span><button style="padding:7px 14px" onclick="forceRestart(this)">强制重启</button></div><div class="hint">点一次变确认，5 秒内再点一次执行；进程退出由面板拉起。</div></div>
 <div class="card"><h2>监控</h2><div class="grid">
 <div class="metric"><b id="mCpu">-</b><span>CPU</span></div>
-<div class="metric"><b id="mMem">-</b><span>内存 MB</span></div>
+<div class="metric"><b id="mMem">-</b><span>主进程 RSS / 上限 MB</span></div>
 <div class="metric"><b id="mConn">-</b><span>连接</span></div>
 <div class="metric"><b id="mRx">-</b><span>服务器下行（网卡）</span></div>
 <div class="metric"><b id="mTx">-</b><span>服务器上行（网卡）</span></div>
@@ -8398,7 +8465,7 @@ func (e *engine) consolePage() string {
 <div class="hint">默认关：隧道注册成功即公布，之后不探活撤下、不主动重启连接器，靠官方自己重连、域名不变。开：低频探自己的隧道域名，2 连败撤下公布，失败跨约 9 分钟重启连接器。保存立即生效，不用重启。</div>
 <label>HY2 客户端上行带宽 Mbps（上传）</label><input id="hy2_up" inputmode="numeric" placeholder="没填默认 50，填 0 关">
 <label>HY2 客户端下行带宽 Mbps（下载）</label><input id="hy2_down" inputmode="numeric" placeholder="没填默认 100，填 0 关">
-<div class="hint">填了带宽走定速猛发，面板 CPU 小或断流时上下行双填 0 切 BBR 更稳。</div>
+<div class="hint">带宽进了客户端才生效：Clash 订阅导入走定速猛发（多线程合计封顶就是填的数），NekoBox 节点链接导入会丢带宽、双向走 BBR。单侧填 0 会连带另一侧也变 BBR；断流或面板 CPU 小时上下行双填 0 切 BBR 更稳。</div>
 <label>HY2 混淆密码</label><input id="hy2_obfs" type="password" placeholder="留空不修改，填 - 清除；改后重新导入节点">
 <div class="hint">混淆打散包头特征，防运营商按协议限速；多一层加解密，CPU 小慎开。</div>
 <label>REALITY 借用域名 <code>SNI</code></label><input id="sni" placeholder="没填默认 www.iij.ad.jp">
@@ -8461,7 +8528,7 @@ let restartArm=0;function forceRestart(b){const now=Date.now();if(now-restartArm
 async function act(a){msg('处理中…');try{const r=await fetch(location.pathname+'/api/'+a,{method:'POST',signal:tSignal(15000)});const j=await r.json();
 if(j.chat_id){document.getElementById('chat_id').value=j.chat_id;msg('Chat ID 已填入，记得保存')}else{msg(j.error||j.ok||'完成');if(a==='refresh')setTimeout(load,4000)}}
 catch(e){msg('请求失败')}}
-function memText(s){return '内存 RSS '+(s.mem_rss_mb||0)+' / 软上限 '+(s.mem_soft_mb||'-')+' / 上限 '+(s.mem_limit_mb||'-')+' MB（'+(s.mem_mode_label||'自动')+' · '+(s.mem_source_label||'')+' · GC '+(s.mem_gc||'-')+'）'}
+function memText(s){return '主进程 RSS '+(s.mem_rss_mb||0)+' / 软上限 '+(s.mem_soft_mb||'-')+' / 上限 '+(s.mem_limit_mb||'-')+' MB'+(s.mem_high_mb&&s.mem_high_mb<s.mem_limit_mb?' · 系统节流线 '+s.mem_high_mb+' MB':'')+'（'+(s.mem_mode_label||'自动')+' · '+(s.mem_source_label||'')+' · GC '+(s.mem_gc||'-')+'，不含浏览器等子进程）'}
 let memSeq=0;async function refreshMem(){const my=++memSeq;try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:tSignal(10000)});if(!r.ok||my!==memSeq)return;const s=await r.json();if(my!==memSeq)return;state=s;const el=document.getElementById('memInfo');if(el)el.textContent='当前 '+memText(s)+'（每 5 秒刷新）';
 const tloc=(s.tunnel_locations&&s.tunnel_locations.length)?' · 节点 '+s.tunnel_locations.join('/'):'';
 document.getElementById('sub').textContent='运行 '+s.uptime+' · '+memText(s)+' · '+(s.core_healthy===false?'核心不健康，自愈中':(s.tunnel_up?'隧道已注册'+tloc:(s.tunnel_registered?'隧道已注册，数据面确认中':'隧道未注册')));
@@ -8477,7 +8544,7 @@ document.getElementById('mMem').textContent=(s.mem_rss_mb||0)+'/'+(s.mem_limit_m
 document.getElementById('mConn').textContent=m.conns;document.getElementById('mRx').textContent=fmtRate(m.rx_bps);
 document.getElementById('mTx').textContent=fmtRate(m.tx_bps);
 document.getElementById('mDisk').textContent=m.disk_total?Math.round(m.disk_used*100/m.disk_total)+'%':'-';
-document.getElementById('mExtra').textContent='负载 '+(m.load||'-')+' · 磁盘 '+fmtSize(m.disk_used)+' / '+fmtSize(m.disk_total)+' · 网卡累计 ↓'+fmtSize(m.rx_total)+' ↑'+fmtSize(m.tx_total)+' · 本地监控不上报';
+document.getElementById('mExtra').textContent='内存软上限 '+(s.mem_soft_mb||'-')+' MB · GC '+(s.mem_gc||'-')+(s.mem_high_mb&&s.mem_high_mb<s.mem_limit_mb?' · 系统节流线 '+s.mem_high_mb+' MB':'')+'（RSS 只算主进程，不含浏览器等子进程；软上限是天花板不是填充目标） · 负载 '+(m.load||'-')+' · 磁盘 '+fmtSize(m.disk_used)+' / '+fmtSize(m.disk_total)+' · 网卡累计 ↓'+fmtSize(m.rx_total)+' ↑'+fmtSize(m.tx_total)+' · 本地监控不上报';
 document.getElementById('mNet').textContent='整机网卡流量（含节点/浏览器/下载，节点未单独计量，避免代理热路径计数拖性能）'+((m.ifaces&&m.ifaces.length)?'：'+m.ifaces.map(function(i){return i.name+' ↓'+fmtRate(i.rx_bps)+' ↑'+fmtRate(i.tx_bps)+'（累计 ↓'+fmtSize(i.rx_total)+' ↑'+fmtSize(i.tx_total)+'）'}).join(' · '):'');
 if(m.history&&m.history.length)hist=m.history;drawSpark()}
 function drawSpark(){const c=document.getElementById('spark');if(!c||hist.length<2)return;const dpr=window.devicePixelRatio||1;
@@ -8755,7 +8822,8 @@ func (e *engine) consoleState() map[string]any {
 		"uptime": fmt.Sprintf("%d 小时 %d 分", int(uptime.Hours()), int(uptime.Minutes())%60),
 		"mem_mb": rss, "mem_rss_mb": rss,
 		"mem_limit_mb": memLimitMB, "mem_soft_mb": memSoftMB,
-		"mem_gc": memGC, "mem_mode": memMode,
+		"mem_high_mb": e.memHighSnapshot(),
+		"mem_gc":      memGC, "mem_mode": memMode,
 		"mem_mode_label": map[string]string{"auto": "自动", "eco": "省电",
 			"balanced": "均衡", "full": "全速"}[memMode],
 		"mem_source": memSource,
