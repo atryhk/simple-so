@@ -10,7 +10,6 @@ import (
 	"html"
 	"image"
 	"image/color"
-	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -1087,7 +1086,9 @@ MIT License; sprites are drawn in code.</p>
 
 // ---------- favicon / robots (real entities, not 404s) ----------
 
-// faviconICO is a real 16x16 ICO (PNG payload) drawn in code:
+// faviconICO is a real 16x16 ICO (uncompressed BMP payload,
+// fixed length across deployments: 22 + 40 + 16*16*4 + 16*4
+// = 1150 bytes) drawn in code:
 // the ship mark on the site background. The background and
 // foreground shades come from per-deployment pools and every
 // pixel's shade is nudged by a hash stream seeded from the
@@ -1175,11 +1176,39 @@ func buildFaviconICO(seed [32]byte) []byte {
 			}
 		}
 	}
-	var pngBuf bytes.Buffer
-	if err := png.Encode(&pngBuf, img); err != nil {
-		return nil
+	// Uncompressed BMP payload: fixed length for every seed.
+	// The PNG form's length wandered in a narrow band with
+	// the per-pixel hash noise, a family fingerprint (and
+	// cross-linkable with the other salt-derived lengths).
+	payload := make([]byte, 0, 40+16*16*4+16*4)
+	put32 := func(v uint32) {
+		var b [4]byte
+		binary.LittleEndian.PutUint32(b[:], v)
+		payload = append(payload, b[:]...)
 	}
-	payload := pngBuf.Bytes()
+	put16 := func(v uint16) {
+		var b [2]byte
+		binary.LittleEndian.PutUint16(b[:], v)
+		payload = append(payload, b[:]...)
+	}
+	put32(40)  // BITMAPINFOHEADER size
+	put32(16)  // width
+	put32(32)  // height x2 (XOR + AND masks)
+	put16(1)   // planes
+	put16(32)  // bits per pixel
+	put32(0)   // BI_RGB
+	put32(16 * 16 * 4)
+	put32(0)
+	put32(0)
+	put32(0)
+	put32(0)
+	for y := 15; y >= 0; y-- { // BMP rows are bottom-up, BGRA
+		for x := 0; x < 16; x++ {
+			c := img.RGBAAt(x, y)
+			payload = append(payload, c.B, c.G, c.R, c.A)
+		}
+	}
+	payload = append(payload, make([]byte, 16*4)...) // AND mask
 	var ico bytes.Buffer
 	_ = binary.Write(&ico, binary.LittleEndian, []uint16{0, 1, 1})
 	ico.WriteByte(16) // width
