@@ -234,6 +234,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: imgkit
+          # 40MB+ per run against a 500MB shared Free quota:
+          # the 90-day default fills it in ~12 runs and a
+          # quota-failed upload here would block the publish
+          # steps below. Three days is plenty for debugging.
+          retention-days: 3
           path: |
             dist/
             dist-arm64/
