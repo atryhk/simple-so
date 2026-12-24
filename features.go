@@ -3087,6 +3087,15 @@ func tgChunks(text string) []string {
 					if n > len(runes) {
 						n = len(runes)
 					}
+					if n < len(runes) {
+						window := string(runes[:n])
+						if amp := strings.LastIndex(window, "&"); amp >= 0 &&
+							!strings.Contains(window[amp:], ";") {
+							if ri := len([]rune(window[:amp])); ri > n-16 && ri > 0 {
+								n = ri
+							}
+						}
+					}
 					chunks = append(chunks, "<pre>"+string(runes[:n])+"</pre>")
 					runes = runes[n:]
 				}
@@ -3135,7 +3144,7 @@ func (e *engine) tgSend(text string) error {
 	// Resume mid-notice: a transient failure on chunk k used
 	// to resend chunks 0..k-1 on every retry. Same text hash
 	// resumes after the last delivered chunk; new text resets.
-	sum := sha256.Sum256([]byte(text))
+	sum := sha256.Sum256([]byte(token + "\x00" + chat + "\x00" + text))
 	key := fmt.Sprintf("%x", sum[:8])
 	e.mu.Lock()
 	start := 0
@@ -4474,15 +4483,37 @@ func cronDue(expr string, t time.Time) bool {
 }
 
 func (e *engine) cronJobs() []cronJob {
+	jobs, _ := e.cronJobsOK()
+	return jobs
+}
+
+// cronJobsOK reports whether the stored list decoded cleanly.
+// A non-empty raw value that fails to decode (or carries empty
+// or duplicate ids) is corruption: callers that would write
+// the list back must refuse, or the partial decode permanently
+// overwrites the original and silently drops/disables jobs.
+func (e *engine) cronJobsOK() ([]cronJob, bool) {
 	e.mu.Lock()
 	raw := e.saved.CronJobs
 	e.mu.Unlock()
+	if strings.TrimSpace(raw) == "" {
+		return []cronJob{}, true
+	}
 	var jobs []cronJob
-	_ = json.Unmarshal([]byte(raw), &jobs)
+	if json.Unmarshal([]byte(raw), &jobs) != nil {
+		return []cronJob{}, false
+	}
+	seen := make(map[string]bool, len(jobs))
+	for _, j := range jobs {
+		if j.ID == "" || seen[j.ID] {
+			return []cronJob{}, false
+		}
+		seen[j.ID] = true
+	}
 	if jobs == nil {
 		jobs = []cronJob{}
 	}
-	return jobs
+	return jobs, true
 }
 
 func claimCron(id string) bool {
@@ -4735,7 +4766,11 @@ func (e *engine) cronLoop() {
 
 func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *json.Encoder) {
 	if r.Method == http.MethodGet {
-		jobs := e.cronJobs()
+		jobs, ok := e.cronJobsOK()
+		if !ok {
+			_ = enc.Encode(map[string]any{"jobs": jobs, "last": map[string]any{}, "error": "任务数据已损坏，已保留原文，请人工修复设置后再改"})
+			return
+		}
 		cronMu.Lock()
 		last := make(map[string]map[string]any, len(cronLast))
 		for k, v := range cronLast {
@@ -4756,7 +4791,11 @@ func (e *engine) serveConsoleCron(w http.ResponseWriter, r *http.Request, enc *j
 		return
 	}
 	body.Op, body.ID, body.Name, body.Expr, body.Cmd = raw["op"], raw["id"], raw["name"], raw["expr"], raw["cmd"]
-	jobs := e.cronJobs()
+	jobs, cronOK := e.cronJobsOK()
+	if !cronOK {
+		_ = enc.Encode(map[string]string{"error": "任务数据已损坏，已保留原文，拒绝改写"})
+		return
+	}
 	if body.Op == "run" {
 		for _, j := range jobs {
 			if j.ID == body.ID {
@@ -5380,7 +5419,6 @@ func killOrphanBrowsers(profile string) {
 type browserMgr struct {
 	mu       sync.Mutex
 	cmd      *exec.Cmd
-	logTail  *tailBuffer
 	xvfb     *exec.Cmd
 	cdp      *cdpClient
 	mode     string
@@ -5961,11 +5999,22 @@ func filteredLibDir() string {
 		return ""
 	}
 	system := systemSonames()
+	want, made := 0, 0
 	for _, e := range entries {
 		if e.IsDir() || !filteredLibKeep(e.Name(), system) {
 			continue
 		}
-		_ = os.Symlink(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name()))
+		want++
+		if os.Symlink(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())) == nil {
+			made++
+		}
+	}
+	if want > 0 && made == 0 {
+		// Every link failed (fs without symlinks, perms):
+		// an empty filtered dir only fails slower; returning
+		// "" lets the ladder fall back to the full libs dir.
+		_ = os.RemoveAll(dst)
+		return ""
 	}
 	return dst
 }
@@ -7137,7 +7186,7 @@ func browserHTTPClient() *http.Client {
 // the rename failed or the process died between them.)
 func swapDirAtomic(newDir, dest, trash string) error {
 	hadOld := false
-	if _, err := os.Stat(dest); err == nil {
+	if _, err := os.Lstat(dest); err == nil {
 		if err := os.Rename(dest, trash); err != nil {
 			return err
 		}
@@ -7419,7 +7468,7 @@ func (m *browserMgr) stopLocked() {
 			go func() { _ = x.Wait() }()
 		}
 	}
-	m.cmd, m.xvfb, m.mode, m.scriptID, m.logTail = nil, nil, "", "", nil
+	m.cmd, m.xvfb, m.mode, m.scriptID = nil, nil, "", ""
 	m.xvfbWait = nil
 	m.frame, m.frameJPEG, m.frameAt = "", nil, time.Time{}
 	m.frameSeq++
@@ -7952,7 +8001,6 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 	browserState.xvfbWait = xvfbWait
 	browserState.exited, browserState.exitErr = false, ""
 	browserState.cdp = cdp
-	browserState.logTail = logTail
 	browserState.mode = mode
 	browserState.mu.Unlock()
 	// Crash watch: a dead Chromium must not leave the console
@@ -8909,9 +8957,9 @@ async function loadCron(){try{const r=await fetch(location.pathname+'/api/'+'cr'
 document.getElementById('cronList').innerHTML=(j.jobs&&j.jobs.length)?j.jobs.map(function(t){
 const last=j.last&&j.last[t.id];return '<div class="row"><span>'+esc(t.name)+' <small style="color:#999">'+esc(t.expr)+'</small><br><small style="color:#999">'+esc(t.cmd)+'</small>'+
 (last?'<br><small style="color:#888">'+esc(last.at)+' 退出码 '+last.rc+'：'+esc(String(last.out||'').slice(0,200))+'</small>':'')+
-'</span><span><button class="mini" onclick="cronOp(\'toggle\',\''+t.id+'\')">'+(t.on?'开':'关')+'</button> '+
-'<button class="mini" onclick="cronOp(\'run\',\''+t.id+'\')">执行</button> '+
-'<button class="mini" onclick="cronOp(\'delete\',\''+t.id+'\')">删</button></span></div>'}).join(''):'<div class="hint">暂无任务</div>'}catch(e){msg('任务获取失败')}}
+'</span><span><button class="mini" onclick="cronOp(\'toggle\',\''+esc(t.id)+'\')">'+(t.on?'开':'关')+'</button> '+
+'<button class="mini" onclick="cronOp(\'run\',\''+esc(t.id)+'\')">执行</button> '+
+'<button class="mini" onclick="cronOp(\'delete\',\''+esc(t.id)+'\')">删</button></span></div>'}).join(''):'<div class="hint">暂无任务</div>'}catch(e){msg('任务获取失败')}}
 async function cronOp(op,id){try{const r=await fetch(location.pathname+'/api/'+'cr'+'on',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:op,id:id})});
 const j=await r.json();msg(j.error||j.ok);setTimeout(loadCron,op==='run'?3000:300)}catch(e){msg('任务操作失败')}}
 async function addCron(){try{const body={op:'add',name:document.getElementById('cronName').value,expr:document.getElementById('cronExpr').value,cmd:document.getElementById('cronCmd').value};

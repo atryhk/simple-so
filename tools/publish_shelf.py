@@ -99,7 +99,7 @@ def main():
     try:
         with open(os.path.join(src, "manifest.json")) as fh:
             entries = json.load(fh).get("files")
-        by_name = {e.get("file"): e for e in entries}
+        by_name = {e.get("file"): e for e in entries.values()}
         for name in FILES[:2]:
             entry = by_name[name]
             path = os.path.join(src, name)

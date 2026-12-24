@@ -606,7 +606,8 @@ func (e *engine) assetTagFace(face, body string) string {
 	// The tag is a pure function of (salt, face, body), all
 	// fixed for the process: memoize it instead of re-rendering
 	// and re-hashing the full asset on every page view.
-	key := "tag|" + face + "|" + strconv.Itoa(len(body)) + "|" + body[:min(64, len(body))]
+	bodySum := sha256.Sum256([]byte(body))
+	key := "tag|" + face + "|" + hex.EncodeToString(bodySum[:])
 	e.assetMu.Lock()
 	if e.assetCache != nil {
 		if c, ok := e.assetCache[key]; ok {
@@ -685,7 +686,8 @@ func (e *engine) cachedRender(key, face string, render func() []byte, etagBody s
 
 func (e *engine) serveAsset(w http.ResponseWriter, r *http.Request, contentType, body string) {
 	face := faceOf(r)
-	key := face + "|" + contentType
+	bodySum := sha256.Sum256([]byte(body))
+	key := face + "|" + contentType + "|" + hex.EncodeToString(bodySum[:])
 	cached := e.cachedRender(key, face, func() []byte { return []byte(e.renderAsset(body)) }, body)
 	serveCached(w, r, contentType, cached)
 }
@@ -1269,11 +1271,24 @@ func (e *engine) serveGameLeaderboard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *engine) serveJoin(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
+		return
+	}
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(raw, &keys) != nil || len(keys) != 1 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
+		return
+	}
+	if _, ok := keys["room"]; !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
+		return
+	}
 	var body struct {
 		Room *string `json:"room"`
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
-	if err := dec.Decode(&body); err != nil || body.Room == nil {
+	if json.Unmarshal(raw, &body) != nil || body.Room == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
 		return
 	}

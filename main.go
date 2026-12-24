@@ -117,7 +117,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121985"
+var buildVersion = "2026121986"
 
 // ---------- state ----------
 
@@ -2540,7 +2540,11 @@ func recordDiag(line string, persist bool) {
 	// to grow the file without bound (only fatal/panic lines
 	// triggered the truncation).
 	if fi, err := os.Stat(path); err == nil && fi.Size() > 512<<10 {
-		_ = os.Truncate(path, 0)
+		// Keep the tail instead of zeroing the whole history
+		// exactly when it is needed (same口径 as cleanup).
+		if tail, terr := readFileTail(path, 64<<10); terr == nil {
+			_ = os.WriteFile(path, tail, 0o600)
+		}
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {

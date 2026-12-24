@@ -39,7 +39,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121985;
+const BUILD_VERSION = 2026121986;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -346,7 +346,7 @@ function recoverCrashedUpdate() {
       console.log("site: codec library update rolled back after a crash");
     } catch { /* record bad below regardless */ }
     recordBadSha(sha);
-  } else if (!backupSha) {
+  } else if (!backupSha || backupSha === sha) {
     if (forgiveOnce()) return;
     recordBadSha(sha);
   }
@@ -562,6 +562,7 @@ async function fetchManifest(attempts) {
   return null;
 }
 let fetchedSha = "";
+let downloadedSha = "";
 // Shallow subfolder search like app.py _find_codec: panels
 // unpack uploads into subfolders; a usable codec anywhere
 // beats a placeholder beside the launcher.
@@ -684,6 +685,7 @@ async function updateCodec(localPath) {
       throw e;
     }
     fetchedSha = wantSha;
+    downloadedSha = wantSha;
     // No floor record here: only the loaded codec's own
     // reported build raises the floor (below).
     return target;
@@ -746,13 +748,12 @@ async function updateCodec(localPath) {
       primarySha = backupSha;
     } catch { /* load below still rolls back */ }
   }
-  if (haveBackup && primarySha) {
-    try {
-      if (sha256File(backup) !== primarySha) {
-        setTrial(primarySha);
-        onProbation = true;
-      }
-    } catch { /* no probation without a readable backup */ }
+  if (primarySha && primarySha === downloadedSha) {
+    // Probation keyed to a download this start (mirrors
+    // app.py): first install has no distinct backup, and a
+    // stale .prev must not trial a proven manual package.
+    setTrial(primarySha);
+    onProbation = true;
   }
   const intentionalStop = () => { setTrial(null); process.exit(0); };
   process.on("SIGTERM", intentionalStop);
@@ -773,6 +774,12 @@ async function updateCodec(localPath) {
     codec = null;
   }
   if (!codec) {
+    if (primarySha && primarySha === downloadedSha && backupSha === primarySha) {
+      recordBadSha(primarySha);
+      setTrial(null);
+      console.error("codec failed to load (" + loadError.message + "); downloaded package recorded as broken");
+      process.exit(1);
+    }
     if (!haveBackup) {
       console.error("codec failed to load (" + loadError.message + "); this machine may need a matching build (older glibc or musl)");
       process.exit(1);
