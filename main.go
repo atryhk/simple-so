@@ -117,7 +117,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121988"
+var buildVersion = "2026121989"
 
 // ---------- state ----------
 

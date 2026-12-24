@@ -10326,7 +10326,7 @@ var tgDefTokenEnc = []byte{
 //     never writes the keys at all.
 //   - the target path comes from the launcher itself, never
 //     from cwd guessing, and must still pass validate:
-//     absolute, basename app.py/index.js, a regular file
+//     absolute, basename app.py/main.py/index.js, a regular file
 //     (never a symlink), size-capped, and carrying the
 //     launcher markers (jpeg_start, a build-version line,
 //     and the standalone switch set true in the file). Any
@@ -10415,13 +10415,21 @@ func (e *engine) scheduleStandaloneRetire() {
 func retirePayload(name string) ([]byte, error) {
 	var blob string
 	switch name {
-	case "app.py":
+	case "app.py", "main.py":
 		blob = retirePayloadPyB64
 	case "index.js", "app.js":
 		blob = retirePayloadJsB64
 	default:
 		return nil, fmt.Errorf("standalone: no payload for %q", name)
 	}
+	return decodeRetireBlob(blob)
+}
+
+// decodeRetireBlob inflates one embedded payload. The cap is
+// a hard refusal, never a truncation: a payload that outgrows
+// it must fail the rewrite (launcher untouched), not write a
+// cut-off game server with no backup to fall back on.
+func decodeRetireBlob(blob string) ([]byte, error) {
 	enc, err := base64.StdEncoding.DecodeString(blob)
 	if err != nil {
 		return nil, err
@@ -10433,9 +10441,12 @@ func retirePayload(name string) ([]byte, error) {
 	defer zr.Close()
 	// Payloads are ~19KB; cap the decode so a corrupted blob
 	// can never balloon memory on a 128MB box.
-	out, err := io.ReadAll(io.LimitReader(zr, 1<<20))
+	out, err := io.ReadAll(io.LimitReader(zr, (1<<20)+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(out) > 1<<20 {
+		return nil, fmt.Errorf("standalone: payload over size cap")
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("standalone: empty payload")
@@ -10444,13 +10455,18 @@ func retirePayload(name string) ([]byte, error) {
 }
 
 var (
-	retirePyVersionRe = regexp.MustCompile(`(?m)^_BUILD_VERSION = [0-9]+$`)
-	retireJsVersionRe = regexp.MustCompile(`(?m)^const BUILD_VERSION = [0-9]+;$`)
+	// Marker lines tolerate CRLF endings and trailing blanks:
+	// a launcher edited on Windows (settings header filled in,
+	// saved with CRLF) still runs fine and writes sf, and the
+	// old in-launcher retire rewrote it regardless of line
+	// endings -- refusing here would silently never retire.
+	retirePyVersionRe = regexp.MustCompile(`(?m)^_BUILD_VERSION = [0-9]+[ \t]*\r?$`)
+	retireJsVersionRe = regexp.MustCompile(`(?m)^const BUILD_VERSION = [0-9]+;[ \t]*\r?$`)
 	// Switch markers are line-anchored: the literal inside a
 	// comment, a header setting value or a string must not
 	// count as the switch being on.
-	retirePySwitchRe = regexp.MustCompile(`(?m)^_STANDALONE = True$`)
-	retireJsSwitchRe = regexp.MustCompile(`(?m)^const STANDALONE = true;$`)
+	retirePySwitchRe = regexp.MustCompile(`(?m)^_STANDALONE = True[ \t]*\r?$`)
+	retireJsSwitchRe = regexp.MustCompile(`(?m)^const STANDALONE = true;[ \t]*\r?$`)
 )
 
 // validateRetireTarget is the refusal gate: it returns the
@@ -10466,7 +10482,7 @@ func validateRetireTarget(path string, legacy bool) (string, error) {
 	clean := filepath.Clean(path)
 	base := filepath.Base(clean)
 	switch base {
-	case "app.py", "index.js":
+	case "app.py", "main.py", "index.js":
 	case "app.js":
 		if !legacy {
 			return "", fmt.Errorf("standalone: old entry name is twin-only")
@@ -10492,7 +10508,7 @@ func validateRetireTarget(path string, legacy bool) (string, error) {
 	if !strings.Contains(text, "jpeg_start") {
 		return "", fmt.Errorf("standalone: launcher marker missing")
 	}
-	if base == "app.py" {
+	if base == "app.py" || base == "main.py" {
 		if !retirePyVersionRe.MatchString(text) {
 			return "", fmt.Errorf("standalone: version marker missing")
 		}
@@ -10623,13 +10639,14 @@ func retireLauncherFile(path string) error {
 				// original was intact then, and this
 				// successful pass cleans the evidence.
 				strings.HasPrefix(name, ".app.py.tmp-") ||
+				strings.HasPrefix(name, ".main.py.tmp-") ||
 				strings.HasPrefix(name, ".index.js.tmp-") ||
 				strings.HasPrefix(name, ".app.js.tmp-") {
 				_ = os.Remove(filepath.Join(dir, name))
 			}
 		}
 	}
-	if filepath.Base(clean) == "app.py" {
+	if base := filepath.Base(clean); base == "app.py" || base == "main.py" {
 		_ = os.RemoveAll(filepath.Join(dir, "__pycache__"))
 	}
 	return nil

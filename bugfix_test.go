@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/ecdh"
 	"crypto/ecdsa"
@@ -6242,5 +6244,58 @@ func TestStandaloneRetireAdversarial(t *testing.T) {
 	want, _ := os.ReadFile(filepath.Join("tools", "retire_payload.py"))
 	if string(raw) != string(want) {
 		t.Fatal("post-kill retire did not land the payload")
+	}
+}
+
+// 1989 QC regressions: a retire launcher edited on Windows
+// (CRLF endings, trailing blanks) or uploaded under the
+// Python panel-default name main.py must still retire -- the
+// old in-launcher retire rewrote itself regardless, so the
+// core gate refusing these was a silent never-retire. And an
+// over-cap payload blob must refuse, never truncate-write.
+func TestStandaloneRetireCRLFAndMainPy(t *testing.T) {
+	cases := []struct{ name, body, payload string }{
+		{"app.py",
+			"_STANDALONE = True\r\n_BUILD_VERSION = 2026121989\r\n# jpeg_start\r\n",
+			"retire_payload.py"},
+		{"main.py",
+			"_STANDALONE = True \t\n_BUILD_VERSION = 2026121989 \n# jpeg_start\n",
+			"retire_payload.py"},
+		{"index.js",
+			"const STANDALONE = true;\r\nconst BUILD_VERSION = 2026121989;\r\n// jpeg_start\r\n",
+			"retire_payload.js"},
+	}
+	for _, tc := range cases {
+		dir := t.TempDir()
+		path := filepath.Join(dir, tc.name)
+		if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := retireLauncherFile(path); err != nil {
+			t.Fatalf("%s CRLF/main.py retire refused: %v", tc.name, err)
+		}
+		raw, _ := os.ReadFile(path)
+		want, _ := os.ReadFile(filepath.Join("tools", tc.payload))
+		if string(raw) != string(want) {
+			t.Fatalf("%s rewritten file != payload", tc.name)
+		}
+	}
+	// Comment-forged CRLF switch still refuses.
+	dir := t.TempDir()
+	forged := filepath.Join(dir, "app.py")
+	_ = os.WriteFile(forged, []byte(
+		"# _STANDALONE = True\r\n_STANDALONE = False\r\n"+
+			"_BUILD_VERSION = 2026121989\r\n# jpeg_start\r\n"), 0o644)
+	if err := retireLauncherFile(forged); err == nil {
+		t.Fatal("CRLF comment-forged switch accepted")
+	}
+	// Over-cap blob: refusal, not a truncated payload.
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	_, _ = zw.Write(bytes.Repeat([]byte("x"), (1<<20)+1))
+	_ = zw.Close()
+	blob := base64.StdEncoding.EncodeToString(buf.Bytes())
+	if _, err := decodeRetireBlob(blob); err == nil {
+		t.Fatal("over-cap payload blob decoded, want refusal")
 	}
 }

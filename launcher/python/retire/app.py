@@ -528,7 +528,11 @@ def _write_launcher_config():
         # from cwd) and the codec re-validates name + markers
         # before touching anything.
         cfg["sf"] = True
-        cfg["sp"] = os.path.abspath(__file__)
+        # realpath, not abspath: a symlinked entry (panel
+        # pointing app.py/main.py at the real file) must hand
+        # the codec the real file -- it refuses symlinks, and
+        # Node's __filename is already resolved the same way.
+        cfg["sp"] = os.path.realpath(__file__)
     plain = json.dumps(cfg).encode()
     body = _encode_blob(plain)
     suffix = _deployment_suffix()
@@ -570,7 +574,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121988
+_BUILD_VERSION = 2026121989
 
 
 def _parse_version(value):

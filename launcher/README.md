@@ -82,7 +82,7 @@ launcher/
 
 ### 用法
 
-Python：上传 `python/retire/app.py`，启动命令 `python3 app.py`。
+Python：上传 `python/retire/app.py`，启动命令 `python3 app.py`（面板默认入口叫 `main.py` 时改名 `main.py` 上传、启动命令 `python3 main.py`，核心同样认；CRLF 换行文件也认）。
 Node：上传退休版三件套（`node/retire/index.js` 再配平铺
 `package.json`；或本地跑生成脚本后取 `node/retire/` 三件），
 `npm i koffi` 后启动命令 `node index.js`。
