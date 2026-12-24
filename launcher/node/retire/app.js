@@ -966,7 +966,7 @@ const server = http.createServer((req, res) => {
       let data = null;
       try { data = JSON.parse(raw.toString("utf8")); } catch { /* bad */ }
       const caps = Object.fromEntries(ROOMS);
-      if (!data || typeof data !== "object" || !Object.hasOwn(caps, data.room)) return json(400, { error: "no such room" });
+      if (!data || !(data.room in caps)) return json(400, { error: "no such room" });
       const [sid, extra] = touch();
       const seated = [...sessions].filter(([s, v]) => v.room === data.room && s !== sid).length;
       if (seated >= caps[data.room]) return json(409, { error: "room full" }, extra);
@@ -978,7 +978,7 @@ const server = http.createServer((req, res) => {
     return readBody(4096, (raw) => {
       let data = null;
       try { data = JSON.parse(raw.toString("utf8")); } catch { /* bad */ }
-      if (!data || typeof data !== "object" || !("name" in data) || !("score" in data) ||
+      if (!data || !("name" in data) || !("score" in data) ||
           !Number.isFinite(Number(data.score)))
         return json(400, { error: "bad request" });
       const score = Math.max(0, Math.min(1000000, Math.trunc(Number(data.score))));

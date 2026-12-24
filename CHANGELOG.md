@@ -10,11 +10,11 @@
 - **upload 长截止收窄**：改了什么——10 分钟读截止只给路径以 /api/file 结尾的控制台上传（此前含 /api/ 的公开 score/join 带 op=upload 也能借，慢滴占 httpSem 槽放大 20 倍）。明账——控制台上传路径不变。未验——无。
 - **chat_id 清除 trim**：改了什么——chat_id 先 TrimSpace 再判 "-"（此前 " - " 被当字面值存入、整笔保存被校验拒绝）。未验——无。
 - **截图空帧真错误、click/key 错误不被第二段覆盖**：captureScreenshot 两路都空帧时合成错误（此前返回 nil,nil，报错变 <nil>）；mousePressed/keyDown 失败不再被 Released/keyUp 成功清掉。未验——真机浏览器。
-- **版本解析 Unicode 数字**：启动器（正常+退休 Python）与 tools 两处 isdigit 加 isascii（"²" 此前 isdigit 真、int 抛错，manifest 带该值可崩启动器）；make_manifest 裸文件名 out 不再 makedirs("") 崩。未验——无，语法已验。
-- **退休载荷崩溃堵口**：Node 退休版 score/join 对非对象 JSON 与 __proto__ 房间不再 TypeError 崩进程/误认房间；Python 退休版 room 非字符串、score 无穷大不再抛未捕获异常掐连接。明账——退休版与正常版的逻辑漂移（tdeath 两次宽恕、手动包放行、不安全地址保盘等）本批未同步，属大账另议，README「逐字不动」说法与现状不符已记账。未验——退休版真机。
+- **版本解析 Unicode 数字**：正常版 Python 启动器与 tools 两处 isdigit 加 isascii（"²" 此前 isdigit 真、int 抛错，manifest 带该值可崩启动器）；make_manifest 裸文件名 out 不再 makedirs("") 崩。未验——无，语法已验。
+- **退休载荷问题只记账未改**：审计发现 Node 退休版 score 非对象 JSON 可 TypeError 崩进程、__proto__ 类房间被误认，Python 退休版 room 非字符串、score 无穷大可抛未捕获异常掐连接。退休版是 king 的变体、只同步版本行，本批未改其逻辑，等 king 批准再修；与正常版的逻辑漂移（tdeath 两次宽恕、手动包放行、不安全地址保盘等）同属大账另议。
 - **死代码/无用判断删**：hy2Inbound.logger 只写不读字段、perIPCeil >=1024 两条死分支（唯一调用方生存档）、hy2WindowMB 未用 mode 参数、memNoteWithHigh 中间组残留参数与文案（预算已删、生产恒 false）。行为零变化，测试调用同步改。未验——靠 CI 带 tag vet/test。
 - **审计未报/假问题**：生产函数全有引用、无整函数死代码；墓碑字段、masquerade 头、UpgradeHTTP buffered reader、守护关语义核过为特设/上游同形，不改。Xvfb 部分安装不自愈、smokeBrowser 输出无上限、deb 硬链接静默丢、monitor 高频轮询基线、notes 外部损坏不自愈等低项记账未修（浏览器面/低影响，下一批评估）。
-- **未验总账**：本地无 Go 工具链（依赖 go>=1.27.4），靠 CI 带 tag vet/test 双绿；真机五节点、128MB/arm64、跨门改档、切网计时待真机。启动器逻辑仅版本号+版本解析一处，重启拉新版即可。
+- **未验总账**：本地无 Go 工具链（依赖 go>=1.27.4），靠 CI 带 tag vet/test 双绿；真机五节点、128MB/arm64、跨门改档、切网计时待真机。正常版 app.py 逻辑改了一处（版本解析 isascii），要拿到该修复需覆盖 app.py；不覆盖重启照样拉 1984 本体运行。app.js 与退休版仅版本行，重启拉新版即可。
 
 ## 2026121983（2026-12-24）
 

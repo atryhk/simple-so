@@ -3971,7 +3971,7 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 			// requests (WS upgrades are long-lived by design).
 			rc := http.NewResponseController(w)
 			readDl, writeDl := 30*time.Second, 90*time.Second
-			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/api/file") && r.URL.Query().Get("op") == "upload" {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, consoleAPIFile) && r.URL.Query().Get("op") == "upload" {
 				// Console upload cap is 64MB; a slow tunnel or
 				// phone uplink needs minutes, not 30s.
 				readDl, writeDl = 10*time.Minute, 11*time.Minute

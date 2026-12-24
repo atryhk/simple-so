@@ -5777,3 +5777,23 @@ func TestCappedDirectOutboundBareInnerFallback1979(t *testing.T) {
 	}
 	_ = pc.Close()
 }
+
+// 1984 review: MemLimitMB change must rebuild the core
+// (HY2 window/stream/BBR are baked at build time), and a
+// full issued table must mint nothing.
+func TestAudit1984MemLimitRebuildAndGameFull(t *testing.T) {
+	if !settingsCoreChanged(settings{MemLimitMB: "128"}, settings{MemLimitMB: "256"}) {
+		t.Fatal("MemLimitMB change did not count as core change")
+	}
+	if settingsCoreChanged(settings{MemLimitMB: "256"}, settings{MemLimitMB: "256"}) {
+		t.Fatal("identical MemLimitMB counted as core change")
+	}
+	now := time.Now()
+	g := &gameState{issued: map[string]time.Time{}}
+	for i := 0; i < 4096; i++ {
+		g.issued[strconv.Itoa(i)] = now
+	}
+	if id := g.issueGameID(now, ""); id != "" {
+		t.Fatalf("full issued table minted unregistered id %q", id)
+	}
+}

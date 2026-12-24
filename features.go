@@ -1589,8 +1589,9 @@ func (e *engine) refreshMemBudget() {
 	}
 	refreshAggCaps(b.limitMB)
 	// A manual memory-limit change applies live (console:
-	// 保存后立即生效) and does not rebuild the core, so the
-	// live HY2 UDP socket must be re-sized here or it keeps
+	// 保存后立即生效; the settings save also rebuilds the
+	// core since 1984), and the live HY2 UDP socket must be
+	// re-sized here or it keeps
 	// the old tier's buffer (a downgrade to 128MB would
 	// leave a big-tier socket pinning kernel memory).
 	// Before the first box exists (startup, guard cover)
