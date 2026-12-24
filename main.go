@@ -45,6 +45,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -67,6 +68,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/adapter/service"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/listener"
 	sbtls "github.com/sagernet/sing-box/common/tls"
 	sbconst "github.com/sagernet/sing-box/constant"
@@ -82,6 +84,7 @@ import (
 	qtls "github.com/sagernet/sing-quic"
 	"github.com/sagernet/sing-quic/hysteria"
 	hy2svc "github.com/sagernet/sing-quic/hysteria2"
+	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
@@ -114,7 +117,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121978"
+var buildVersion = "2026121979"
 
 // ---------- state ----------
 
@@ -1004,6 +1007,103 @@ func ownUDPSocketFDs(port int) []int {
 	return fds
 }
 
+// udpBufferProbe is the sacrificial-socket verdict for one
+// direction: the kernel-reported size a set of cap/2 actually
+// reaches here, and whether reaching it needs the FORCE
+// optname (CAP_NET_ADMIN, bypasses rmem_max/wmem_max).
+type udpBufferProbe struct {
+	achievable int
+	force      bool
+}
+
+// probeUDPBuffer verifies on a sacrificial UDP socket what a
+// setsockopt of setBytes really lands at (kernel reports
+// double, clamped by rmem_max/wmem_max on read-only-/proc
+// panels). Plain first; if clamped below the doubled set
+// value, retry with FORCE, mirroring quic-go's own
+// setReceiveBuffer order. Never touches a live socket, so a
+// clamped environment is known before the real socket is.
+func probeUDPBuffer(opt, forceOpt, setBytes int) udpBufferProbe {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0)
+	if err != nil {
+		return udpBufferProbe{}
+	}
+	defer syscall.Close(fd)
+	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, opt, setBytes)
+	got, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, opt)
+	if err != nil {
+		return udpBufferProbe{}
+	}
+	if got >= 2*setBytes {
+		return udpBufferProbe{achievable: got}
+	}
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, forceOpt, setBytes); err == nil {
+		if forced, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, opt); err == nil && forced > got {
+			return udpBufferProbe{achievable: forced, force: true}
+		}
+	}
+	return udpBufferProbe{achievable: got}
+}
+
+// udpBufferKeepCurrent is the clamp decision for one
+// direction. A plain set that the kernel clamps below the
+// socket's current size must not shrink a buffer that is
+// already at or under the cap: quic-go may have FORCE-set
+// 16MiB reported on a CAP_NET_ADMIN host whose rmem_max is
+// stock 208KiB, and a bare plain set would crush it to
+// ~416KiB, far under both the cap and the pre-existing
+// size. Keeping current only applies in that window
+// (achievable < cur <= cap); above the cap the set still
+// runs, shrinking toward the cap even if the clamp lands
+// under it (survival cap intent, and no worse than the
+// stock clamp quic-go itself would have gotten).
+func udpBufferKeepCurrent(cur, capBytes, achievable int) bool {
+	if cur == capBytes {
+		return true
+	}
+	return achievable > 0 && achievable < capBytes &&
+		cur > achievable && cur <= capBytes
+}
+
+// applyUDPBufferDir sizes one direction of one fd and
+// returns the readback (kernel-reported) size, or -1 when
+// the fd cannot be read. Readback is always verified: if
+// the real socket lands below the cap and the probe did
+// not already use FORCE, one FORCE retry runs (the probe
+// socket and the live socket can differ if rmem_max moved
+// between them).
+func applyUDPBufferDir(fd, opt, forceOpt, capBytes int, probe udpBufferProbe) int {
+	cur, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, opt)
+	if err != nil {
+		return -1
+	}
+	if udpBufferKeepCurrent(cur, capBytes, probe.achievable) {
+		return cur
+	}
+	setOpt := opt
+	if probe.force {
+		setOpt = forceOpt
+	}
+	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, setOpt, capBytes/2)
+	got, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, opt)
+	if err != nil {
+		return -1
+	}
+	if got < capBytes && !probe.force {
+		if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, forceOpt, capBytes/2); err == nil {
+			if forced, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, opt); err == nil && forced > got {
+				got = forced
+			}
+		}
+	}
+	return got
+}
+
+var (
+	udpBufDiagMu   sync.Mutex
+	udpBufDiagLast string
+)
+
 // applyUDPBufferSetsockopt sets SO_RCVBUF/SO_SNDBUF on our
 // own UDP socket(s) on port to the tier cap. Raising the
 // sysctl floor alone does not size the socket: quic-go
@@ -1015,12 +1115,24 @@ func ownUDPSocketFDs(port int) []int {
 // find it by inode, verify datagram type and local port
 // on the fd itself before touching it (fd-reuse guard),
 // then set cap/2 so the kernel-reported (doubled) size
-// lands on the cap. Best effort: rmem_max may still clamp
-// on read-only-/proc panels, which is the pre-existing
-// behaviour, never a start failure.
+// lands on the cap. The set is probe-first and
+// readback-verified (probeUDPBuffer/applyUDPBufferDir):
+// a clamp below the cap is reported once per distinct
+// result in the console diag ring, never in panel logs,
+// and never shrinks a socket already at/under the cap.
+// Best effort throughout, never a start failure.
 func applyUDPBufferSetsockopt(limitMB, port int) {
+	if port < 1 || port > 65535 {
+		return // port 0 would match unbound UDP sockets
+	}
 	capBytes := udpBufferCapBytes(limitMB)
-	for _, fd := range ownUDPSocketFDs(port) {
+	fds := ownUDPSocketFDs(port)
+	if len(fds) == 0 {
+		return
+	}
+	rcvProbe := probeUDPBuffer(syscall.SO_RCVBUF, syscall.SO_RCVBUFFORCE, capBytes/2)
+	sndProbe := probeUDPBuffer(syscall.SO_SNDBUF, syscall.SO_SNDBUFFORCE, capBytes/2)
+	for _, fd := range fds {
 		typ, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_TYPE)
 		if err != nil || typ != syscall.SOCK_DGRAM {
 			continue
@@ -1041,9 +1153,39 @@ func applyUDPBufferSetsockopt(limitMB, port int) {
 		default:
 			continue
 		}
-		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, capBytes/2)
-		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, capBytes/2)
+		rcv := applyUDPBufferDir(fd, syscall.SO_RCVBUF, syscall.SO_RCVBUFFORCE, capBytes, rcvProbe)
+		snd := applyUDPBufferDir(fd, syscall.SO_SNDBUF, syscall.SO_SNDBUFFORCE, capBytes, sndProbe)
+		if (rcv >= 0 && rcv < capBytes) || (snd >= 0 && snd < capBytes) {
+			line := fmt.Sprintf("udp buffer capped by system limit: rcv %d snd %d, tier cap %d", rcv, snd, capBytes)
+			udpBufDiagMu.Lock()
+			if line != udpBufDiagLast {
+				udpBufDiagLast = line
+				udpBufDiagMu.Unlock()
+				recordConsoleDiag(line)
+			} else {
+				udpBufDiagMu.Unlock()
+			}
+		}
 	}
+}
+
+// applySocketBufferTiers raises the sysctl floors and sizes
+// the live HY2 UDP socket to the current memory tier. Every
+// path that creates a fresh core socket (initial start,
+// heal restart, console-save rebuild) and every live tier
+// change (refreshMemBudget with a box up) must run it: the
+// rebuild path previously started the new box directly and
+// left the new socket at quic-go's 8MiB desired size,
+// doubling the 128MB tier's 4MiB cap until the next restart.
+func (e *engine) applySocketBufferTiers() {
+	limitMB := e.memLimit()
+	raiseUDPBuffers(limitMB)
+	raiseTCPBuffers(limitMB)
+	// Re-probe the TCP send cap after the floor raise: a
+	// verdict taken before wmem_max moved must not stick
+	// (1979 R1; refreshAggCaps re-probes every call).
+	refreshAggCaps(limitMB)
+	applyUDPBufferSetsockopt(limitMB, e.port)
 }
 
 // ---------- environment guard ----------
@@ -1476,32 +1618,10 @@ func writeFileAtomic(path string, data []byte) error {
 // listVariantFiles returns every base-<6hex>.ext in the state
 // dir, newest first.
 func listVariantFiles(base, ext string) []string {
-	entries, err := os.ReadDir(stateDir())
-	if err != nil {
+	cands, ok := scanVariantFiles(base, ext)
+	if !ok {
 		return nil
 	}
-	type cand struct {
-		path  string
-		mtime int64
-	}
-	var cands []cand
-	for _, en := range entries {
-		m := variantFileRe.FindStringSubmatch(en.Name())
-		if m == nil || m[1] != base || m[3] != ext {
-			continue
-		}
-		info, err := en.Info()
-		if err != nil || info.IsDir() {
-			continue
-		}
-		cands = append(cands, cand{filepath.Join(stateDir(), en.Name()), info.ModTime().UnixNano()})
-	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].mtime != cands[j].mtime {
-			return cands[i].mtime > cands[j].mtime
-		}
-		return cands[i].path < cands[j].path
-	})
 	out := make([]string, len(cands))
 	for i, c := range cands {
 		out[i] = c.path
@@ -2753,19 +2873,30 @@ func detectNodeHost(getenv func(string) string) (host, source string, needEgress
 	return "", "", true
 }
 
+// endpointOverride reads a lookup-endpoint override env var:
+// unset means use the built-in list (handled=false); "off"
+// disables lookups (nil, true); anything else is a comma/space
+// separated endpoint list.
+func endpointOverride(getenv func(string) string, key string) (out []string, handled bool) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return nil, false
+	}
+	if strings.EqualFold(raw, "off") {
+		return nil, true
+	}
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' }) {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out, true
+}
+
 // egressEndpoints are assembled at runtime so the lookup hosts do
 // not sit as plain literals in the string table.
 func egressEndpoints(getenv func(string) string) []string {
-	if raw := strings.TrimSpace(getenv("IP_LOOKUP_ENDPOINTS")); raw != "" {
-		if strings.EqualFold(raw, "off") {
-			return nil
-		}
-		var out []string
-		for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' }) {
-			if part = strings.TrimSpace(part); part != "" {
-				out = append(out, part)
-			}
-		}
+	if out, handled := endpointOverride(getenv, "IP_LOOKUP_ENDPOINTS"); handled {
 		return out
 	}
 	join := func(parts ...string) string { return strings.Join(parts, "") }
@@ -2782,6 +2913,17 @@ func egressEndpoints(getenv func(string) string) []string {
 // agent (outboundUA), consistent with a plain HTTP client's TLS
 // fingerprint.
 func (e *engine) fetchEgressIP(client *http.Client, endpoints []string) string {
+	return e.fetchLookup(client, endpoints, 128, func(body []byte) string {
+		if ip := net.ParseIP(strings.TrimSpace(string(body))); isPublicIP(ip) {
+			return ip.String()
+		}
+		return ""
+	})
+}
+
+// fetchLookup asks each endpoint in turn and returns the first
+// body parse accepts (non-empty).
+func (e *engine) fetchLookup(client *http.Client, endpoints []string, limit int64, parse func([]byte) string) string {
 	for _, ep := range endpoints {
 		req, err := http.NewRequest(http.MethodGet, ep, nil)
 		if err != nil {
@@ -2792,13 +2934,13 @@ func (e *engine) fetchEgressIP(client *http.Client, endpoints []string) string {
 		if err != nil {
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			continue
 		}
-		if ip := net.ParseIP(strings.TrimSpace(string(body))); isPublicIP(ip) {
-			return ip.String()
+		if got := parse(body); got != "" {
+			return got
 		}
 	}
 	return ""
@@ -3179,12 +3321,17 @@ func (e *engine) buildBoxConfig() []byte {
 	// 0/0 and land in the ignore branch below -- RxAuto
 	// negotiation, both directions BBR, client declarations
 	// ignored. Any explicit side keeps Brutal fixed-rate.
-	// Single-side 0 is NOT single-side BBR for a client that
-	// declares bandwidth (seat7 evidence): it still runs
-	// Brutal both ways, the filled side capping and the
-	// unfilled side following the client declaration; only
-	// a non-declaring client (NekoBox link import, 0/0)
-	// gets BBR. RED LINE: ignore_client_bandwidth must
+	// Single-side is asymmetric, not a cap (1979 B1, seat7
+	// negotiation rules applied to our own subscription,
+	// which ships only the filled side): up-only -> the
+	// client declares Rx=0, server answers BBR+RxAuto, both
+	// directions BBR and the filled up caps nothing;
+	// down-only -> server Brutal down at the filled value,
+	// client up BBR (response Rx=0). Only a client that
+	// independently declares BOTH sides (manual entry, stale
+	// subscription) runs Brutal both ways on a single-side
+	// console value, the unfilled side following its own
+	// declaration. Console copy must say exactly this. RED LINE: ignore_client_bandwidth must
 	// never ship with a receive bandwidth (down_mbps =
 	// clientUp > 0): upstream then refuses auth behind the
 	// masquerade 404 (handshake alive, no traffic). The
@@ -3361,10 +3508,12 @@ func (e *engine) startBox() error {
 	e.box = inst
 	e.mu.Unlock()
 	// Size the HY2 UDP socket buffers to the tier cap now
-	// that the core socket exists (rebuilds re-apply).
-	raiseUDPBuffers(e.memLimit())
-	raiseTCPBuffers(e.memLimit())
-	applyUDPBufferSetsockopt(e.memLimit(), e.port)
+	// that the core socket exists. Console-save rebuilds
+	// re-apply in rebuildCore; live tier changes re-apply
+	// in refreshMemBudget. applySocketBufferTiers raises
+	// the sysctl floors first, then re-probes the TCP send
+	// cap (1979 R1), then sizes the UDP socket.
+	e.applySocketBufferTiers()
 	return nil
 }
 
@@ -4773,12 +4922,18 @@ func (e *engine) startFront() error {
 
 // connGovernor is the single connection budget: total cap
 // (read live from max_conn, so a console save takes effect
-// without restart), a per-source-prefix cap so one source
-// cannot take every slot, an HTTP sub-pool so web keepalives
-// cannot starve the proxy classes, and a small loopback
-// reserve so the watchdog probe never queues behind a flood
-// and misreads a full house as a dead front door (which used
-// to self-heal-restart the whole core under load).
+// without restart; 0 = unlimited, the 1979 delimit default
+// above the survival gate), a per-source-prefix cap so one
+// source cannot take every slot, an HTTP sub-pool so web
+// keepalives cannot starve the proxy classes, and a small
+// loopback reserve so the watchdog probe never queues
+// behind a flood and misreads a full house as a dead front
+// door (which used to self-heal-restart the whole core
+// under load). The per-source and sub-pool caps bind only
+// where a total cap exists (survival tier, eco, owner-set
+// max_conn) or MAX_CONN_PER_IP is set; counting itself
+// never stops, so a live switch into a capped form binds
+// against the true in-flight total.
 type connGovernor struct {
 	mu    sync.Mutex
 	total int
@@ -4834,11 +4989,10 @@ func (e *engine) acquireConnKey(key string) bool {
 	if g == nil {
 		return true
 	}
-	limit := e.maxConn()
-	// Per-source ceiling (perIPCeil). NAT'd households and
-	// unmuxed clients easily exceed double digits;
-	// MAX_CONN_PER_IP overrides. Still capped at half the
-	// total below, so small tiers keep their old bound.
+	limit := e.maxConn() // 0 = unlimited (1979 delimit)
+	// Per-source ceiling (perIPCeil), binding only under a
+	// total cap; MAX_CONN_PER_IP overrides and binds even
+	// when the total is unlimited (owner-set escape).
 	perCeil := perIPCeil(e.memLimit(), e.perfMode())
 	perOverride := envInt("MAX_CONN_PER_IP", 0)
 	// Registered before the lock so it runs after unlock:
@@ -4859,24 +5013,27 @@ func (e *engine) acquireConnKey(key string) bool {
 		g.loop++
 		return true
 	}
-	perCap := limit / 2
-	if perCap < 16 {
-		perCap = 16
-	}
-	if perCap > perCeil {
-		perCap = perCeil
+	perCap := 0 // 0 = no per-source cap
+	if limit > 0 {
+		perCap = limit / 2
+		if perCap < 16 {
+			perCap = 16
+		}
+		if perCap > perCeil {
+			perCap = perCeil
+		}
 	}
 	if perOverride > 0 {
 		perCap = perOverride
 	}
-	if limit < perCap {
+	if limit > 0 && limit < perCap {
 		perCap = limit
 	}
-	if g.total >= limit {
+	if limit > 0 && g.total >= limit {
 		refused = "connection limit reached"
 		return false
 	}
-	if g.per[key] >= perCap {
+	if perCap > 0 && g.per[key] >= perCap {
 		refused = "per-source connection limit reached"
 		return false
 	}
@@ -4887,7 +5044,9 @@ func (e *engine) acquireConnKey(key string) bool {
 
 // markConnHTTP moves an already-counted front-door connection
 // into the HTTP sub-pool; false means the sub-pool is full and
-// the caller closes the connection (releasing its slot).
+// the caller closes the connection (releasing its slot). The
+// sub-pool (3/4 of the total) binds only where a total cap
+// exists; unlimited totals count but never refuse.
 func (e *engine) markConnHTTP(key string) bool {
 	g := e.connGov
 	if g == nil || key == "loop" {
@@ -5190,6 +5349,19 @@ func headerHeadComplete(b []byte) bool {
 	return bytes.Contains(b, []byte("\r\n\r\n")) || bytes.Contains(b, []byte("\n\n"))
 }
 
+// joinHeadRest rejoins rewritten head lines with CRLF and
+// appends any bytes already read past the head (a body, a
+// pipelined request) verbatim.
+func joinHeadRest(lines []string, head []byte) []byte {
+	rest := ""
+	if i := strings.Index(string(head), "\r\n\r\n"); i >= 0 {
+		rest = string(head[i+4:])
+	} else if i := strings.Index(string(head), "\n\n"); i >= 0 {
+		rest = string(head[i+2:])
+	}
+	return []byte(strings.Join(lines, "\r\n") + "\r\n" + rest)
+}
+
 // rewriteAsterisk rewrites an OPTIONS * request head to
 // OPTIONS / (plus a spliced Host when missing), reporting
 // whether the head was asterisk-form at all.
@@ -5217,21 +5389,13 @@ func rewriteAsterisk(head []byte) ([]byte, bool) {
 	if !hasHost {
 		lines = append([]string{lines[0], "Host: localhost"}, lines[1:]...)
 	}
-	// Only the head is rewritten; any bytes already read past it
-	// (a body, a pipelined request) pass through verbatim.
 	for i, line := range lines {
 		if line == "" {
 			lines = lines[:i+1]
 			break
 		}
 	}
-	rest := ""
-	if i := strings.Index(string(head), "\r\n\r\n"); i >= 0 {
-		rest = string(head[i+4:])
-	} else if i := strings.Index(string(head), "\n\n"); i >= 0 {
-		rest = string(head[i+2:])
-	}
-	return []byte(strings.Join(lines, "\r\n") + "\r\n" + rest), true
+	return joinHeadRest(lines, head), true
 }
 
 // rewriteUpgradeClose splices a "close" token into the
@@ -5304,16 +5468,8 @@ func (e *engine) rewriteUpgradeClose(head []byte) ([]byte, bool) {
 			append([]string{"Connection: close"}, lines[blankIdx:]...)...)
 		blankIdx++
 	}
-	// Only the head is rewritten; any bytes already read past it
-	// (a body, a pipelined request) pass through verbatim.
 	lines = lines[:blankIdx+1]
-	rest := ""
-	if i := strings.Index(string(head), "\r\n\r\n"); i >= 0 {
-		rest = string(head[i+4:])
-	} else if i := strings.Index(string(head), "\n\n"); i >= 0 {
-		rest = string(head[i+2:])
-	}
-	return []byte(strings.Join(lines, "\r\n") + "\r\n" + rest), true
+	return joinHeadRest(lines, head), true
 }
 
 // requestTargetPath extracts the path from a request target in
@@ -6690,9 +6846,51 @@ func (h *hy2Inbound) InterfaceUpdated(ctx context.Context) {
 
 // cappedDirectOutbound wraps the upstream direct outbound to
 // apply the survival-tier TCP send-buffer cap at dial birth
-// (see tcpSndCapBytes). Everything else is upstream's.
+// (see tcpSndCapBytes).
+//
+// Embedding the adapter.Outbound INTERFACE does not promote
+// the inner concrete type's optional interfaces, so every
+// optional interface upstream direct implements is forwarded
+// explicitly below (1979 R2). Without this, the outbound
+// manager's type assertions miss: Lifecycle.Start never ran
+// (myAddresses stayed empty, so the self-dial loopback guard
+// never fired, and the ICMP port close was never registered
+// with the scope), route fell back to serial dialing instead
+// of parallel, UDP lost ListenPacketWithDestination
+// destination semantics, and InterfaceUpdated/PreMatchFlow/
+// IsEmpty were invisible -- on every tier, cap or no cap.
+// The compile-time assertions pin the set; on a sing-box
+// upgrade, diff direct.Outbound's method set against them.
+// Fallbacks for an inner that lacks an interface (never the
+// case for upstream direct) keep the wrapper safe rather
+// than panicking: no-op lifecycle, PreMatchContinue, serial
+// dial via DialContext, packet via ListenPacket.
 type cappedDirectOutbound struct {
 	adapter.Outbound
+}
+
+var (
+	_ adapter.Outbound                   = (*cappedDirectOutbound)(nil)
+	_ adapter.Lifecycle                  = (*cappedDirectOutbound)(nil)
+	_ adapter.InterfaceUpdateListener    = (*cappedDirectOutbound)(nil)
+	_ adapter.FlowOutbound               = (*cappedDirectOutbound)(nil)
+	_ N.ParallelDialer                   = (*cappedDirectOutbound)(nil)
+	_ dialer.ParallelNetworkDialer       = (*cappedDirectOutbound)(nil)
+	_ dialer.PacketDialerWithDestination = (*cappedDirectOutbound)(nil)
+	_ dialer.DirectDialer                = (*cappedDirectOutbound)(nil)
+)
+
+func (o *cappedDirectOutbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if inner, ok := o.Outbound.(adapter.Lifecycle); ok {
+		return inner.Start(stage, scope)
+	}
+	return nil
+}
+
+func (o *cappedDirectOutbound) InterfaceUpdated(ctx context.Context) {
+	if inner, ok := o.Outbound.(adapter.InterfaceUpdateListener); ok {
+		inner.InterfaceUpdated(ctx)
+	}
 }
 
 func (o *cappedDirectOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -6701,6 +6899,102 @@ func (o *cappedDirectOutbound) DialContext(ctx context.Context, network string, 
 		applyTCPSndCap(conn)
 	}
 	return conn, err
+}
+
+func (o *cappedDirectOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return o.Outbound.ListenPacket(ctx, destination)
+}
+
+// DialParallel/DialParallelNetwork must apply the cap to the
+// winning connection too: forwarding without it would let
+// the parallel path (the route layer's normal TCP path when
+// destination addresses are resolved) bypass the cap.
+func (o *cappedDirectOutbound) DialParallel(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr) (net.Conn, error) {
+	inner, ok := o.Outbound.(N.ParallelDialer)
+	if !ok {
+		return o.DialContext(ctx, network, destination)
+	}
+	conn, err := inner.DialParallel(ctx, network, destination, destinationAddresses)
+	if err == nil && conn != nil {
+		applyTCPSndCap(conn)
+	}
+	return conn, err
+}
+
+func (o *cappedDirectOutbound) DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, networkStrategy *sbconst.NetworkStrategy, fallbackDelay time.Duration) (net.Conn, error) {
+	inner, ok := o.Outbound.(dialer.ParallelNetworkDialer)
+	if !ok {
+		return o.DialContext(ctx, network, destination)
+	}
+	conn, err := inner.DialParallelNetwork(ctx, network, destination, destinationAddresses, networkStrategy, fallbackDelay)
+	if err == nil && conn != nil {
+		applyTCPSndCap(conn)
+	}
+	return conn, err
+}
+
+func (o *cappedDirectOutbound) ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, networkStrategy *sbconst.NetworkStrategy) (net.PacketConn, netip.Addr, error) {
+	if inner, ok := o.Outbound.(dialer.ParallelNetworkDialer); ok {
+		return inner.ListenSerialNetworkPacket(ctx, destination, destinationAddresses, networkStrategy)
+	}
+	return o.ListenPacketWithDestination(ctx, destination)
+}
+
+func (o *cappedDirectOutbound) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	if inner, ok := o.Outbound.(dialer.PacketDialerWithDestination); ok {
+		return inner.ListenPacketWithDestination(ctx, destination)
+	}
+	conn, err := o.Outbound.ListenPacket(ctx, destination)
+	return conn, netip.Addr{}, err
+}
+
+func (o *cappedDirectOutbound) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
+	if inner, ok := o.Outbound.(adapter.FlowOutbound); ok {
+		return inner.PreMatchFlow(network, destination)
+	}
+	return adapter.PreMatchContinue
+}
+
+func (o *cappedDirectOutbound) PortAddresses() (netip.Addr, netip.Addr) {
+	if inner, ok := o.Outbound.(adapter.FlowOutbound); ok {
+		return inner.PortAddresses()
+	}
+	return netip.IPv4Unspecified(), netip.IPv6Unspecified()
+}
+
+func (o *cappedDirectOutbound) PortMTU() uint32 {
+	if inner, ok := o.Outbound.(adapter.FlowOutbound); ok {
+		return inner.PortMTU()
+	}
+	return 0
+}
+
+func (o *cappedDirectOutbound) AttachReturn(returnPath tun.Return) error {
+	if inner, ok := o.Outbound.(adapter.FlowOutbound); ok {
+		return inner.AttachReturn(returnPath)
+	}
+	return errors.New("flow return path not supported")
+}
+
+func (o *cappedDirectOutbound) DetachReturn(returnPath tun.Return) error {
+	if inner, ok := o.Outbound.(adapter.FlowOutbound); ok {
+		return inner.DetachReturn(returnPath)
+	}
+	return errors.New("flow return path not supported")
+}
+
+func (o *cappedDirectOutbound) WritePackets(packets [][]byte) error {
+	if inner, ok := o.Outbound.(adapter.FlowOutbound); ok {
+		return inner.WritePackets(packets)
+	}
+	return errors.New("flow packet write not supported")
+}
+
+func (o *cappedDirectOutbound) IsEmpty() bool {
+	if inner, ok := o.Outbound.(dialer.DirectDialer); ok {
+		return inner.IsEmpty()
+	}
+	return false
 }
 
 func registerDirectOutbound(reg *outbound.Registry) {
@@ -7785,8 +8079,8 @@ func (e *engine) nodesFromParams(p nodeParams) []string {
 	// crossing is at the server inbound above. Only
 	// explicitly configured sides ship; unfilled/0 sides are
 	// omitted (both omitted = the default BBR pair; a single
-	// omitted side is not single-side BBR for declaring
-	// clients -- see the inbound note).
+	// shipped side is asymmetric -- up-only caps nothing,
+	// down-only leaves client up on BBR -- see inbound note).
 	// Both alias spellings ship: upmbps/downmbps (sing-box
 	// style) and up/down (mihomo-family importers). Note
 	// NekoBox's hysteria2:// parser reads neither spelling
@@ -7951,8 +8245,9 @@ func (e *engine) clashFromParams(p nodeParams) string {
 		// Client-perspective, same direction as the console and
 		// the link params. An unset side (0) is omitted: both
 		// omitted is the default BBR pair (server ignores
-		// declarations), a single omitted side does not make
-		// that side BBR for a declaring client.
+		// declarations); a single shipped side is asymmetric
+		// (up-only = double BBR, down-only = down Brutal +
+		// up BBR) -- see the inbound note.
 		if p.hy2Up > 0 {
 			hy2 = append(hy2, fmt.Sprintf("up: %q", fmt.Sprintf("%d Mbps", p.hy2Up)))
 		}

@@ -29,6 +29,25 @@ import (
 
 // ===== merged from features_test.go =====
 
+// writeAr appends one ar member (the .deb container format)
+// to deb, padding the header fields and odd-sized bodies the
+// way ar requires.
+func writeAr(deb *bytes.Buffer, name string, data []byte) {
+	hdr := name
+	for len(hdr) < 16 {
+		hdr += " "
+	}
+	size := fmt.Sprint(len(data))
+	for len(size) < 10 {
+		size += " "
+	}
+	deb.WriteString(hdr + "0           0     0     100644  " + size + "`\n")
+	deb.Write(data)
+	if len(data)%2 == 1 {
+		deb.WriteByte('\n')
+	}
+}
+
 func TestConsoleAuthAndSave(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("STATE_DIR", dir)
@@ -602,21 +621,6 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 		t.Fatal("no hysteria2 link")
 		return ""
 	}
-	inbound := func(e *engine) map[string]any {
-		var cfg struct {
-			Inbounds []map[string]any `json:"inbounds"`
-		}
-		if err := json.Unmarshal(e.buildBoxConfig(), &cfg); err != nil {
-			t.Fatal(err)
-		}
-		for _, in := range cfg.Inbounds {
-			if in["tag"] == "hy2" {
-				return in
-			}
-		}
-		t.Fatal("no hy2 inbound")
-		return nil
-	}
 
 	// Saved 150/100: link same-direction, inbound crossed.
 	e := testEngine()
@@ -625,14 +629,14 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 		!strings.Contains(got, "&up=150") || !strings.Contains(got, "&down=100") {
 		t.Fatalf("saved 150/100 must ship up150/down100 both spellings: %s", got)
 	}
-	if in := inbound(e); in["up_mbps"] != float64(100) || in["down_mbps"] != float64(150) {
+	if in := hy2InboundCfg(t, e); in["up_mbps"] != float64(100) || in["down_mbps"] != float64(150) {
 		t.Fatalf("inbound must cross once: up=%v down=%v", in["up_mbps"], in["down_mbps"])
 	}
 
 	// Default (unfilled): ignore_client_bandwidth on, no
 	// mbps fields -- double BBR, declarations ignored.
 	e = testEngine()
-	if in := inbound(e); in["ignore_client_bandwidth"] != true {
+	if in := hy2InboundCfg(t, e); in["ignore_client_bandwidth"] != true {
 		t.Fatalf("default inbound must ignore client bandwidth: %v", in)
 	} else if _, ok := in["up_mbps"]; ok {
 		t.Fatalf("default inbound up_mbps must be absent: %v", in)
@@ -647,7 +651,7 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 		!strings.Contains(got, "&downmbps=100") || !strings.Contains(got, "&down=100") {
 		t.Fatalf("up off must ship down only: %s", got)
 	}
-	if in := inbound(e); in["up_mbps"] != float64(100) {
+	if in := hy2InboundCfg(t, e); in["up_mbps"] != float64(100) {
 		t.Fatalf("up off: inbound up must be client down 100: %v", in["up_mbps"])
 	} else if _, ok := in["down_mbps"]; ok {
 		t.Fatalf("up off: inbound down_mbps must be absent, got %v", in["down_mbps"])
@@ -659,7 +663,7 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 	if got := hy2link(e); strings.Contains(got, "mbps") || strings.Contains(got, "&up=") || strings.Contains(got, "&down=") {
 		t.Fatalf("both off must ship no bandwidth params: %s", got)
 	}
-	if in := inbound(e); in["ignore_client_bandwidth"] != true {
+	if in := hy2InboundCfg(t, e); in["ignore_client_bandwidth"] != true {
 		t.Fatalf("both off must ignore client bandwidth: %v", in)
 	} else if _, ok := in["up_mbps"]; ok {
 		t.Fatalf("both off: up_mbps must be absent")
@@ -759,9 +763,9 @@ func TestClashSubscription(t *testing.T) {
 }
 
 // Default (unfilled) and double 0 omit both fields (the BBR
-// pair); an explicit single side omits only the other field.
-// A single omitted side is not single-side BBR for declaring
-// clients -- the copy must never claim it is.
+// pair); an explicit single side omits only the other field,
+// which is asymmetric at negotiation (up-only double BBR,
+// down-only down Brutal + up BBR) -- copy must say so.
 func TestClashHY2BandwidthOmit(t *testing.T) {
 	e := testEngine()
 	y := e.clashFrom(e.snapshot())
@@ -1078,24 +1082,8 @@ func TestBrowserLibFill(t *testing.T) {
 	_ = gz.Close()
 	var deb bytes.Buffer
 	deb.WriteString("!<arch>\n")
-	writeAr := func(name string, data []byte) {
-		hdr := name
-		for len(hdr) < 16 {
-			hdr += " "
-		}
-		meta := "0           0     0     100644  "
-		size := fmt.Sprint(len(data))
-		for len(size) < 10 {
-			size += " "
-		}
-		deb.WriteString(hdr + meta + size + "`\n")
-		deb.Write(data)
-		if len(data)%2 == 1 {
-			deb.WriteByte('\n')
-		}
-	}
-	writeAr("debian-binary", []byte("2.0\n"))
-	writeAr("data.tar.gz", tarBuf.Bytes())
+	writeAr(&deb, "debian-binary", []byte("2.0\n"))
+	writeAr(&deb, "data.tar.gz", tarBuf.Bytes())
 	libDir, fontDir := t.TempDir(), t.TempDir()
 	if err := extractDebLibs(deb.Bytes(), libDir, fontDir); err != nil {
 		t.Fatalf("extractDebLibs: %v", err)
@@ -1126,24 +1114,8 @@ func TestBrowserLibFill(t *testing.T) {
 	_ = gz2.Close()
 	var deb2 bytes.Buffer
 	deb2.WriteString("!<arch>\n")
-	writeAr2 := func(name string, data []byte) {
-		hdr := name
-		for len(hdr) < 16 {
-			hdr += " "
-		}
-		meta := "0           0     0     100644  "
-		size := fmt.Sprint(len(data))
-		for len(size) < 10 {
-			size += " "
-		}
-		deb2.WriteString(hdr + meta + size + "`\n")
-		deb2.Write(data)
-		if len(data)%2 == 1 {
-			deb2.WriteByte('\n')
-		}
-	}
-	writeAr2("debian-binary", []byte("2.0\n"))
-	writeAr2("data.tar.gz", tar2.Bytes())
+	writeAr(&deb2, "debian-binary", []byte("2.0\n"))
+	writeAr(&deb2, "data.tar.gz", tar2.Bytes())
 	xroot := t.TempDir()
 	if err := extractDebTree(deb2.Bytes(), xroot); err != nil {
 		t.Fatalf("extractDebTree: %v", err)
@@ -1341,22 +1313,7 @@ func TestExtractDebChkCert1950(t *testing.T) {
 	_ = gz.Close()
 	var deb bytes.Buffer
 	deb.WriteString("!<arch>\n")
-	writeAr := func(name string, data []byte) {
-		hdr := name
-		for len(hdr) < 16 {
-			hdr += " "
-		}
-		size := fmt.Sprint(len(data))
-		for len(size) < 10 {
-			size += " "
-		}
-		deb.WriteString(hdr + "0           0     0     100644  " + size + "`\n")
-		deb.Write(data)
-		if len(data)%2 == 1 {
-			deb.WriteByte('\n')
-		}
-	}
-	writeAr("data.tar.gz", tarBuf.Bytes())
+	writeAr(&deb, "data.tar.gz", tarBuf.Bytes())
 	base := t.TempDir()
 	libDir := filepath.Join(base, "libs")
 	fontDir := filepath.Join(base, "fonts")
@@ -1682,22 +1639,7 @@ func TestExtractDebTreeEscape1963(t *testing.T) {
 		_ = gz.Close()
 		var deb bytes.Buffer
 		deb.WriteString("!<arch>\n")
-		writeAr := func(name string, data []byte) {
-			hdr := name
-			for len(hdr) < 16 {
-				hdr += " "
-			}
-			size := fmt.Sprint(len(data))
-			for len(size) < 10 {
-				size += " "
-			}
-			deb.WriteString(hdr + "0           0     0     100644  " + size + "`\n")
-			deb.Write(data)
-			if len(data)%2 == 1 {
-				deb.WriteByte('\n')
-			}
-		}
-		writeAr("data.tar.gz", tarBuf.Bytes())
+		writeAr(&deb, "data.tar.gz", tarBuf.Bytes())
 		return deb.Bytes()
 	}
 	dest := t.TempDir()

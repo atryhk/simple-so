@@ -1256,14 +1256,7 @@ func TestRound5A400DateAndVariant(t *testing.T) {
 	if err := e.startFront(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		e.mu.Lock()
-		fln := e.frontLn
-		e.mu.Unlock()
-		if fln != nil {
-			_ = fln.Close()
-		}
-	}()
+	defer closeFront(e)
 	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port)), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -2416,21 +2409,6 @@ func TestMalformedHeadRound8(t *testing.T) {
 
 // ===== merged from batch2_test.go =====
 
-func badFiles(t *testing.T, dir, prefix string) []string {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out []string
-	for _, en := range entries {
-		if strings.HasPrefix(en.Name(), prefix+".bad-") {
-			out = append(out, filepath.Join(dir, en.Name()))
-		}
-	}
-	return out
-}
-
 func logRingHas(substr string) bool {
 	logMu.Lock()
 	defer logMu.Unlock()
@@ -2824,14 +2802,7 @@ func TestWSProbeWireDifferential(t *testing.T) {
 	if err := e.startFront(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		e.mu.Lock()
-		fln := e.frontLn
-		e.mu.Unlock()
-		if fln != nil {
-			_ = fln.Close()
-		}
-	}()
+	defer closeFront(e)
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port))
 
 	roundTripClose := func(req string) string {

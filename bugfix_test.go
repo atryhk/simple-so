@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -43,6 +44,8 @@ import (
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/adapter/service"
+	"github.com/sagernet/sing-box/common/dialer"
+	sbconst "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport"
 	dnsLocal "github.com/sagernet/sing-box/dns/transport/local"
@@ -50,11 +53,55 @@ import (
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing-box/protocol/socks"
 	"github.com/sagernet/sing-box/protocol/vless"
+	tun "github.com/sagernet/sing-tun"
 	sjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 // ===== merged from bugfix_test.go =====
+
+// mkFile writes content at root/rel, creating parent dirs.
+func mkFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	p := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// closeFront closes e's front listener if it is up; tests
+// defer it right after startFront.
+func closeFront(e *engine) {
+	e.mu.Lock()
+	fln := e.frontLn
+	e.mu.Unlock()
+	if fln != nil {
+		_ = fln.Close()
+	}
+}
+
+// hy2InboundCfg returns the hy2 inbound map from the built
+// box config.
+func hy2InboundCfg(t *testing.T, e *engine) map[string]any {
+	t.Helper()
+	var cfg struct {
+		Inbounds []map[string]any `json:"inbounds"`
+	}
+	if err := json.Unmarshal(e.buildBoxConfig(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range cfg.Inbounds {
+		if in["tag"] == "hy2" {
+			return in
+		}
+	}
+	t.Fatal("no hy2 inbound")
+	return nil
+}
 
 // A startup-adjusted origin port (configured value collided with
 // the panel port or was occupied) must survive unrelated core
@@ -1120,14 +1167,7 @@ func TestFrontConnSplitTraceAndGarbage(t *testing.T) {
 	if err := e.startFront(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		e.mu.Lock()
-		fln := e.frontLn
-		e.mu.Unlock()
-		if fln != nil {
-			_ = fln.Close()
-		}
-	}()
+	defer closeFront(e)
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port))
 	roundTrip := func(chunks ...string) string {
 		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
@@ -2029,21 +2069,12 @@ func TestValidateChangedOnlyAndJSONAuth(t *testing.T) {
 
 func TestCgroupNestedPaths(t *testing.T) {
 	root := t.TempDir()
-	mk := func(rel, content string) {
-		p := filepath.Join(root, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 	// Host root unlimited, nested panel limit 128MB, parent 256MB.
-	mk("memory.max", "max")
-	mk("docker/memory.max", "268435456")
-	mk("docker/panel/memory.max", "134217728")
-	mk("cpu.max", "max 100000")
-	mk("docker/panel/cpu.max", "25000 100000")
+	mkFile(t, root, "memory.max", "max")
+	mkFile(t, root, "docker/memory.max", "268435456")
+	mkFile(t, root, "docker/panel/memory.max", "134217728")
+	mkFile(t, root, "cpu.max", "max 100000")
+	mkFile(t, root, "docker/panel/cpu.max", "25000 100000")
 	proc := "0::/docker/panel\n"
 	if got := cgroupLimitMBAt(proc, root); got != 128 {
 		t.Fatalf("nested memory limit = %d, want 128", got)
@@ -2052,9 +2083,9 @@ func TestCgroupNestedPaths(t *testing.T) {
 		t.Fatalf("nested cpu quota = %v, want 0.25", got)
 	}
 	// v1 hierarchies.
-	mk("memory/docker/panel/memory.limit_in_bytes", "134217728")
-	mk("cpu/docker/panel/cpu.cfs_quota_us", "25000")
-	mk("cpu/docker/panel/cpu.cfs_period_us", "100000")
+	mkFile(t, root, "memory/docker/panel/memory.limit_in_bytes", "134217728")
+	mkFile(t, root, "cpu/docker/panel/cpu.cfs_quota_us", "25000")
+	mkFile(t, root, "cpu/docker/panel/cpu.cfs_period_us", "100000")
 	proc1 := "5:memory:/docker/panel\n4:cpu,cpuacct:/docker/panel\n"
 	if got := cgroupLimitMBAt(proc1, root); got != 128 {
 		t.Fatalf("v1 memory limit = %d, want 128", got)
@@ -2199,14 +2230,7 @@ func TestFrontInjectSourceAndSlotRelease(t *testing.T) {
 	if err := e.startFront(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		e.mu.Lock()
-		fln := e.frontLn
-		e.mu.Unlock()
-		if fln != nil {
-			_ = fln.Close()
-		}
-	}()
+	defer closeFront(e)
 	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port)), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -2341,14 +2365,7 @@ func TestRealityInjectEndToEnd(t *testing.T) {
 	if err := e.startFront(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		e.mu.Lock()
-		fln := e.frontLn
-		e.mu.Unlock()
-		if fln != nil {
-			_ = fln.Close()
-		}
-	}()
+	defer closeFront(e)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "reality-e2e-ok")
 	}))
@@ -3114,12 +3131,12 @@ func TestMemBudgetTiers(t *testing.T) {
 		{96, 78, 50},
 		{127, 109, 50},
 		{128, 120, 100},
-		{160, 150, 300},
-		{161, 151, 300},
-		{192, 180, 300},
-		{256, 240, 300},
-		{512, 480, 120},
-		{1024, 992, 250},
+		{160, 150, 300}, // survival tier unchanged (1979 delimit)
+		{161, 151, -1},  // above the gate: GC table deleted
+		{192, 180, -1},
+		{256, 240, -1},
+		{512, 480, -1},
+		{1024, 992, -1},
 	} {
 		soft, gc := memBudgetForMode(tc.limit, "auto")
 		if soft != tc.soft || gc != tc.gc {
@@ -3141,11 +3158,14 @@ func TestMemBudgetTiers(t *testing.T) {
 	defer debug.SetMemoryLimit(1 << 62)
 	defer debug.SetGCPercent(100)
 	b, note := applyMemoryBudget("auto", 256)
-	if b.limitMB != 256 || b.softMB != 240 || b.source != "manual" || note != "" {
-		t.Fatalf("applyMemoryBudget = %+v/%q, want 256/240/manual/no note", b, note)
+	if b.limitMB != 256 || b.softMB != 240 || b.gc != -1 || b.source != "manual" || note != "" {
+		t.Fatalf("applyMemoryBudget = %+v/%q, want 256/240/gc-1/manual/no note", b, note)
 	}
 	if got := debug.SetMemoryLimit(-1) >> 20; got != 240 {
 		t.Fatalf("runtime soft limit = %dMB, want 240MB", got)
+	}
+	if prev := debug.SetGCPercent(-1); prev != -1 {
+		t.Fatalf("runtime GCPercent = %d, want -1 (soft-limit paced)", prev)
 	}
 }
 
@@ -3178,25 +3198,16 @@ func TestMeminfoLimitMB(t *testing.T) {
 // wins over a lower soft cap.
 func TestCgroupSoftLimitFallback(t *testing.T) {
 	root := t.TempDir()
-	mk := func(rel, content string) {
-		p := filepath.Join(root, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 	proc := "0::/docker/panel\n"
-	mk("memory.max", "max")
-	mk("memory.high", "max")
-	mk("docker/panel/memory.max", "max")
-	mk("docker/panel/memory.high", "268435456") // 256MB soft only
+	mkFile(t, root, "memory.max", "max")
+	mkFile(t, root, "memory.high", "max")
+	mkFile(t, root, "docker/panel/memory.max", "max")
+	mkFile(t, root, "docker/panel/memory.high", "268435456") // 256MB soft only
 	if got := cgroupLimitMBAt(proc, root); got != 256 {
 		t.Fatalf("soft-only limit = %d, want 256", got)
 	}
-	mk("docker/panel/memory.max", "134217728") // 128MB hard
-	mk("docker/panel/memory.high", "67108864") // 64MB soft, must not shrink
+	mkFile(t, root, "docker/panel/memory.max", "134217728") // 128MB hard
+	mkFile(t, root, "docker/panel/memory.high", "67108864") // 64MB soft, must not shrink
 	if got := cgroupLimitMBAt(proc, root); got != 128 {
 		t.Fatalf("hard+soft limit = %d, want 128 (hard wins)", got)
 	}
@@ -3232,19 +3243,19 @@ func TestPerfModes(t *testing.T) {
 		{128, "full", 122, 150},
 		{256, "eco", 192, 50},
 		{256, "balanced", 214, 75},
-		{256, "auto", 240, 300},
-		{256, "full", 240, 300},
-		{512, "full", 496, 200},
+		{256, "auto", 240, -1},
+		{256, "full", 240, -1},
+		{512, "full", 496, -1},
 		{1024, "eco", 768, 50},
 		{1024, "balanced", 976, 100},
-		{1024, "auto", 992, 250},
-		{1024, "full", 1000, 250},
-		{2048, "auto", 2015, 600},
-		{2048, "full", 2024, 600},
-		{4096, "auto", 3968, 600},
-		{3222, "auto", 3122, 600},
-		{3222, "balanced", 3122, 200},
-		{4096, "full", 4072, 600},
+		{1024, "auto", 992, -1},
+		{1024, "full", 1000, -1},
+		{2048, "auto", 2016, -1},
+		{2048, "full", 2024, -1},
+		{4096, "auto", 4064, -1},
+		{3222, "auto", 3190, -1},
+		{3222, "balanced", 3174, 200},
+		{4096, "full", 4072, -1},
 	} {
 		soft, gc := memBudgetForMode(tc.limit, tc.mode)
 		if soft != tc.soft || gc != tc.gc {
@@ -3284,14 +3295,22 @@ func TestPerfModes(t *testing.T) {
 			t.Fatalf("memTierMB(%d) = %d, want %d", limit, got, want)
 		}
 	}
-	for limit, want := range map[int]int{256: 512, 512: 1024, 1024: 2048, 2048: 4096, 4096: 8192} {
-		e := &engine{memLimitMB: limit}
-		if got := e.maxConn(); got != want {
-			t.Fatalf("maxConn %dMB = %d, want %d", limit, got, want)
+	// 1979 delimit: above the survival gate auto/balanced/
+	// full have no automatic connection cap (0 = unlimited);
+	// eco keeps its halved tier budget (self-selected).
+	for _, limit := range []int{161, 256, 512, 1024, 2048, 4096, 8192} {
+		for _, mode := range []string{"", "auto", "balanced", "full"} {
+			e := &engine{memLimitMB: limit, saved: settings{PerfMode: mode}}
+			if got := e.maxConn(); got != 0 {
+				t.Fatalf("maxConn %dMB mode %q = %d, want 0 (unlimited)", limit, mode, got)
+			}
 		}
 	}
-	if got := (&engine{memLimitMB: 4096, saved: settings{PerfMode: "full"}}).maxConn(); got != 16384 {
-		t.Fatalf("maxConn 4G full = %d, want 16384", got)
+	for limit, want := range map[int]int{256: 256, 512: 512, 1024: 1024, 4096: 4096, 8192: 4096} {
+		e := &engine{memLimitMB: limit, saved: settings{PerfMode: "eco"}}
+		if got := e.maxConn(); got != want {
+			t.Fatalf("maxConn eco %dMB = %d, want %d", limit, got, want)
+		}
 	}
 	for _, tc := range []struct {
 		mode  string
@@ -4906,15 +4925,15 @@ func TestAudit1974PublishInFlightAfterStop(t *testing.T) {
 // upstream-fixed at every tier; cgroup memory.high far below
 // the cap was invisible in the console.
 func TestAudit1975BigTierScaling(t *testing.T) {
-	if soft, gc := memBudgetForMode(3222, "auto"); soft != 3122 || gc != 600 {
-		t.Fatalf("3222 auto = %d/gc%d, want 3122/gc600", soft, gc)
+	if soft, gc := memBudgetForMode(3222, "auto"); soft != 3190 || gc != -1 {
+		t.Fatalf("3222 auto = %d/gc%d, want 3190/gc-1 (1979 delimit)", soft, gc)
 	}
 	// Small tiers unchanged (128MB survival form intact).
 	if soft, gc := memBudgetForMode(128, "auto"); soft != 120 || gc != 100 {
 		t.Fatalf("128 auto = %d/gc%d, want 120/gc100", soft, gc)
 	}
-	if soft, gc := memBudgetForMode(1024, "auto"); soft != 992 || gc != 250 {
-		t.Fatalf("1024 auto = %d/gc%d, want 992/gc250", soft, gc)
+	if soft, gc := memBudgetForMode(1024, "auto"); soft != 992 || gc != -1 {
+		t.Fatalf("1024 auto = %d/gc%d, want 992/gc-1 (1979 delimit)", soft, gc)
 	}
 	// Per-source ceiling scales: 300 conns from one source
 	// refused at 128MB tier, admitted at 3222MB tier.
@@ -4969,17 +4988,8 @@ func TestAudit1975BigTierScaling(t *testing.T) {
 	// memory.high reader: hard 3222 + high 100 surfaces 100,
 	// budget limit stays 3222 (visibility, not shrink).
 	root := t.TempDir()
-	mk := func(rel, content string) {
-		p := filepath.Join(root, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mk("docker/panel/memory.max", "3378511872") // ~3222MB
-	mk("docker/panel/memory.high", "104857600") // 100MB
+	mkFile(t, root, "docker/panel/memory.max", "3378511872") // ~3222MB
+	mkFile(t, root, "docker/panel/memory.high", "104857600") // 100MB
 	proc := "0::/docker/panel\n"
 	if got := cgroupHighMBAt(proc, root); got != 100 {
 		t.Fatalf("cgroupHighMBAt = %d, want 100", got)
@@ -4987,7 +4997,7 @@ func TestAudit1975BigTierScaling(t *testing.T) {
 	if got := cgroupLimitMBAt(proc, root); got != 3222 {
 		t.Fatalf("cgroupLimitMBAt = %d, want 3222 (high must not shrink)", got)
 	}
-	mk("docker/panel/memory.high", "max")
+	mkFile(t, root, "docker/panel/memory.high", "max")
 	if got := cgroupHighMBAt(proc, root); got != 0 {
 		t.Fatalf("cgroupHighMBAt max = %d, want 0", got)
 	}
@@ -5097,10 +5107,13 @@ func TestAudit1976HY2StreamCapByTier(t *testing.T) {
 		limit int
 		want  int
 	}{
-		{"auto", 0, 65}, {"auto", 128, 65}, {"auto", 160, 65}, {"auto", 256, 257},
-		{"auto", 512, 513}, {"auto", 1024, 1025}, {"auto", 2048, 2049},
+		{"auto", 0, 65}, {"auto", 128, 65}, {"auto", 160, 65},
+		// 1979 delimit: flat 2049 above the survival gate.
+		{"auto", 161, 2049}, {"auto", 256, 2049}, {"auto", 512, 2049},
+		{"auto", 1024, 2049}, {"auto", 2048, 2049},
 		{"auto", 3222, 2049}, {"auto", 65536, 2049},
-		{"eco", 128, 32}, {"full", 128, 65}, {"eco", 2048, 1024}, {"full", 3222, 2049},
+		{"eco", 128, 32}, {"full", 128, 65}, {"eco", 256, 1024},
+		{"eco", 2048, 1024}, {"full", 3222, 2049}, {"balanced", 512, 2049},
 	} {
 		if got := hy2StreamCap(tc.mode, tc.limit); got != tc.want {
 			t.Fatalf("hy2StreamCap(%q,%d) = %d, want %d", tc.mode, tc.limit, got, tc.want)
@@ -5132,9 +5145,9 @@ func TestAudit1976HY2StreamCapByTier(t *testing.T) {
 // queue/high RTT/low-rate boundaries unmeasured).
 func TestAudit1977Knobs(t *testing.T) {
 	for _, tc := range []struct{ limit, soft, gc int }{
-		{128, 120, 100}, {256, 240, 300}, {512, 480, 120},
-		{1024, 992, 250}, {2048, 2015, 600}, {3222, 3122, 600},
-		{4096, 3968, 600},
+		{128, 120, 100}, {256, 240, -1}, {512, 480, -1},
+		{1024, 992, -1}, {2048, 2016, -1}, {3222, 3190, -1},
+		{4096, 4064, -1},
 	} {
 		soft, gc := memBudgetForMode(tc.limit, "auto")
 		if soft != tc.soft || gc != tc.gc {
@@ -5142,12 +5155,13 @@ func TestAudit1977Knobs(t *testing.T) {
 				tc.limit, soft, gc, tc.soft, tc.gc)
 		}
 	}
-	// Full never below auto on soft or GC at tier sizes.
+	// Full never below auto on soft at tier sizes; GC equal
+	// above the gate (both -1), full above auto on survival.
 	for _, limit := range []int{128, 256, 512, 1024, 2048, 3222} {
 		as, ag := memBudgetForMode(limit, "auto")
 		fs, fg := memBudgetForMode(limit, "full")
-		if fs < as || fg < ag {
-			t.Fatalf("full %d = %d/gc%d below auto %d/gc%d",
+		if fs < as || (limit <= 160 && fg < ag) || (limit > 160 && fg != ag) {
+			t.Fatalf("full %d = %d/gc%d vs auto %d/gc%d",
 				limit, fs, fg, as, ag)
 		}
 	}
@@ -5155,11 +5169,15 @@ func TestAudit1977Knobs(t *testing.T) {
 	// half the cap, GC capped 150; by-high and by-max both
 	// rejected by the three-group A/B. Exempt: manual cap,
 	// 128 tier, high near cap, no high.
-	if soft, gc := memBudgetWithHigh(1024, 100, "auto", false); soft != 480 || gc != 120 {
-		t.Fatalf("high intermediate 1024/100 = %d/gc%d, want 480/gc120 (512-tier table value, below the 150 cap)", soft, gc)
+	if soft, gc := memBudgetWithHigh(1024, 100, "auto", false); soft != 480 || gc != -1 {
+		t.Fatalf("high intermediate 1024/100 = %d/gc%d, want 480/gc-1 (half-cap soft, GC soft-paced)", soft, gc)
 	}
-	if soft, gc := memBudgetWithHigh(3222, 100, "auto", false); soft != 1579 || gc != 150 {
-		t.Fatalf("high intermediate 3222/100 = %d/gc%d, want 1579/gc150", soft, gc)
+	if soft, gc := memBudgetWithHigh(3222, 100, "auto", false); soft != 1579 || gc != -1 {
+		t.Fatalf("high intermediate 3222/100 = %d/gc%d, want 1579/gc-1", soft, gc)
+	}
+	// The 150 GC cap still binds balanced (self-selected GC).
+	if soft, gc := memBudgetWithHigh(8192, 100, "balanced", false); soft != 4048 || gc != 150 {
+		t.Fatalf("high intermediate balanced 8192/100 = %d/gc%d, want 4048/gc150", soft, gc)
 	}
 	for _, tc := range []struct {
 		limit, high int
@@ -5199,14 +5217,19 @@ func TestAudit1977Knobs(t *testing.T) {
 		!strings.Contains(err.Error(), "with_utls") {
 		t.Fatalf("prepareBox rejects 16MiB stream window: %v", err)
 	}
-	// 1978 BBR flip: placeholder says unfilled = BBR, and
-	// the hint must not claim single-side BBR.
+	// 1978 BBR flip + 1979 B1: placeholder says fill both
+	// sides for fixed-rate; the hint must state the true
+	// asymmetric single-side semantics of our own
+	// subscription (up-only caps nothing, down-only leaves
+	// client up on BBR), never the old symmetric claim.
 	page := te.consolePage()
-	if !strings.Contains(page, "没填 = BBR 不定速") {
-		t.Fatal("HY2 placeholder must say unfilled = BBR")
+	if !strings.Contains(page, "定速请双侧都填；没填 = BBR") {
+		t.Fatal("HY2 placeholder must say fill both sides / unfilled = BBR")
 	}
-	if strings.Contains(page, "单侧填 0 会连带") || !strings.Contains(page, "只填一侧不会让另一侧单独变 BBR") {
-		t.Fatal("HY2 hint must state single-side semantics truthfully")
+	if strings.Contains(page, "只填一侧不会让另一侧单独变 BBR") ||
+		!strings.Contains(page, "只填上行 = 双向 BBR、填的数不封顶") ||
+		!strings.Contains(page, "只填下行 = 下行定速、上行 BBR") {
+		t.Fatal("HY2 hint must state single-side asymmetry truthfully")
 	}
 }
 
@@ -5251,12 +5274,150 @@ func TestUDPBufferSetsockopt(t *testing.T) {
 	}
 }
 
+// Clamp decision: a set the kernel would clamp below the
+// current size must not shrink a socket already at/under
+// the cap (quic-go FORCE-set buffer on a low-rmem_max
+// CAP_NET_ADMIN host), but above the cap the shrink toward
+// the cap still runs.
+func TestUDPBufferKeepCurrent(t *testing.T) {
+	for _, c := range []struct {
+		cur, capBytes, achievable int
+		keep                      bool
+	}{
+		{4 << 20, 4 << 20, 4 << 20, true},       // already at cap
+		{8 << 20, 32 << 20, 416 << 10, true},    // force-set cur, plain clamp far below: keep
+		{416 << 10, 32 << 20, 416 << 10, false}, // at clamp ceiling: set (no-op size)
+		{212992, 32 << 20, 416 << 10, false},    // below ceiling: set grows to ceiling
+		{16 << 20, 4 << 20, 416 << 10, false},   // above cap: shrink toward cap despite clamp
+		{8 << 20, 4 << 20, 4 << 20, false},      // rebuild regression shape: 8MiB vs 4MiB cap
+		{212992, 4 << 20, 0, false},             // probe failed: fall through to set+force retry
+		{8 << 20, 32 << 20, 32 << 20, false},    // cap reachable: set
+	} {
+		if got := udpBufferKeepCurrent(c.cur, c.capBytes, c.achievable); got != c.keep {
+			t.Fatalf("udpBufferKeepCurrent(%d,%d,%d)=%v want %v",
+				c.cur, c.capBytes, c.achievable, got, c.keep)
+		}
+	}
+	// Port 0 must never match unbound UDP sockets.
+	applyUDPBufferSetsockopt(128, 0)
+	applyUDPBufferSetsockopt(128, 70000)
+}
+
+// Probe readback must tell the truth about the clamp: the
+// achievable size is the cap, or exactly the doubled
+// rmem_max ceiling when plain sets clamp and FORCE is not
+// available.
+func TestUDPBufferProbeReadback(t *testing.T) {
+	raw, err := os.ReadFile("/proc/sys/net/core/rmem_max")
+	if err != nil {
+		t.Skipf("rmem_max unreadable: %v", err)
+	}
+	rmemMax, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Skipf("rmem_max unparsable: %q", raw)
+	}
+	probe := probeUDPBuffer(syscall.SO_RCVBUF, syscall.SO_RCVBUFFORCE, 2<<20)
+	if probe.achievable <= 0 || probe.achievable > 4<<20 {
+		t.Fatalf("probe achievable %d outside (0, 4MiB]", probe.achievable)
+	}
+	if probe.achievable != 4<<20 && probe.achievable != 2*rmemMax {
+		t.Fatalf("probe achievable %d, want cap %d or clamp ceiling %d (force=%v)",
+			probe.achievable, 4<<20, 2*rmemMax, probe.force)
+	}
+}
+
+// Regression (1979 seat3): a console-save rebuild created a
+// fresh HY2 socket at quic-go's 8MiB desired size and never
+// re-applied the tier cap -- 128MB tier read back 8MiB
+// against its 4MiB cap until restart/heal. A manual
+// memory-limit change (no core rebuild) likewise left the
+// live socket at the old tier. Both paths must land on the
+// same readback as the initial startBox apply.
+func TestUDPBufferRebuildAndLiveTier(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	st, err := loadState("www.iij.ad.jp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := testEngine()
+	e.st = st
+	e.port = freePort()
+	e.vmessPort = freePort()
+	e.argoCfgPort = e.argoPortCfg() // no argo listener move in rebuild
+	e.memLimitMB = 128
+	e.cfgRaw = e.buildBoxConfig()
+	if err := e.startBox(); err != nil {
+		if strings.Contains(err.Error(), "with_utls") {
+			t.Skip("reality needs with_utls build tag; run with -tags 'with_utls with_quic'")
+		}
+		t.Fatal(err)
+	}
+	defer func() {
+		e.mu.Lock()
+		b := e.box
+		e.mu.Unlock()
+		if b != nil {
+			_ = b.Close()
+		}
+	}()
+	readback := func() (rcv, snd int) {
+		t.Helper()
+		fds := ownUDPSocketFDs(e.port)
+		if len(fds) == 0 {
+			t.Fatalf("no own UDP socket fd on port %d", e.port)
+		}
+		var err error
+		if rcv, err = syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF); err != nil {
+			t.Fatal(err)
+		}
+		if snd, err = syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_SNDBUF); err != nil {
+			t.Fatal(err)
+		}
+		return rcv, snd
+	}
+	rcv0, snd0 := readback()
+	if rcv0 > 4<<20 || snd0 > 4<<20 {
+		t.Fatalf("128MB startBox readback rcv=%d snd=%d exceeds 4MiB cap", rcv0, snd0)
+	}
+	if err := e.rebuildCore(); err != nil {
+		t.Fatal(err)
+	}
+	if rcv, snd := readback(); rcv != rcv0 || snd != snd0 {
+		t.Fatalf("rebuildCore lost tier cap: rcv=%d snd=%d, want startBox readback %d/%d",
+			rcv, snd, rcv0, snd0)
+	}
+	// Live tier upgrade without a core rebuild.
+	e.saved.MemLimitMB = "2048"
+	e.refreshMemBudget()
+	if e.memLimit() != 2048 {
+		t.Fatalf("manual mem limit not applied: %d", e.memLimit())
+	}
+	rcvUp, sndUp := readback()
+	wantRcv := probeUDPBuffer(syscall.SO_RCVBUF, syscall.SO_RCVBUFFORCE, udpBufferCapBytes(2048)/2).achievable
+	wantSnd := probeUDPBuffer(syscall.SO_SNDBUF, syscall.SO_SNDBUFFORCE, udpBufferCapBytes(2048)/2).achievable
+	if rcvUp != wantRcv || sndUp != wantSnd {
+		t.Fatalf("live upgrade readback rcv=%d snd=%d, want probe-achievable %d/%d",
+			rcvUp, sndUp, wantRcv, wantSnd)
+	}
+	// Live downgrade back to the survival tier shrinks again.
+	e.saved.MemLimitMB = "128"
+	e.refreshMemBudget()
+	if rcv, snd := readback(); rcv != rcv0 || snd != snd0 {
+		t.Fatalf("live downgrade readback rcv=%d snd=%d, want 128MB readback %d/%d",
+			rcv, snd, rcv0, snd0)
+	}
+}
+
 // Tier-table convergence equivalence: the memTierTable /
 // survivalTier / perIPCeil refactor must reproduce the
 // pre-table scattered switches exactly, at every cap and
 // mode, including the raw-vs-ceil boundary offsets and
 // the unknown-cap (0) values. Reference bodies below are
-// the 2026121977 implementations verbatim in logic.
+// the 2026121977 implementations verbatim in logic, with
+// the intentional 1979 delimit changes layered on top
+// (newMaxConn/newHY2Cap/newBudget): outside the delimit
+// domains the values must still equal the 1977 reference
+// exactly, asserted per comparison below.
 func TestTierTableEquivalence1977(t *testing.T) {
 	oldTier := func(limitMB int) int {
 		for _, tier := range []int{128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536} {
@@ -5266,7 +5427,12 @@ func TestTierTableEquivalence1977(t *testing.T) {
 		}
 		return 65536
 	}
-	oldMaxConn := func(mode string, ml int) int {
+	newMaxConn := func(mode string, ml int) int {
+		// 1979 delimit: unlimited above the survival gate
+		// except eco (self-selected halved budget).
+		if ml > 160 && mode != "eco" {
+			return 0
+		}
 		base := oldTier(ml) * 2
 		if base < 128 {
 			base = 128
@@ -5301,7 +5467,7 @@ func TestTierTableEquivalence1977(t *testing.T) {
 		}
 		return base
 	}
-	oldHY2Cap := func(mode string, limitMB int) int {
+	newHY2Cap := func(mode string, limitMB int) int {
 		if limitMB <= 160 {
 			base := 65
 			if normalizePerfMode(mode) == "eco" {
@@ -5309,14 +5475,11 @@ func TestTierTableEquivalence1977(t *testing.T) {
 			}
 			return base
 		}
-		base := oldTier(limitMB) + 1
-		if base > 2049 {
-			base = 2049
-		}
+		// 1979 delimit: flat 2049 above the gate.
 		if normalizePerfMode(mode) == "eco" {
-			return base / 2
+			return 2049 / 2
 		}
-		return base
+		return 2049
 	}
 	oldHY2Win := func(mode string, limitMB int) (int, int) {
 		if limitMB <= 160 {
@@ -5429,21 +5592,35 @@ func TestTierTableEquivalence1977(t *testing.T) {
 		return softMB, gcPercent
 	}
 	// Intentional behaviour changes on top of the
-	// equivalence refactor: B3 (auto soft floored at the
-	// 2047MB value (2015) in the 2G+ regime, balanced soft
-	// clamped to auto) and the seat4 static GC retune
-	// (auto 512 tier 200->120, 2G tier 400->600).
+	// equivalence refactor: B3 (balanced soft clamped to
+	// auto), the seat4 static GC retune, and 1979 delimit
+	// (auto/full above the survival gate: GCPercent -1,
+	// soft headroom 16-32MB at 256MB+ caps, the 2G+
+	// 64-128MB reserve deleted; balanced soft follows the
+	// raised auto soft where the clamp used to bind).
 	// newBudget is the post-change reference; it must
-	// differ from the 1977 reference only inside those
-	// domains (B3: auto caps 2048-2078, balanced caps
-	// >=2064; GC retune: auto caps 257-512 and
-	// 1025-2048), asserted per comparison below.
-	newAutoSoft := func(limitMB int) int {
-		softMB, _ := oldBudget(limitMB, "auto")
-		if limitMB >= 2048 && softMB < 2015 {
-			softMB = 2015
+	// differ from the 1977 reference only inside the
+	// delimit domains, asserted per comparison below.
+	clampH := func(h, lo, hi int) int {
+		if h < lo {
+			return lo
 		}
-		return softMB
+		if h > hi {
+			return hi
+		}
+		return h
+	}
+	newAutoSoft := func(limitMB int) int {
+		switch {
+		case limitMB < 128:
+			return limitMB - clampH(limitMB/8, 18, 32)
+		case limitMB == 128:
+			return 120
+		case limitMB <= 160:
+			return limitMB - clampH(limitMB/16, 8, 32)
+		default:
+			return limitMB - clampH(limitMB/16, 10, 32)
+		}
 	}
 	newBudget := func(limitMB int, mode string) (int, int) {
 		softMB, gcPercent := oldBudget(limitMB, mode)
@@ -5452,17 +5629,23 @@ func TestTierTableEquivalence1977(t *testing.T) {
 			if autoSoft := newAutoSoft(limitMB); softMB > autoSoft {
 				softMB = autoSoft
 			}
-		case "eco", "full":
-		default: // auto
-			if limitMB >= 2048 && softMB < 2015 {
-				softMB = 2015
+		case "eco":
+		case "full":
+			if limitMB > 160 {
+				gcPercent = -1
 			}
-			switch {
-			case limitMB > 256 && limitMB <= 512:
+		default: // auto
+			softMB = newAutoSoft(limitMB)
+			if limitMB > 160 {
+				gcPercent = -1
+			} else if limitMB > 256 && limitMB <= 512 {
 				gcPercent = 120
-			case limitMB > 1024 && limitMB <= 2048:
+			} else if limitMB > 1024 && limitMB <= 2048 {
 				gcPercent = 600
 			}
+		}
+		if softMB < 16 {
+			softMB = 16
 		}
 		return softMB, gcPercent
 	}
@@ -5485,7 +5668,7 @@ func TestTierTableEquivalence1977(t *testing.T) {
 			if got, want := httpSemForMode(mode, ml), oldHTTP(mode, ml); got != want {
 				t.Fatalf("httpSemForMode(%q,%d) = %d, want %d", mode, ml, got, want)
 			}
-			if got, want := hy2StreamCap(mode, ml), oldHY2Cap(mode, ml); got != want {
+			if got, want := hy2StreamCap(mode, ml), newHY2Cap(mode, ml); got != want {
 				t.Fatalf("hy2StreamCap(%q,%d) = %d, want %d", mode, ml, got, want)
 			}
 			gs, gc := hy2WindowMB(mode, ml)
@@ -5498,26 +5681,20 @@ func TestTierTableEquivalence1977(t *testing.T) {
 			if gs2 != ws2 || gc2 != wc2 {
 				t.Fatalf("memBudgetForMode(%d,%q) = %d/%d, want %d/%d", ml, mode, gs2, gc2, ws2, wc2)
 			}
-			// Outside the intentional domains the new
-			// reference must equal the 1977 reference
-			// exactly (pure equivalence); inside B3 only
-			// soft moves, inside the GC retune only GC.
+			// Outside the intentional delimit domains the
+			// new reference must equal the 1977 reference
+			// exactly (pure equivalence). Delimit domains:
+			// auto/full caps >160 (GC -1, auto soft
+			// headroom), balanced caps >=2064 (soft clamp
+			// against the raised auto soft), and the old
+			// seat4 GC retune inside auto caps 257-512 /
+			// 1025-2048 (subsumed by delimit GC -1).
 			os2, og2 := oldBudget(ml, mode)
-			autoLike := normalizePerfMode(mode) != "eco" &&
-				normalizePerfMode(mode) != "balanced" &&
-				normalizePerfMode(mode) != "full" // auto, "", bogus
-			b3 := (autoLike && ml >= 2048 && ml <= 2078) ||
-				(normalizePerfMode(mode) == "balanced" && ml >= 2064)
-			gcRetune := autoLike && ((ml > 256 && ml <= 512) ||
-				(ml > 1024 && ml <= 2048))
-			if !b3 && !gcRetune && (ws2 != os2 || wc2 != og2) {
-				t.Fatalf("budget diff outside intentional domains (%d,%q): new %d/%d old %d/%d", ml, mode, ws2, wc2, os2, og2)
-			}
-			if b3 && !gcRetune && wc2 != og2 {
-				t.Fatalf("B3 must not change GC (%d,%q): %d vs %d", ml, mode, wc2, og2)
-			}
-			if gcRetune && !b3 && ws2 != os2 {
-				t.Fatalf("GC retune must not change soft (%d,%q): %d vs %d", ml, mode, ws2, os2)
+			nm := normalizePerfMode(mode)
+			delimit := ((nm == "auto" || nm == "full" || nm == "") && ml > 160) ||
+				(nm == "balanced" && ml >= 2064)
+			if !delimit && (ws2 != os2 || wc2 != og2) {
+				t.Fatalf("budget diff outside delimit domains (%d,%q): new %d/%d old %d/%d", ml, mode, ws2, wc2, os2, og2)
 			}
 			// perIPCeil normalizes the mode; the old inline
 			// code compared the already-normalized perfMode.
@@ -5548,7 +5725,7 @@ func TestTierTableEquivalence1977(t *testing.T) {
 		}
 		for _, mode := range []string{"auto", "eco", "balanced", "full"} {
 			e := &engine{memLimitMB: ml, saved: settings{PerfMode: mode}}
-			if got, want := e.maxConn(), oldMaxConn(mode, ml); got != want {
+			if got, want := e.maxConn(), newMaxConn(mode, ml); got != want {
 				t.Fatalf("maxConn(%q,%d) = %d, want %d", mode, ml, got, want)
 			}
 			checked++
@@ -5583,15 +5760,17 @@ func TestMemBudgetMonotonicOrdering(t *testing.T) {
 				ml, softs["eco"], softs["balanced"], softs["auto"], softs["full"])
 		}
 	}
-	// Anchors that must not move: survival/256/3222 auto.
+	// Anchors: survival/256 unchanged; 1979 delimit soft
+	// headroom 16-32MB above the gate (3222 auto 3190).
 	for _, tc := range []struct {
 		limit int
 		mode  string
 		soft  int
 	}{
-		{128, "auto", 120}, {256, "auto", 240}, {3222, "auto", 3122},
-		{2047, "auto", 2015}, {2048, "auto", 2015}, {4096, "auto", 3968},
-		{3222, "balanced", 3122}, {4096, "balanced", 3968}, {8192, "balanced", 8064},
+		{128, "auto", 120}, {160, "auto", 150}, {161, "auto", 151},
+		{256, "auto", 240}, {3222, "auto", 3190},
+		{2047, "auto", 2015}, {2048, "auto", 2016}, {4096, "auto", 4064},
+		{3222, "balanced", 3174}, {4096, "balanced", 4048}, {8192, "balanced", 8144},
 	} {
 		if soft, _ := memBudgetForMode(tc.limit, tc.mode); soft != tc.soft {
 			t.Fatalf("memBudgetForMode(%d,%q) soft = %d, want %d", tc.limit, tc.mode, soft, tc.soft)
@@ -5604,10 +5783,12 @@ func TestMemBudgetMonotonicOrdering(t *testing.T) {
 func TestHY2AggCapsTiers(t *testing.T) {
 	t.Setenv("HY2_AGG_STREAMS", "")
 	for _, tc := range []struct{ limit, streams, perSource, sessions int }{
-		{96, 128, 128, 128}, {128, 128, 128, 128}, {160, 128, 128, 128},
-		{161, 512, 0, 512}, {256, 512, 0, 512}, {512, 1024, 0, 1024},
-		{1024, 2048, 0, 2048}, {2048, 4096, 0, 4096}, {3222, 8192, 0, 8192},
-		{8192, 8192, 0, 8192},
+		{96, 96, 96, 128}, {128, 96, 96, 128}, {160, 96, 96, 128},
+		// 1979 delimit: aggregate cap deleted above the gate
+		// (0 = unlimited), not flattened to 8192.
+		{161, 0, 0, 0}, {256, 0, 0, 0}, {512, 0, 0, 0},
+		{1024, 0, 0, 0}, {2048, 0, 0, 0}, {3222, 0, 0, 0},
+		{8192, 0, 0, 0},
 	} {
 		s, p, sess := hy2AggCaps(tc.limit)
 		if s != tc.streams || p != tc.perSource || sess != tc.sessions {
@@ -5615,18 +5796,34 @@ func TestHY2AggCapsTiers(t *testing.T) {
 				tc.limit, s, p, sess, tc.streams, tc.perSource, tc.sessions)
 		}
 	}
-	// Env escape: 0 = unlimited, >0 overrides streams+sessions.
+	// Env escape: 0 = unlimited, >0 overrides streams+
+	// per-source+sessions. The per-source assertions are
+	// the 1979 R3 regression: env 0/1000 on the survival
+	// tier used to leave perSource pinned at 96.
 	t.Setenv("HY2_AGG_STREAMS", "0")
-	if s, _, sess := hy2AggCaps(128); s != 0 || sess != 0 {
-		t.Fatalf("HY2_AGG_STREAMS=0 must be unlimited, got %d/%d", s, sess)
+	if s, p, sess := hy2AggCaps(128); s != 0 || p != 0 || sess != 0 {
+		t.Fatalf("HY2_AGG_STREAMS=0 must be unlimited incl per-source, got %d/%d/%d", s, p, sess)
 	}
 	t.Setenv("HY2_AGG_STREAMS", "7")
 	if s, p, sess := hy2AggCaps(128); s != 7 || sess != 7 || p != 7 {
 		t.Fatalf("HY2_AGG_STREAMS=7 = %d/%d/%d, want 7/7/7", s, p, sess)
 	}
+	t.Setenv("HY2_AGG_STREAMS", "1000")
+	if s, p, sess := hy2AggCaps(128); s != 1000 || p != 1000 || sess != 1000 {
+		t.Fatalf("HY2_AGG_STREAMS=1000 = %d/%d/%d, want 1000/1000/1000", s, p, sess)
+	}
+	if s, p, sess := hy2AggCaps(3222); s != 1000 || p != 1000 || sess != 1000 {
+		t.Fatalf("HY2_AGG_STREAMS=1000 big tier = %d/%d/%d, want 1000/1000/1000", s, p, sess)
+	}
 	t.Setenv("HY2_AGG_STREAMS", "junk")
-	if s, _, _ := hy2AggCaps(128); s != 128 {
+	if s, _, _ := hy2AggCaps(128); s != 96 {
 		t.Fatalf("junk env must fall back to tier value, got %d", s)
+	}
+	// Owner-set cap binds above the gate too, per-source
+	// synced with it (R3: env moves all three caps).
+	t.Setenv("HY2_AGG_STREAMS", "8192")
+	if s, p, sess := hy2AggCaps(256); s != 8192 || p != 8192 || sess != 8192 {
+		t.Fatalf("HY2_AGG_STREAMS=8192 at 256 = %d/%d/%d, want 8192/8192/8192", s, p, sess)
 	}
 }
 
@@ -5769,27 +5966,13 @@ func TestTCPSndCapProbeAndTiers(t *testing.T) {
 // 1978 HY2 default BBR flip (seat6/seat7 evidence): unfilled
 // or cleared both sides = 0/0 + ignore_client_bandwidth
 // (double BBR, declarations ignored); any explicit side
-// keeps Brutal; single-side 0 is not single-side BBR for
-// declaring clients, so the inbound keeps the filled side
-// and no ignore flag. RED LINE invariant across every
+// keeps Brutal; single-side is asymmetric for our own
+// subscription (up-only double BBR, down-only down Brutal +
+// up BBR), so the inbound keeps the filled side and no
+// ignore flag. RED LINE invariant across every
 // combination: ignore never ships with an mbps field
 // (upstream refuses auth behind the masquerade otherwise).
 func TestHY2DefaultBBR1978(t *testing.T) {
-	inbound := func(e *engine) map[string]any {
-		var cfg struct {
-			Inbounds []map[string]any `json:"inbounds"`
-		}
-		if err := json.Unmarshal(e.buildBoxConfig(), &cfg); err != nil {
-			t.Fatal(err)
-		}
-		for _, in := range cfg.Inbounds {
-			if in["tag"] == "hy2" {
-				return in
-			}
-		}
-		t.Fatal("no hy2 inbound")
-		return nil
-	}
 	for _, tc := range []struct {
 		name        string
 		up, down    string
@@ -5811,7 +5994,7 @@ func TestHY2DefaultBBR1978(t *testing.T) {
 		e := testEngine()
 		e.saved.HY2Up, e.saved.HY2Down = tc.up, tc.down
 		e.saved.HY2UpCleared, e.saved.HY2DownCleared = tc.upCleared, tc.downCleared
-		in := inbound(e)
+		in := hy2InboundCfg(t, e)
 		_, hasUp := in["up_mbps"]
 		_, hasDown := in["down_mbps"]
 		if in["ignore_client_bandwidth"] == true && (hasUp || hasDown) {
@@ -5835,4 +6018,442 @@ func TestHY2DefaultBBR1978(t *testing.T) {
 	if eff := e.effective(); eff.HY2ClientUp != 0 || eff.HY2ClientDown != 0 {
 		t.Fatalf("cleared must resolve 0/0, got %d/%d", eff.HY2ClientUp, eff.HY2ClientDown)
 	}
+}
+
+// ===== 1979 delimit (seat7): connection caps deleted =====
+
+// Above the survival gate auto/balanced/full admit without
+// a total, per-source, or HTTP sub-pool cap; counting
+// still runs so a live switch to a capped form binds
+// against the true total. Owner-set max_conn and
+// MAX_CONN_PER_IP keep their caps; survival and eco keep
+// theirs; the loopback reserve always holds.
+func TestDelimit1979ConnGovernor(t *testing.T) {
+	t.Setenv("MAX_CONN_PER_IP", "")
+	for _, mode := range []string{"", "auto", "balanced", "full"} {
+		e := &engine{memLimitMB: 256, connGov: newConnGovernor(),
+			saved: settings{PerfMode: mode}}
+		for i := 0; i < 5000; i++ {
+			if !e.acquireConnKey("peer:203.0.113.9") {
+				t.Fatalf("mode %q: same-source acquire %d refused above gate", mode, i)
+			}
+			if !e.markConnHTTP("peer:203.0.113.9") {
+				t.Fatalf("mode %q: HTTP mark %d refused above gate", mode, i)
+			}
+		}
+		if e.connGov.total != 5000 || e.connGov.http != 5000 {
+			t.Fatalf("mode %q: counting stopped: total=%d http=%d", mode, e.connGov.total, e.connGov.http)
+		}
+		// Live switch to an owner cap binds at once.
+		e.saved.MaxConn = "5000"
+		if e.acquireConnKey("peer:203.0.113.10") {
+			t.Fatalf("mode %q: live max_conn=5000 must refuse past total", mode)
+		}
+	}
+	// Owner-set max_conn keeps per-source + HTTP sub-pool.
+	e := &engine{memLimitMB: 3222, connGov: newConnGovernor(),
+		saved: settings{MaxConn: "8"}}
+	for i := 0; i < 6; i++ {
+		key := "peer:192.0.2." + strconv.Itoa(i+1)
+		if !e.acquireConnKey(key) || !e.markConnHTTP(key) {
+			t.Fatalf("manual-cap http acquire %d must succeed", i)
+		}
+	}
+	if e.markConnHTTP("peer:192.0.2.99") {
+		t.Fatal("manual-cap HTTP sub-pool must reserve proxy capacity")
+	}
+	// MAX_CONN_PER_IP binds even with an unlimited total.
+	t.Setenv("MAX_CONN_PER_IP", "3")
+	e2 := &engine{memLimitMB: 256, connGov: newConnGovernor()}
+	for i := 0; i < 3; i++ {
+		if !e2.acquireConnKey("peer:198.51.100.1") {
+			t.Fatalf("per-IP override acquire %d must succeed", i)
+		}
+	}
+	if e2.acquireConnKey("peer:198.51.100.1") {
+		t.Fatal("MAX_CONN_PER_IP=3 must refuse the 4th from one source")
+	}
+	if !e2.acquireConnKey("peer:198.51.100.2") {
+		t.Fatal("other source must pass under per-IP override")
+	}
+	t.Setenv("MAX_CONN_PER_IP", "")
+	// Survival tier unchanged: total 128, per-source 64,
+	// HTTP sub-pool 96, loopback reserve 8.
+	e3 := &engine{memLimitMB: 128, connGov: newConnGovernor()}
+	for i := 0; i < 64; i++ {
+		if !e3.acquireConnKey("peer:203.0.113.1") {
+			t.Fatalf("survival per-source acquire %d must succeed", i)
+		}
+	}
+	if e3.acquireConnKey("peer:203.0.113.1") {
+		t.Fatal("survival per-source cap 64 must refuse")
+	}
+	for i := 0; i < 8; i++ {
+		if !e3.acquireConnKey("loop") {
+			t.Fatalf("loopback reserve acquire %d must succeed", i)
+		}
+	}
+	if e3.acquireConnKey("loop") {
+		t.Fatal("loopback reserve cap 8 must refuse")
+	}
+	// Eco above the gate keeps its halved budget + sub-caps.
+	e4 := &engine{memLimitMB: 256, connGov: newConnGovernor(),
+		saved: settings{PerfMode: "eco"}}
+	if got := e4.maxConn(); got != 256 {
+		t.Fatalf("eco 256 maxConn = %d, want 256", got)
+	}
+	for i := 0; i < 128; i++ {
+		if !e4.acquireConnKey("peer:203.0.113.7") {
+			t.Fatalf("eco per-source acquire %d must succeed", i)
+		}
+	}
+	if e4.acquireConnKey("peer:203.0.113.7") {
+		t.Fatal("eco per-source cap (half of 256) must refuse")
+	}
+	// Console copy states the new semantics truthfully.
+	page := testEngine().consolePage()
+	for _, want := range []string{"没填不限", "单连接 2049 流", "mem_gc<0?'自动'"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("console page missing %q", want)
+		}
+	}
+}
+
+// ===== 1979 R1/R2 regression (seat4 audit of 1978) =====
+
+// R1: a negative probe verdict must not stick. The startup
+// probe could run before wmem_max was raised (stock ~208KiB
+// < 256KiB set value) and the cached verdict then kept the
+// cap off for the process lifetime on writable-/proc
+// survival panels. refreshAggCaps now re-probes every call;
+// ordering (floor raise before probe) lives in
+// refreshMemBudget/startBox.
+func TestTCPSndCapReprobeNotSticky1979(t *testing.T) {
+	t.Setenv("TCP_SND_CAP_KIB", "")
+	tcpCapMu.Lock()
+	oldProbed, oldVerdict, oldBytes := tcpCapProbed, tcpCapVerdict, tcpCapBytes
+	tcpCapMu.Unlock()
+	oldProbe := tcpSndCapProbeFn
+	oldS, oldP, oldSess := hy2Agg.streamLimit, hy2Agg.perSourceLim, hy2Agg.sessionLimit
+	defer func() {
+		tcpSndCapProbeFn = oldProbe
+		tcpCapMu.Lock()
+		tcpCapProbed, tcpCapVerdict, tcpCapBytes = oldProbed, oldVerdict, oldBytes
+		tcpCapMu.Unlock()
+		hy2Agg.setLimits(oldS, oldP, oldSess)
+	}()
+	verdict := false
+	probes := 0
+	tcpSndCapProbeFn = func(setBytes int) bool {
+		probes++
+		if setBytes != 256<<10 {
+			t.Errorf("probe setBytes = %d, want %d", setBytes, 256<<10)
+		}
+		return verdict
+	}
+	// Negative first (pre-raise wmem_max), same want refresh
+	// after the raise must re-probe and activate.
+	refreshAggCaps(128)
+	if activeTCPSndCap() != 0 {
+		t.Fatal("cap active despite negative probe")
+	}
+	verdict = true
+	refreshAggCaps(128)
+	if got := activeTCPSndCap(); got != 256<<10 {
+		t.Fatalf("cap stuck off after negative verdict: active=%d want %d", got, 256<<10)
+	}
+	// And the reverse: wmem_max lowered externally must turn
+	// a positive verdict off, not leave clamped setsockopts.
+	verdict = false
+	refreshAggCaps(128)
+	if activeTCPSndCap() != 0 {
+		t.Fatal("cap stayed on after probe turned negative")
+	}
+	if probes != 3 {
+		t.Fatalf("probe ran %d times for 3 refreshes, want every refresh", probes)
+	}
+	// Real-probe shape: seed the exact stuck state the old
+	// code produced and confirm a refresh recovers where the
+	// host ceiling allows the set.
+	tcpSndCapProbeFn = oldProbe
+	if tcpSndCapProbe(256 << 10) {
+		tcpCapMu.Lock()
+		tcpCapProbed, tcpCapVerdict, tcpCapBytes = 256<<10, false, 0
+		tcpCapMu.Unlock()
+		refreshAggCaps(128)
+		if got := activeTCPSndCap(); got != 256<<10 {
+			t.Fatalf("real probe: cap stuck off, active=%d", got)
+		}
+	}
+}
+
+// Fake inner implementing every optional interface upstream
+// direct implements, recording forwards (R2).
+type fakeDirectOutbound struct {
+	started        []adapter.StartStage
+	ifaceUpdated   int
+	preMatch       int
+	dialParallel   int
+	dialParallelNW int
+	listenSerial   int
+	listenDest     int
+	// dialTarget, when set, is dialed for real so the cap
+	// setsockopt is observable on the returned conn.
+	dialTarget string
+}
+
+func (f *fakeDirectOutbound) Type() string           { return "direct" }
+func (f *fakeDirectOutbound) Tag() string            { return "direct" }
+func (f *fakeDirectOutbound) Network() []string      { return []string{"tcp", "udp", "icmp"} }
+func (f *fakeDirectOutbound) Dependencies() []string { return nil }
+func (f *fakeDirectOutbound) dial() (net.Conn, error) {
+	if f.dialTarget != "" {
+		return net.Dial("tcp", f.dialTarget)
+	}
+	c1, _ := net.Pipe()
+	return c1, nil
+}
+func (f *fakeDirectOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return f.dial()
+}
+func (f *fakeDirectOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return net.ListenPacket("udp", "127.0.0.1:0")
+}
+func (f *fakeDirectOutbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	f.started = append(f.started, stage)
+	return nil
+}
+func (f *fakeDirectOutbound) InterfaceUpdated(ctx context.Context) { f.ifaceUpdated++ }
+func (f *fakeDirectOutbound) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
+	f.preMatch++
+	return adapter.PreMatchFlow
+}
+func (f *fakeDirectOutbound) PortAddresses() (netip.Addr, netip.Addr) {
+	return netip.IPv4Unspecified(), netip.IPv6Unspecified()
+}
+func (f *fakeDirectOutbound) PortMTU() uint32                     { return 1500 }
+func (f *fakeDirectOutbound) AttachReturn(tun.Return) error       { return nil }
+func (f *fakeDirectOutbound) DetachReturn(tun.Return) error       { return nil }
+func (f *fakeDirectOutbound) WritePackets(packets [][]byte) error { return nil }
+func (f *fakeDirectOutbound) IsEmpty() bool                       { return true }
+func (f *fakeDirectOutbound) DialParallel(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr) (net.Conn, error) {
+	f.dialParallel++
+	return f.dial()
+}
+func (f *fakeDirectOutbound) DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *sbconst.NetworkStrategy, fallbackDelay time.Duration) (net.Conn, error) {
+	f.dialParallelNW++
+	return f.dial()
+}
+func (f *fakeDirectOutbound) ListenSerialNetworkPacket(ctx context.Context, destination M.Socksaddr, destinationAddresses []netip.Addr, strategy *sbconst.NetworkStrategy) (net.PacketConn, netip.Addr, error) {
+	f.listenSerial++
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	return pc, netip.MustParseAddr("203.0.113.1"), err
+}
+func (f *fakeDirectOutbound) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
+	f.listenDest++
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	return pc, netip.MustParseAddr("203.0.113.2"), err
+}
+
+// R2: the wrapper must expose and forward every optional
+// interface of the inner direct outbound; embedding the
+// interface alone shadowed all of them (Lifecycle.Start
+// never ran, parallel dial and packet-destination semantics
+// lost, on every tier).
+func TestCappedDirectOutboundForwardsInterfaces1979(t *testing.T) {
+	inner := &fakeDirectOutbound{}
+	var out adapter.Outbound = &cappedDirectOutbound{Outbound: inner}
+	lifecycle, ok := out.(adapter.Lifecycle)
+	if !ok {
+		t.Fatal("wrapper does not implement adapter.Lifecycle")
+	}
+	if err := lifecycle.Start(adapter.StartStatePostStart, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(inner.started) != 1 || inner.started[0] != adapter.StartStatePostStart {
+		t.Fatalf("Start not forwarded: %v", inner.started)
+	}
+	listener, ok := out.(adapter.InterfaceUpdateListener)
+	if !ok {
+		t.Fatal("wrapper does not implement InterfaceUpdateListener")
+	}
+	listener.InterfaceUpdated(context.Background())
+	if inner.ifaceUpdated != 1 {
+		t.Fatal("InterfaceUpdated not forwarded")
+	}
+	flow, ok := out.(adapter.FlowOutbound)
+	if !ok {
+		t.Fatal("wrapper does not implement FlowOutbound")
+	}
+	if flow.PreMatchFlow("icmp", netip.MustParseAddr("203.0.113.1")) != adapter.PreMatchFlow || inner.preMatch != 1 {
+		t.Fatal("PreMatchFlow not forwarded")
+	}
+	if v4, v6 := flow.PortAddresses(); !v4.Is4() || !v6.Is6() {
+		t.Fatalf("PortAddresses = %v/%v", v4, v6)
+	}
+	if flow.PortMTU() != 1500 || flow.AttachReturn(nil) != nil || flow.DetachReturn(nil) != nil || flow.WritePackets(nil) != nil {
+		t.Fatal("tun.Port forwards broken")
+	}
+	parallel, ok := out.(N.ParallelDialer)
+	if !ok {
+		t.Fatal("wrapper does not implement N.ParallelDialer")
+	}
+	dst := M.ParseSocksaddr("203.0.113.1:443")
+	addrs := []netip.Addr{netip.MustParseAddr("203.0.113.1")}
+	conn, err := parallel.DialParallel(context.Background(), "tcp", dst, addrs)
+	if err != nil || conn == nil || inner.dialParallel != 1 {
+		t.Fatalf("DialParallel not forwarded: conn=%v err=%v calls=%d", conn, err, inner.dialParallel)
+	}
+	_ = conn.Close()
+	parallelNW, ok := out.(dialer.ParallelNetworkDialer)
+	if !ok {
+		t.Fatal("wrapper does not implement ParallelNetworkDialer")
+	}
+	conn, err = parallelNW.DialParallelNetwork(context.Background(), "tcp", dst, addrs, nil, 0)
+	if err != nil || conn == nil || inner.dialParallelNW != 1 {
+		t.Fatalf("DialParallelNetwork not forwarded: err=%v calls=%d", err, inner.dialParallelNW)
+	}
+	_ = conn.Close()
+	pc, addr, err := parallelNW.ListenSerialNetworkPacket(context.Background(), dst, addrs, nil)
+	if err != nil || inner.listenSerial != 1 || addr.String() != "203.0.113.1" {
+		t.Fatalf("ListenSerialNetworkPacket not forwarded: addr=%v err=%v calls=%d", addr, err, inner.listenSerial)
+	}
+	_ = pc.Close()
+	packetDest, ok := out.(dialer.PacketDialerWithDestination)
+	if !ok {
+		t.Fatal("wrapper does not implement PacketDialerWithDestination")
+	}
+	pc, addr, err = packetDest.ListenPacketWithDestination(context.Background(), dst)
+	if err != nil || inner.listenDest != 1 || addr.String() != "203.0.113.2" {
+		t.Fatalf("ListenPacketWithDestination not forwarded: addr=%v err=%v calls=%d", addr, err, inner.listenDest)
+	}
+	_ = pc.Close()
+	directDialer, ok := out.(dialer.DirectDialer)
+	if !ok || !directDialer.IsEmpty() {
+		t.Fatal("wrapper does not forward IsEmpty")
+	}
+}
+
+// R2 cap leg: parallel dial paths must apply the send cap
+// to the winning conn, not bypass it. Observed via
+// SO_SNDBUF readback on a conn to a non-loopback local
+// address (loopback is cap-exempt by design).
+func TestCappedDirectOutboundParallelCap1979(t *testing.T) {
+	var localIP netip.Addr
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok {
+				if addr, ok := netip.AddrFromSlice(ipnet.IP); ok && addr.Unmap().Is4() && !addr.IsLoopback() {
+					addr = addr.Unmap()
+					localIP = addr
+					break
+				}
+			}
+		}
+	}
+	if !localIP.IsValid() {
+		t.Skip("no non-loopback IPv4 interface to observe the cap on")
+	}
+	if !tcpSndCapProbe(256 << 10) {
+		t.Skip("host wmem_max too small for the cap set to take")
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(localIP.String(), "0"))
+	if err != nil {
+		t.Skipf("cannot listen on %v: %v", localIP, err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	tcpCapMu.Lock()
+	oldBytes := tcpCapBytes
+	tcpCapBytes = 256 << 10
+	tcpCapMu.Unlock()
+	defer func() {
+		tcpCapMu.Lock()
+		tcpCapBytes = oldBytes
+		tcpCapMu.Unlock()
+	}()
+	inner := &fakeDirectOutbound{dialTarget: ln.Addr().String()}
+	w := &cappedDirectOutbound{Outbound: inner}
+	dst := M.ParseSocksaddr(ln.Addr().String())
+	addrs := []netip.Addr{localIP}
+	for _, tc := range []struct {
+		name string
+		dial func() (net.Conn, error)
+	}{
+		{"DialContext", func() (net.Conn, error) { return w.DialContext(context.Background(), "tcp", dst) }},
+		{"DialParallel", func() (net.Conn, error) { return w.DialParallel(context.Background(), "tcp", dst, addrs) }},
+		{"DialParallelNetwork", func() (net.Conn, error) {
+			return w.DialParallelNetwork(context.Background(), "tcp", dst, addrs, nil, 0)
+		}},
+	} {
+		conn, err := tc.dial()
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		sc, ok := conn.(syscall.Conn)
+		if !ok {
+			t.Fatalf("%s: conn is not syscall.Conn", tc.name)
+		}
+		raw, err := sc.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got int
+		var gotErr error
+		_ = raw.Control(func(fd uintptr) {
+			got, gotErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF)
+		})
+		_ = conn.Close()
+		if gotErr != nil {
+			t.Fatal(gotErr)
+		}
+		// Kernel reports double the set value; autotune
+		// default on a fresh conn is far below this.
+		if got < 2*(256<<10) {
+			t.Fatalf("%s: SO_SNDBUF readback %d, cap not applied (want >= %d)", tc.name, got, 2*(256<<10))
+		}
+	}
+}
+
+// R2 fallback: an inner without the optional interfaces
+// (never upstream direct) must degrade safely, not panic.
+type bareDirectOutbound struct{ adapter.Outbound }
+
+func TestCappedDirectOutboundBareInnerFallback1979(t *testing.T) {
+	inner := &fakeDirectOutbound{}
+	// bareDirectOutbound embeds the interface, hiding the
+	// fake's optional methods behind the interface value.
+	w := &cappedDirectOutbound{Outbound: &bareDirectOutbound{Outbound: inner}}
+	if err := w.Start(adapter.StartStateStart, nil); err != nil {
+		t.Fatal(err)
+	}
+	w.InterfaceUpdated(context.Background())
+	if w.PreMatchFlow("icmp", netip.MustParseAddr("203.0.113.1")) != adapter.PreMatchContinue {
+		t.Fatal("bare inner PreMatchFlow must continue")
+	}
+	if w.IsEmpty() {
+		t.Fatal("bare inner IsEmpty must be false")
+	}
+	if w.AttachReturn(nil) == nil || w.WritePackets(nil) == nil {
+		t.Fatal("bare inner flow writes must error, not panic/succeed")
+	}
+	dst := M.ParseSocksaddr("203.0.113.1:443")
+	conn, err := w.DialParallel(context.Background(), "tcp", dst, nil)
+	if err != nil || conn == nil {
+		t.Fatalf("bare inner DialParallel fallback: %v", err)
+	}
+	_ = conn.Close()
+	pc, addr, err := w.ListenPacketWithDestination(context.Background(), dst)
+	if err != nil || addr.IsValid() {
+		t.Fatalf("bare inner ListenPacketWithDestination fallback: addr=%v err=%v", addr, err)
+	}
+	_ = pc.Close()
 }
