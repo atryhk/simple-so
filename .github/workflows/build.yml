@@ -147,6 +147,7 @@ jobs:
           # the launcher and engine defaults, or the downgrade
           # guard would compare against a stale number.
           v="$(tr -d ' \n' < version.txt)"
+          case "$v" in ''|*[!0-9]*|?????????????*) echo "::error::version.txt not a 1-12 digit build number: $v"; exit 1;; esac
           grep -q "^_BUILD_VERSION = $v\$" launcher/app.py
           grep -q "^const BUILD_VERSION = $v;\$" launcher/app.js
           grep -q "^const BUILD_VERSION = $v;\$" launcher/index.js
@@ -256,6 +257,7 @@ jobs:
         run: |
           set -uo pipefail
           local_v="$(tr -d ' \n' < version.txt)"
+          case "$local_v" in ''|*[!0-9]*|?????????????*) echo "::error::version.txt not a 1-12 digit build number: $local_v"; exit 1;; esac
           # Head gate: rerun of an old run (same version) must
           # not clobber newer same-version content.
           head_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha 2>/dev/null || true)"

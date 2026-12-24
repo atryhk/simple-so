@@ -1990,13 +1990,16 @@ var hy2Agg = newAggBudget()
 // SO_RCVBUF is clamped by the negotiated window scale.
 // TCP_SND_CAP_KIB overrides (0 = disabled, keep autotune).
 func tcpSndCapBytes(limitMB int) int {
-	if limitMB > survivalMaxMB {
-		return 0
-	}
+	// Owner-set escape hatch binds at every size (1985: it
+	// used to sit behind the survival gate, dead at 129MB+
+	// despite the documented owner-set rule). 0 = disabled.
 	if v := strings.TrimSpace(envGet("TCP_SND_CAP_KIB")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 1<<20 {
 			return n << 10
 		}
+	}
+	if limitMB > survivalMaxMB {
+		return 0
 	}
 	return 256 << 10
 }
@@ -3952,8 +3955,13 @@ func (e *engine) monitorState() map[string]any {
 			"name": name, "rx_bps": int64(irx), "tx_bps": int64(itx),
 			"rx_total": cur[0], "tx_total": cur[1]})
 	}
-	monPrevCPU, monPrevNet, monPrevAt = [2]uint64{ct, ci}, [2]uint64{rx, tx}, now
-	monPrevIfaces = ifaces
+	// Refresh the rate baseline only on a usable interval:
+	// sub-200ms polling used to advance it every call, so
+	// rates froze at stale values until a longer gap.
+	if monPrevAt.IsZero() || now.Sub(monPrevAt).Seconds() > 0.2 {
+		monPrevCPU, monPrevNet, monPrevAt = [2]uint64{ct, ci}, [2]uint64{rx, tx}, now
+		monPrevIfaces = ifaces
+	}
 	cpu, rxr, txr := monCPU, monRxRate, monTxRate
 	// Server-side history: a page refresh re-reads the ring
 	// instead of restarting the sparkline from empty.
@@ -4575,7 +4583,8 @@ func ownTempName(name string) bool {
 		return ok && allDigits(pid) && len(hex) == 12 && allLowerHex(hex)
 	}
 	if strings.HasPrefix(name, ".tmp-") {
-		return allLowerHex(name[len(".tmp-"):])
+		rest := name[len(".tmp-"):]
+		return len(rest) == 12 && allLowerHex(rest)
 	}
 	if i := strings.LastIndex(name, ".tmp-"); i > 0 {
 		pid, hex, ok := strings.Cut(name[i+len(".tmp-"):], "-")
@@ -6463,6 +6472,21 @@ func extractDebLibs(deb []byte, libDir, fontDir string) error {
 		}
 		target := filepath.Join(dir, base)
 		switch h.Typeflag {
+		case tar.TypeLink:
+			// Hard link to another member: flattened by
+			// basename it is a symlink to that basename,
+			// with the same self-loop guard as symlinks.
+			// Silently dropping it left sonames missing and
+			// the smoke loop reinstalling the same package.
+			if filepath.Base(h.Linkname) == base {
+				continue
+			}
+			if info, err := os.Lstat(target); err == nil &&
+				info.Mode()&os.ModeSymlink == 0 {
+				continue
+			}
+			_ = os.Remove(target)
+			_ = os.Symlink(filepath.Base(h.Linkname), target)
 		case tar.TypeSymlink:
 			// Flattening collision: libnss3 ships the real
 			// libfreebl3.so/.chk in the arch dir AND symlinks
@@ -6569,8 +6593,34 @@ func extractDebTree(deb []byte, dest string) error {
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
+		case tar.TypeLink:
+			// Hard link: point at the in-tree target member.
+			// Linkname is archive-root-relative; refuse
+			// escapes, link relative so the tree relocates.
+			linkTarget := filepath.Join(dest, filepath.Clean("/"+h.Linkname))
+			if linkTarget != dest && !strings.HasPrefix(linkTarget, dest+string(filepath.Separator)) {
+				continue
+			}
+			rel, err := filepath.Rel(filepath.Dir(target), linkTarget)
+			if err != nil {
+				continue
+			}
+			_ = os.MkdirAll(filepath.Dir(target), 0o755)
+			_ = os.Remove(target)
+			_ = os.Symlink(rel, target)
 		case tar.TypeSymlink:
 			if filepath.IsAbs(h.Linkname) {
+				// Absolute in-package link (/usr/lib/...):
+				// rewrite into the tree instead of dropping
+				// the soname silently.
+				linkTarget := filepath.Join(dest, filepath.Clean(h.Linkname))
+				rel, err := filepath.Rel(filepath.Dir(target), linkTarget)
+				if err != nil {
+					continue
+				}
+				_ = os.MkdirAll(filepath.Dir(target), 0o755)
+				_ = os.Remove(target)
+				_ = os.Symlink(rel, target)
 				continue
 			}
 			// Lexically resolve the link target inside dest:
@@ -6744,8 +6794,13 @@ func smokeBrowser(bin, root string, args ...string) (string, error) {
 		}
 		return nil
 	}
-	out, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out)), err
+	// Capped tail, not CombinedOutput: a spewing binary must
+	// not eat hundreds of MB inside the 15s window; the
+	// loader missing-lib line rides at the tail.
+	out := &tailBuffer{}
+	cmd.Stdout, cmd.Stderr = out, out
+	err := cmd.Run()
+	return strings.TrimSpace(out.snapshot()), err
 }
 
 func ensureBrowserLibs(bin, root string, client *http.Client) (string, error) {
@@ -7015,6 +7070,21 @@ func ensureXvfb(client *http.Client) (string, string, string, error) {
 		if err := os.Rename(tmpBin, bin); err != nil {
 			_ = os.Remove(tmpBin)
 			return "", "", "", err
+		}
+	}
+	// Heal partial installs: a crash mid-install can leave
+	// an unpatched Xvfb (still pointing at /usr/bin/xkbcomp)
+	// that the three-file completeness gate waves through
+	// forever. Check the patch marker every ensure and
+	// re-patch in place when missing.
+	if raw, err := os.ReadFile(bin); err == nil {
+		if patched, ok := patchXvfbBytes(raw); ok && string(patched) != string(raw) {
+			tmpBin := bin + ".tmp-patch"
+			if err := os.WriteFile(tmpBin, patched, 0o755); err == nil {
+				if err := os.Rename(tmpBin, bin); err != nil {
+					_ = os.Remove(tmpBin)
+				}
+			}
 		}
 	}
 	// Always (re)write the xkbcomp wrapper, healing installs
@@ -9468,6 +9538,47 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 			return
 		}
 	}
+	// Guard transition must run even when the tunnel form
+	// also changed in the same save (1985: the tunnelChanged
+	// early return used to skip it, leaving stale probe
+	// counts and a held registration).
+	applyGuardTransition := func() {
+		// Guard just switched: say the new mode out loud. Off
+		// publishes a registered tunnel now instead of leaving
+		// nodes held until a reconnect; on hands the tunnel to
+		// the probe loop, which withdraws/restarts only on its
+		// strict thresholds. Either way it applies immediately,
+		// no connector restart for the switch itself.
+		e.mu.Lock()
+		launcherProbe := e.launcher.TunnelProbe
+		e.mu.Unlock()
+		wasOn := e.cfgBool(old.TunnelProbe, launcherProbe, []string{"ARGO_PROBE"}, false)
+		nowOn := e.cfgBool(next.TunnelProbe, launcherProbe, []string{"ARGO_PROBE"}, false)
+		if wasOn != nowOn {
+			e.mu.Lock()
+			e.tunnelGuardGen++
+			e.mu.Unlock()
+			logf("site: remote guard %s", e.tunnelGuardMode())
+		}
+		if !wasOn && nowOn {
+			// Strict mode starts now: inherited hands-off
+			// verified must re-prove data plane immediately.
+			e.mu.Lock()
+			var vh string
+			var ve uint64
+			spawnVerify := false
+			if e.tunnelHost != "" && e.tunnelUp {
+				e.tunnelVerified = false
+				e.tunnelVerifyKey = ""
+				vh, ve, spawnVerify = e.maybeVerifyTunnelLocked()
+			}
+			e.mu.Unlock()
+			if spawnVerify {
+				spawn("remote-verify", func() { e.verifyTunnel(vh, ve) })
+			}
+		}
+		e.verifyOnProbeOff()
+	}
 	if tunnelChanged {
 		// Migrate state before publishing: withdraw the old
 		// tunnel form first, then restart the connector. The TG
@@ -9479,45 +9590,12 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 		e.tunnelDataFails, e.tunnelDataAlarm = 0, false
 		e.tunnelEpoch++
 		e.mu.Unlock()
+		applyGuardTransition()
 		e.publishNodes()
 		e.restartTunnel()
 		return
 	}
-	// Guard just switched: say the new mode out loud. Off
-	// publishes a registered tunnel now instead of leaving
-	// nodes held until a reconnect; on hands the tunnel to
-	// the probe loop, which withdraws/restarts only on its
-	// strict thresholds. Either way it applies immediately,
-	// no connector restart for the switch itself.
-	e.mu.Lock()
-	launcherProbe := e.launcher.TunnelProbe
-	e.mu.Unlock()
-	wasOn := e.cfgBool(old.TunnelProbe, launcherProbe, []string{"ARGO_PROBE"}, false)
-	nowOn := e.cfgBool(next.TunnelProbe, launcherProbe, []string{"ARGO_PROBE"}, false)
-	if wasOn != nowOn {
-		e.mu.Lock()
-		e.tunnelGuardGen++
-		e.mu.Unlock()
-		logf("site: remote guard %s", e.tunnelGuardMode())
-	}
-	if !wasOn && nowOn {
-		// Strict mode starts now: inherited hands-off
-		// verified must re-prove data plane immediately.
-		e.mu.Lock()
-		var vh string
-		var ve uint64
-		spawnVerify := false
-		if e.tunnelHost != "" && e.tunnelUp {
-			e.tunnelVerified = false
-			e.tunnelVerifyKey = ""
-			vh, ve, spawnVerify = e.maybeVerifyTunnelLocked()
-		}
-		e.mu.Unlock()
-		if spawnVerify {
-			spawn("remote-verify", func() { e.verifyTunnel(vh, ve) })
-		}
-	}
-	e.verifyOnProbeOff()
+	applyGuardTransition()
 	e.publishNodes()
 }
 

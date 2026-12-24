@@ -37,6 +37,7 @@ jobs:
           # Launcher duplicates are generated, not stored.
           python3 tools/gen_launcher.py
           v="$(tr -d ' \n' < version.txt)"
+          case "$v" in ''|*[!0-9]*|?????????????*) echo "::error::version.txt not a 1-12 digit build number: $v"; exit 1;; esac
           grep -q "^_BUILD_VERSION = $v\$" launcher/app.py
           grep -q "^const BUILD_VERSION = $v;\$" launcher/app.js
           grep -q "^const BUILD_VERSION = $v;\$" launcher/index.js
@@ -100,6 +101,7 @@ jobs:
           # launcher (a launcher-only bump can be newer than
           # the manifest); unreadable remote state fails closed.
           v="$(tr -d ' \n' < version.txt)"
+          case "$v" in ''|*[!0-9]*|?????????????*) echo "::error::version.txt not a 1-12 digit build number: $v"; exit 1;; esac
           # Head gate: rerun of an old run (same version) must
           # not clobber newer same-version content.
           head_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha 2>/dev/null || true)"
@@ -114,6 +116,7 @@ jobs:
             --dir /tmp/rel-launcher --clobber >/dev/null
           rv="$(grep -oE '^_BUILD_VERSION = [0-9]+' /tmp/rel-launcher/app.py | grep -oE '[0-9]+' || true)"
           mv="$(python3 -c "import json;print(json.load(open('/tmp/rel-launcher/manifest.json'))['version'])" || true)"
+          case "$mv" in ''|*[!0-9]*|?????????????*) mv="";; esac
           if [ -z "$rv" ] || [ -z "$mv" ]; then
             echo "::error::remote release version unreadable; refusing to publish"
             exit 1

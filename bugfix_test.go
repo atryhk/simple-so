@@ -3250,7 +3250,7 @@ func TestCleanupOldFiles(t *testing.T) {
 	mk("misc-diag.dat", now, 600<<10)
 	mk("old.log", old, 10)
 	mk("big.log", now, 6<<20)
-	mk(".tmp-0123abcd", now.Add(-2*time.Hour), 10)
+	mk(".tmp-0123abcd4567", now.Add(-2*time.Hour), 10)
 	mk("cache-x.dat", old, 10)
 	mk("profile-x.dat.prev", old, 10)
 	cleanupOldFiles(dir, now)
@@ -3275,7 +3275,7 @@ func TestCleanupOldFiles(t *testing.T) {
 	if names["misc-diag.dat"] > 64<<10 || names["big.log"] > 1<<20 {
 		t.Fatalf("tails not trimmed: %v", names)
 	}
-	if _, ok := names[".tmp-0123abcd"]; ok {
+	if _, ok := names[".tmp-0123abcd4567"]; ok {
 		t.Fatal("stale tmp must go")
 	}
 	if _, ok := names["cache-x.dat"]; !ok {
@@ -3306,7 +3306,7 @@ func TestAudit1946Regressions(t *testing.T) {
 	now := time.Now()
 	sub := filepath.Join(dir, "sub")
 	_ = os.MkdirAll(sub, 0o755)
-	for _, p := range []string{filepath.Join(sub, ".tmp-89abcdef"),
+	for _, p := range []string{filepath.Join(sub, ".tmp-89abcdef0123"),
 		filepath.Join(dir, "x.dat.tmp-123-ab")} {
 		_ = os.WriteFile(p, []byte("x"), 0o600)
 		old := now.Add(-2 * time.Hour)
@@ -3316,7 +3316,7 @@ func TestAudit1946Regressions(t *testing.T) {
 	_ = os.WriteFile(victim, make([]byte, 6<<20), 0o600)
 	_ = os.Symlink(victim, filepath.Join(dir, "link.log"))
 	cleanupOldFiles(dir, now)
-	if _, err := os.Stat(filepath.Join(sub, ".tmp-89abcdef")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(sub, ".tmp-89abcdef0123")); !os.IsNotExist(err) {
 		t.Fatal("subdir orphan tmp not cleaned")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "x.dat.tmp-123-ab")); !os.IsNotExist(err) {
@@ -3433,7 +3433,7 @@ func TestAbsorb1959(t *testing.T) {
 	}
 	// cleanup: only own temp names
 	for name, want := range map[string]bool{
-		".tmp-0123abcd": true, ".tmp-stale": false,
+		".tmp-0123abcd4567": true, ".tmp-stale": false,
 		"x.dat.tmp-123-ab": true, "my.tmp-backup": false,
 		".tmp-browser-dl.zip": true, "notes.tmp-1": false,
 	} {
@@ -5795,5 +5795,41 @@ func TestAudit1984MemLimitRebuildAndGameFull(t *testing.T) {
 	}
 	if id := g.issueGameID(now, ""); id != "" {
 		t.Fatalf("full issued table minted unregistered id %q", id)
+	}
+}
+
+// 1985 audit: probe jitter scale, mixed head terminators,
+// owner-set TCP cap above survival, temp-name claim length.
+func TestAudit1985Batch(t *testing.T) {
+	maxJitter := time.Duration(0)
+	for i := 0; i < 200; i++ {
+		j := probeJitter()
+		if j < 0 || j >= 7*time.Minute {
+			t.Fatalf("probeJitter out of range: %v", j)
+		}
+		if j > maxJitter {
+			maxJitter = j
+		}
+	}
+	if maxJitter < time.Minute {
+		t.Fatalf("probeJitter collapsed to %v (nanosecond scale bug)", maxJitter)
+	}
+	head := []byte("GET / HTTP/1.1\nHost: x\n\nbody\r\n\r\nmore")
+	if got := string(headOnly(head)); got != "GET / HTTP/1.1\nHost: x\n\n" {
+		t.Fatalf("headOnly swallowed body: %q", got)
+	}
+	joined := joinHeadRest([]string{"GET / HTTP/1.1", "Host: x", ""}, head)
+	if !strings.HasSuffix(string(joined), "body\r\n\r\nmore") {
+		t.Fatalf("joinHeadRest lost body: %q", joined)
+	}
+	t.Setenv("TCP_SND_CAP_KIB", "64")
+	if got := tcpSndCapBytes(3222); got != 64<<10 {
+		t.Fatalf("owner-set cap at 3222 = %d, want %d", got, 64<<10)
+	}
+	if ownTempName(".tmp-abc") {
+		t.Fatal("ownTempName claimed short user .tmp file")
+	}
+	if !ownTempName(".tmp-0123456789ab") {
+		t.Fatal("ownTempName missed editor temp name")
 	}
 }

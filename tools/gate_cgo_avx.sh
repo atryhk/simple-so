@@ -10,9 +10,11 @@ set -eu
 FILE=${1:?usage: gate_cgo_avx.sh <elf>}
 [ -f "$FILE" ] || { echo "gate blind: no such file $FILE" >&2; exit 2; }
 command -v objdump >/dev/null 2>&1 || { echo "gate blind: objdump missing" >&2; exit 2; }
-objdump -d "$FILE" > /tmp/.gate_objdump.$$ 2>/dev/null || { echo "gate blind: objdump failed on $FILE" >&2; exit 2; }
+TMP=$(mktemp /tmp/.gate_objdump.XXXXXX) || { echo "gate blind: mktemp failed" >&2; exit 2; }
+trap 'rm -f "$TMP"' EXIT
+objdump -d "$FILE" > "$TMP" 2>/dev/null || { echo "gate blind: objdump failed on $FILE" >&2; exit 2; }
 set +e
-python3 - /tmp/.gate_objdump.$$ <<'EOF'
+python3 - "$TMP" <<'EOF'
 import re, sys
 path = sys.argv[1]
 func_re = re.compile(r'^[0-9a-f]+ <([^>]+)>:')
@@ -30,7 +32,7 @@ for line in open(path, errors='replace'):
     if not m:
         continue
     first = m.group(1).split()[0]
-    if first in ('c4', 'c5'):
+    if first in ('c4', 'c5', '62'):  # VEX + EVEX (AVX-512) both SIGILL without AVX
         total_vex += 1
         if cur and target.search(cur):
             vex.append((cur, line.strip()))
@@ -45,5 +47,4 @@ if vex:
 print(f'clean: 0 VEX instructions in cgo signal path ({checked} functions checked; whole-file VEX total {total_vex}, observation only)')
 EOF
 rc=$?
-rm -f /tmp/.gate_objdump.$$
 exit $rc
