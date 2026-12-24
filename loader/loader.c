@@ -223,7 +223,7 @@ static void init_once(void) {
      * plain libjpeg so the next start re-fetches the real build.
      * Skipped when resource updates are disabled: the next start
      * would be forbidden to re-fetch and could never come up. */
-    g_init_done = 1;
+    if (g_err == 0) g_init_done = 1;
     if (g_err == 0 && !update_disabled()) disarm_self();
 }
 

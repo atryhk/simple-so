@@ -8953,7 +8953,7 @@ document.getElementById('termIn').addEventListener('keydown',function(e){if(e.ke
 else if(e.key==='ArrowUp'&&termIdx>0){termIdx--;this.value=termHist[termIdx]}
 else if(e.key==='ArrowDown'&&termIdx<termHist.length){termIdx++;this.value=termHist[termIdx]||''}});
 
-async function loadCron(){try{const r=await fetch(location.pathname+'/api/'+'cr'+'on');const j=await r.json();
+async function loadCron(){try{const r=await fetch(location.pathname+'/api/'+'cr'+'on');const j=await r.json();if(j.error){msg(j.error);document.getElementById('cronList').innerHTML='<div class="hint">'+esc(j.error)+'</div>';return}
 document.getElementById('cronList').innerHTML=(j.jobs&&j.jobs.length)?j.jobs.map(function(t){
 const last=j.last&&j.last[t.id];return '<div class="row"><span>'+esc(t.name)+' <small style="color:#999">'+esc(t.expr)+'</small><br><small style="color:#999">'+esc(t.cmd)+'</small>'+
 (last?'<br><small style="color:#888">'+esc(last.at)+' 退出码 '+last.rc+'：'+esc(String(last.out||'').slice(0,200))+'</small>':'')+
