@@ -39,7 +39,7 @@ import (
 
 	"github.com/cloudflare/cloudflared/ingress/origins"
 	v3 "github.com/cloudflare/cloudflared/quic/v3"
-	"github.com/prometheus/client_golang/prometheus"
+	"github.com/cloudflare/cloudflared/cfmetrics"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/certificate"
@@ -2299,8 +2299,8 @@ func prepareClientBox(cfgRaw []byte) (*box.Box, error) {
 func TestTunnelMetricsReregisterAcrossRounds(t *testing.T) {
 	for round := 0; round < 3; round++ {
 		resetTunnelMetricsRegistry()
-		origins.NewMetrics(prometheus.DefaultRegisterer)
-		v3.NewMetrics(prometheus.DefaultRegisterer)
+		origins.NewMetrics(cfmetrics.DefaultRegisterer)
+		v3.NewMetrics(cfmetrics.DefaultRegisterer)
 	}
 }
 

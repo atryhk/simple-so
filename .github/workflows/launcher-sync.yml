@@ -9,7 +9,7 @@ name: launcher-sync
 # nothing launcher-shaped to sync there.
 on:
   push:
-    branches: [main]
+    branches: [main, "audit/**"]
     paths:
       - "launcher/**"
       - "tools/gen_launcher.py"

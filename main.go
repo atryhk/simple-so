@@ -100,7 +100,6 @@ import (
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/cliutil"
 	cftunnel "github.com/cloudflare/cloudflared/cmd/cloudflared/tunnel"
 	cfconfig "github.com/cloudflare/cloudflared/config"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/urfave/cli/v2"
 )
 
@@ -117,7 +116,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121991"
+var buildVersion = "2026121992"
 
 // ---------- state ----------
 
@@ -7575,9 +7574,8 @@ func resetTunnelMetricsRegistry() {
 		tunnelMetricsResetDone = true
 		return
 	}
-	reg := prometheus.NewRegistry()
-	prometheus.DefaultRegisterer = reg
-	prometheus.DefaultGatherer = reg
+	// cloudflared metrics are no-op collectors in the trimmed
+	// build; there is no registry to reset.
 }
 
 // tunnelCfgFingerprint identifies one tunnel configuration

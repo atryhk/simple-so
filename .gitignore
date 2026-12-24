@@ -20,3 +20,5 @@ misc-diag.dat
 launcher/python/normal/
 launcher/node/normal/
 launcher/node/retire/package.json
+cf.mod
+cf.sum

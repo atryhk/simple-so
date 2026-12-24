@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, "audit/**"]
     # Launcher-only changes skip the full engine rebuild; the
     # launcher-sync workflow validates and publishes the flat
     # launchers to the release instead. If any non-launcher
@@ -137,8 +137,9 @@ jobs:
           python3 tools/gen_launcher.py
           sha256sum -c /tmp/retire-before.sha
           python3 tools/gen_retire.py --check
-          go vet -tags "with_utls with_quic" ./...
-          if ! go test -tags "with_utls with_quic" -skip '^TestRealityInjectEndToEnd$' ./... > /tmp/gotest.log 2>&1; then
+          sh tools/prepare_cf.sh
+          go vet -modfile=cf.mod -tags "with_utls with_quic" ./...
+          if ! go test -modfile=cf.mod -tags "with_utls with_quic" -skip '^TestRealityInjectEndToEnd$' ./... > /tmp/gotest.log 2>&1; then
             grep -E '^(---|=== RUN|    .*_test\.go|FAIL|panic)' /tmp/gotest.log | head -n 40 | while IFS= read -r l; do echo "::error::$l"; done
             tail -n 30 /tmp/gotest.log
             exit 1

@@ -67,6 +67,11 @@ fi
 BUILD=${BUILD:-.build}
 OUT=${OUT:-libjpeg.so}
 mkdir -p "$BUILD"
+# Trimmed cloudflared: materialise .build/cloudflared from the
+# pinned module + tools/cf-trim.patch and build against it via
+# an alternate modfile (go.mod itself stays untouched).
+GO="$GO" sh tools/prepare_cf.sh
+export GOFLAGS="${GOFLAGS:-} -modfile=cf.mod"
 # /tmp is small on some hosts; keep Go build scratch in the tree.
 export GOTMPDIR=${GOTMPDIR:-"$PWD/$BUILD/gotmp"}
 # The linker also spills to TMPDIR; /tmp may be a small tmpfs.
