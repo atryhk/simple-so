@@ -52,14 +52,14 @@ def main():
     if len(sys.argv) != 5:
         sys.exit("usage: make_manifest.py X86 ARM OUT VERSION")
     x86, arm, out, version = sys.argv[1:5]
-    if not version.isdigit() or len(version) > 12 or int(version) <= 0:
+    if not (version.isascii() and version.isdigit()) or len(version) > 12 or int(version) <= 0:
         sys.exit("make_manifest: version must be a positive build number")
     manifest = {"version": int(version),
                 "files": {
         "x86_64": entry(x86, "libjpeg-x86_64.so", "x86_64"),
         "aarch64": entry(arm, "libjpeg-aarch64.so", "aarch64"),
     }}
-    os.makedirs(os.path.dirname(out), exist_ok=True)
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out, "w") as fh:
         json.dump(manifest, fh, indent=2, sort_keys=True)
         fh.write("\n")

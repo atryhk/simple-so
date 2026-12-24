@@ -832,9 +832,11 @@ func (g *gameState) issueGameID(now time.Time, addr string) string {
 			}
 		}
 	}
-	if len(g.issued) < 4096 {
-		g.issued[id] = now
+	if len(g.issued) >= 4096 {
+		g.mu.Unlock()
+		return "" // full: never hand out an unregistered id
 	}
+	g.issued[id] = now
 	g.mu.Unlock()
 	return id
 }
@@ -1282,6 +1284,10 @@ func (e *engine) serveJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := e.ensureGameCookie(w, r)
+	if id == "" {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "lobby busy, try again in a moment"})
+		return
+	}
 	counted, full := e.gameState().admit(id, clientAddrKey(r), room, time.Now())
 	if full {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "room full"})

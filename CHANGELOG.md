@@ -1,5 +1,21 @@
 # 更新日志
 
+## 2026121984（2026-12-24）
+
+全仓审计批（main/home/features/launcher/tools/loader/测试三席逐段读+引用计数）：真问题修、假的不改、特设不动。逐项：改了什么 / 为什么 / 明账 / 未验。
+
+- **手填内存上限跨 128MB 门触发核心重建**：改了什么——settingsCoreChanged 纳入 MemLimitMB。为什么——HY2 窗口/流数上限/BBR profile 建核心时按 memLimit 写死，此前改内存只刷新软上限/GC，128→256 后 HY2 仍 2/5MiB+65 流顶、256→128 后仍 16MiB 无流顶，生存保护没跟上且与控制台「保存后立即生效」矛盾。明账——改内存上限现在会重建核心（短暂重连），这是正确性代价。未验——真机跨门改档未测。
+- **WS idle 回收对 mux 会话生效**：改了什么——pingLoop 在 NewConnection 之前 spawn（此前在其返回后）。为什么——mux 会话 demux loop 就在 NewConnection 内部跑，存活期间 ping 永不启动，1983 的 180s 回收对它无效、切网残留占槽。明账——ping 在握手期也跑，60s 首帧、lastRead 建连即置，握手 30s 截止不变。未验——真机切网计时。
+- **游戏 join 空 id/满额未登记 id**：改了什么——issueGameID 满 4096 返回空、serveJoin 空 id 回 429。为什么——此前限流/满额时空 id 或未登记 id 建共享 session 占座、无 cookie 可刷新。明账——满额访客吃 429 与 lobby busy 同口径。未验——无。
+- **upload 长截止收窄**：改了什么——10 分钟读截止只给路径以 /api/file 结尾的控制台上传（此前含 /api/ 的公开 score/join 带 op=upload 也能借，慢滴占 httpSem 槽放大 20 倍）。明账——控制台上传路径不变。未验——无。
+- **chat_id 清除 trim**：改了什么——chat_id 先 TrimSpace 再判 "-"（此前 " - " 被当字面值存入、整笔保存被校验拒绝）。未验——无。
+- **截图空帧真错误、click/key 错误不被第二段覆盖**：captureScreenshot 两路都空帧时合成错误（此前返回 nil,nil，报错变 <nil>）；mousePressed/keyDown 失败不再被 Released/keyUp 成功清掉。未验——真机浏览器。
+- **版本解析 Unicode 数字**：正常版 Python 启动器与 tools 两处 isdigit 加 isascii（"²" 此前 isdigit 真、int 抛错，manifest 带该值可崩启动器）；make_manifest 裸文件名 out 不再 makedirs("") 崩。未验——无，语法已验。
+- **退休载荷问题只记账未改**：审计发现 Node 退休版 score 非对象 JSON 可 TypeError 崩进程、__proto__ 类房间被误认，Python 退休版 room 非字符串、score 无穷大可抛未捕获异常掐连接。退休版是 king 的变体、只同步版本行，本批未改其逻辑，等 king 批准再修；与正常版的逻辑漂移（tdeath 两次宽恕、手动包放行、不安全地址保盘等）同属大账另议。
+- **死代码/无用判断删**：hy2Inbound.logger 只写不读字段、perIPCeil >=1024 两条死分支（唯一调用方生存档）、hy2WindowMB 未用 mode 参数、memNoteWithHigh 中间组残留参数与文案（预算已删、生产恒 false）。行为零变化，测试调用同步改。未验——靠 CI 带 tag vet/test。
+- **审计未报/假问题**：生产函数全有引用、无整函数死代码；墓碑字段、masquerade 头、UpgradeHTTP buffered reader、守护关语义核过为特设/上游同形，不改。Xvfb 部分安装不自愈、smokeBrowser 输出无上限、deb 硬链接静默丢、monitor 高频轮询基线、notes 外部损坏不自愈等低项记账未修（浏览器面/低影响，下一批评估）。
+- **未验总账**：本地无 Go 工具链（依赖 go>=1.27.4），靠 CI 带 tag vet/test 双绿；真机五节点、128MB/arm64、跨门改档、切网计时待真机。正常版 app.py 逻辑改了一处（版本解析 isascii），要拿到该修复需覆盖 app.py；不覆盖重启照样拉 1984 本体运行。app.js 与退休版仅版本行，重启拉新版即可。
+
 ## 2026121983（2026-12-24）
 
 1982 全面复查后的修复批。逐项：改了什么 / 为什么 / 明账 / 未验。

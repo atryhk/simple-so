@@ -117,7 +117,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121983"
+var buildVersion = "2026121984"
 
 // ---------- state ----------
 
@@ -3348,7 +3348,7 @@ func (e *engine) buildBoxConfig() []byte {
 	// stream cap by memory tier
 	// (upstream default is effectively unbounded); see
 	// hy2StreamCap for the measured per-stream cost.
-	if sw, cw := hy2WindowMB(eff.PerfMode, e.memLimit()); sw > 0 {
+	if sw, cw := hy2WindowMB(e.memLimit()); sw > 0 {
 		hy2["stream_receive_window"] = sw << 20
 		if cw > 0 {
 			hy2["connection_receive_window"] = cw << 20
@@ -3971,7 +3971,7 @@ func (e *engine) handlerOn(origin bool) http.Handler {
 			// requests (WS upgrades are long-lived by design).
 			rc := http.NewResponseController(w)
 			readDl, writeDl := 30*time.Second, 90*time.Second
-			if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/api/") && r.URL.Query().Get("op") == "upload" {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, consoleAPIFile) && r.URL.Query().Get("op") == "upload" {
 				// Console upload cap is 64MB; a slow tunnel or
 				// phone uplink needs minutes, not 30s.
 				readDl, writeDl = 10*time.Minute, 11*time.Minute
@@ -4435,6 +4435,7 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		botTok, hasBotTok := body["bot_token"]
 		botTok = strings.TrimSpace(botTok)
 		chatID, hasChatID := body["chat_id"]
+		chatID = strings.TrimSpace(chatID)
 		if hasBotTok && hasChatID && botTok == "-" && chatID == "-" {
 			next.BotToken, next.ChatID, next.TGCleared = "", "", true
 		} else {
@@ -6603,6 +6604,10 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, 
 	}
 	source := M.ParseSocksaddr(r.RemoteAddr).Unwrap()
 	pingConn := newWSPingConn(wsConn)
+	// 1984: spawn before NewConnection -- mux sessions run
+	// their demux loop inside it, so spawning after return
+	// meant idle回收 never started for them.
+	spawn("ws-ping", pingConn.pingLoop)
 	var conn net.Conn = v2raywebsocket.NewConn(pingConn, source, ws.StateServerSide)
 	if len(earlyData) > 0 {
 		conn = singbufio.NewCachedConn(conn, buf.As(earlyData))
@@ -6637,7 +6642,6 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, 
 	// slot until cloudflared notices. Ping every 60s; any
 	// inbound bytes (pong or data) prove life; 180s of
 	// silence closes the session and frees the slot.
-	spawn("ws-ping", pingConn.pingLoop)
 }
 
 // ---------- HY2 inbound with aggregate budget ----------
@@ -6659,7 +6663,6 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, 
 type hy2Inbound struct {
 	inbound.Adapter
 	router       adapter.Router
-	logger       log.ContextLogger
 	listener     *listener.Listener
 	tlsConfig    sbtls.ServerConfig
 	service      *hy2svc.Service[int]
@@ -6718,7 +6721,6 @@ func newHY2Inbound(ctx context.Context, router adapter.Router, logger log.Contex
 	in := &hy2Inbound{
 		Adapter: inbound.NewAdapter(sbconst.TypeHysteria2, tag),
 		router:  router,
-		logger:  logger,
 		listener: listener.New(listener.Options{
 			Context: ctx,
 			Logger:  logger,
