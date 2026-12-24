@@ -8,6 +8,7 @@ require (
 	github.com/prometheus/client_golang v1.22.0
 	github.com/sagernet/sing v0.9.7-0.20261215065025-7151e5119da6
 	github.com/sagernet/sing-box v1.14.10
+	github.com/sagernet/sing-quic v0.7.2-0.20261207120018-a512d1004402
 	github.com/sagernet/ws v0.0.0-20231204124109-acfe8907c854
 	github.com/ulikunitz/xz v0.5.18
 	github.com/urfave/cli/v2 v2.3.0
@@ -97,7 +98,6 @@ require (
 	github.com/sagernet/nftables v0.3.0-mod.4.0.20261114074246-0b310c3e010b // indirect
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.16 // indirect
 	github.com/sagernet/sing-mux v0.3.10-0.20261130041420-bc4e03cf6f04 // indirect
-	github.com/sagernet/sing-quic v0.7.2-0.20261207120018-a512d1004402 // indirect
 	github.com/sagernet/sing-snell v0.0.0-20261130040758-408285b2f496 // indirect
 	github.com/sagernet/sing-tun v0.9.7-0.20261215065133-72d5a0b1f096 // indirect
 	github.com/sagernet/sing-usbip v0.0.0-20261215065319-9b98aa2e5327 // indirect

@@ -554,7 +554,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121977
+_BUILD_VERSION = 2026121978
 
 
 def _parse_version(value):

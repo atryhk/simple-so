@@ -602,8 +602,6 @@ func (s settings) get(key string) string {
 const (
 	defaultSNI      = "www.iij.ad.jp"
 	defaultDNS      = "1.1.1.1"
-	defaultHY2Up    = 50
-	defaultHY2Down  = 100
 	defaultArgoPort = 8001
 )
 
@@ -655,19 +653,19 @@ func cfgCandidates(saved, launcher settings, key string) [][2]string {
 
 func cfgDefault(key string) string {
 	// Built-in defaults (king's standard profile): REALITY/HY2
-	// borrow www.iij.ad.jp, HY2 client 50 up (upload) / 100
-	// down (download) Mbps ships in the link so clients sync
-	// it, same direction as NekoBox. Saving "0" for a bandwidth
-	// side turns that side off explicitly. DNS never defaults
+	// borrow www.iij.ad.jp. HY2 bandwidth has NO built-in
+	// default (1978 BBR flip): hy2_up/hy2_down unfilled or
+	// cleared resolve empty -> 0/0 -> the inbound sets
+	// ignore_client_bandwidth and both directions run BBR,
+	// client declarations ignored. An explicitly saved /
+	// launcher / env value (same direction as NekoBox: up =
+	// client upload, down = client download) keeps the
+	// Brutal fixed-rate escape hatch. DNS never defaults
 	// to the panel's system resolver: it may be broken or
 	// filtered; saving "system" opts back in.
 	switch key {
 	case "sni":
 		return defaultSNI
-	case "hy2_up":
-		return strconv.Itoa(defaultHY2Up)
-	case "hy2_down":
-		return strconv.Itoa(defaultHY2Down)
 	case "dns":
 		return defaultDNS
 	}
@@ -786,7 +784,8 @@ func cfgValidValue(key, v string) bool {
 // high-layer values falling through to the next valid layer
 // instead of masking it (a bad saved DNS no longer kills
 // resolution while a good env value sits underneath; a bad
-// HY2 bandwidth no longer silently becomes 0/BBR).
+// HY2 bandwidth falls through to the next layer instead
+// of silently becoming 0/BBR at that layer).
 func cfgFrom(saved, launcher settings, key string) string {
 	v, _ := cfgSource(saved, launcher, key)
 	return v
@@ -821,8 +820,8 @@ type effectiveConfig struct {
 	SNI           string // cleaned, defaulted
 	DNS           string
 	DNSSystem     bool
-	HY2ClientUp   int // client upload Mbps, 0 = off
-	HY2ClientDown int // client download Mbps, 0 = off
+	HY2ClientUp   int // client upload Mbps, 0 = unset (BBR pair)
+	HY2ClientDown int // client download Mbps, 0 = unset
 	HY2Obfs       string
 	FP            string
 	Fronts        []frontEntry
@@ -961,6 +960,7 @@ var knownEnvKeys = []string{
 	"HY2_UP_MBPS", "HY2_DOWN_MBPS", "HY2_OBFS_PASSWORD",
 	"EARLY_DATA", "UUID", "NODE_HOST", "STATE_DIR",
 	"SERVER_MEMORY", "MEM_LIMIT_MB", "MAX_CONN_PER_IP",
+	"HY2_AGG_STREAMS", "TCP_SND_CAP_KIB",
 	"SITE_GATE", envTGEnable, envNotifyEnable,
 	"NODE_PORT", "SUB_PATH", "MAX_CONN", "PERF_MODE",
 	"DNS_SERVER", "REALITY_SNI", "CHAT_ID", "NODE_PREFIX",
@@ -1594,6 +1594,7 @@ func (e *engine) refreshMemBudget() {
 	e.memMode, e.memSource, e.memNote = b.mode, b.source, note
 	e.memMu.Unlock()
 	e.refreshHTTPBudget()
+	refreshAggCaps(b.limitMB)
 }
 
 // httpRequestBudget is a resizable, non-blocking admission gate.
@@ -1675,24 +1676,95 @@ func (e *engine) refreshHTTPBudget() {
 	budget.setLimit(capacity)
 }
 
-// maxConn is the connection budget by panel size and perf
-// tier; an explicit max_conn always wins. Full doubles the
-// auto budget (more parallel streams/segments), eco halves
-// it; the per-source cap in the governor still bounds any
-// single source.
-// memTierMB buckets a detected/manual cap into the
-// 128/256/512/1G/2G+ tiers king asked for: smallest tier
-// at or above the cap, doubling past 2G (4G, 8G, ...) so
-// GB-scale servers scale proportionally instead of being
-// squeezed into the 256MB form. Unknown (0) is the 128
-// floor tier.
-func memTierMB(limitMB int) int {
-	for _, tier := range []int{128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536} {
-		if limitMB <= tier {
-			return tier
+// ---------- memory tier table ----------
+//
+// One row per tier king asked for (128/256/512/1G/2G+,
+// doubling past 2G so GB-scale servers scale instead of
+// being squeezed into the 256MB form). A detected/manual
+// cap lands on the smallest tier at or above it (ceil:
+// 129-256MB is the 256 tier, 3222MB the 4G tier); unknown
+// (0) is the 128 floor tier. The table holds only the
+// knobs that are pure functions of the tier: GC targets
+// for auto/full, the kernel UDP buffer ceiling and the
+// TCP autotune ceiling floor (tcpMiB; its two raw gates --
+// survival <=160MB raises nothing, the 32MiB step starts
+// at raw 3222MB not at the 4096 tier's 2049MB floor --
+// live in tcpBufferFloorBytes).
+// Knobs proportional to the tier itself stay formulas at
+// their call sites (maxConn tier*2 capped 8192, HTTP pool
+// tier/2 capped 2048, HY2 stream cap tier+1 capped 2049),
+// and knobs keyed on the raw cap stay raw -- soft-limit
+// headroom, balanced GC (>=1024/>=2048), the per-source
+// ceiling (>=1024/>=2048) and browser install parallelism
+// (<=512/<=1024) deliberately do not ceil to the tier, so
+// e.g. a 1025MB panel gets 2G-tier connection/HY2/UDP/GC
+// values but the 1G per-source ceiling. Changing any of
+// that is a behaviour change, not a refactor.
+type memTierKnobs struct {
+	tierMB int
+	gcAuto int // auto GCPercent; below 128MB raw cap it is 50
+	gcFull int // full GCPercent, never below gcAuto
+	udpMiB int // kernel UDP buffer ceiling, MiB
+	tcpMiB int // TCP autotune ceiling floor, MiB (0 = stock)
+}
+
+var memTierTable = []memTierKnobs{
+	{128, 100, 150, 4, 0},
+	{256, 300, 300, 8, 4},
+	{512, 120, 200, 8, 8},
+	{1024, 250, 250, 16, 16},
+	{2048, 600, 600, 32, 16},
+	{4096, 600, 600, 64, 32},
+	{8192, 600, 600, 64, 32},
+	{16384, 600, 600, 64, 32},
+	{32768, 600, 600, 64, 32},
+	{65536, 600, 600, 64, 32},
+}
+
+func memTierKnobsFor(limitMB int) memTierKnobs {
+	for _, row := range memTierTable {
+		if limitMB <= row.tierMB {
+			return row
 		}
 	}
-	return 65536
+	return memTierTable[len(memTierTable)-1]
+}
+
+func memTierMB(limitMB int) int { return memTierKnobsFor(limitMB).tierMB }
+
+// survivalMaxMB bounds the 128MB survival form: panels up
+// to 160MB (the 128 tier plus the 129-160MB panels whose
+// real allocation is a 128MB form with panel overhead)
+// keep the survival connection budget and HY2 aggregate
+// budget (stream cap 65, windows 2/5MiB); 161MB+ is off
+// the survival gate (king: survival only at 128, 256+
+// knobs open -- the 161-256MB range is the 256 tier with
+// the gate open). Unknown (0) counts as survival here;
+// maxConn additionally requires a known cap, preserving
+// its pre-table value for the not-yet-refreshed engine.
+const survivalMaxMB = 160
+
+func survivalTier(limitMB int) bool { return limitMB <= survivalMaxMB }
+
+// perIPCeil is the per-source connection ceiling before
+// the governor's half-of-total cap and any MAX_CONN_PER_IP
+// override. Keyed on the raw cap, not the ceil tier (see
+// the tier table note): 1G raw -> 512, 2G raw -> 1024,
+// full doubles. A fixed 256 on a 3.2GB panel (maxConn
+// 8192) refused the 257th connection from one NAT /
+// household while the total budget sat nearly empty.
+func perIPCeil(limitMB int, mode string) int {
+	ceil := 256
+	switch {
+	case limitMB >= 2048:
+		ceil = 1024
+	case limitMB >= 1024:
+		ceil = 512
+	}
+	if normalizePerfMode(mode) == "full" {
+		ceil *= 2
+	}
+	return ceil
 }
 
 func (e *engine) memLimit() int {
@@ -1713,6 +1785,11 @@ func (e *engine) memHighSnapshot() int {
 	return e.memHighMB
 }
 
+// maxConn is the connection budget by panel size and perf
+// tier; an explicit max_conn always wins. Full doubles the
+// auto budget (more parallel streams/segments), eco halves
+// it; the per-source cap in the governor still bounds any
+// single source.
 func (e *engine) maxConn() int {
 	if n, err := strconv.Atoi(e.cfg("max_conn")); err == nil && n > 0 {
 		return n
@@ -1725,7 +1802,7 @@ func (e *engine) maxConn() int {
 	if base < 128 {
 		base = 128
 	}
-	if ml := e.memLimit(); ml > 0 && ml <= 160 {
+	if ml := e.memLimit(); ml > 0 && survivalTier(ml) {
 		base = 128
 	}
 	if base > 8192 {
@@ -1787,7 +1864,7 @@ func hy2StreamCap(mode string, limitMB int) int {
 	// ~17MB instead of ~30MB, idle-full ~3MB; flood is
 	// window-bound and governed by hy2WindowMB. Over-cap
 	// streams queue for credit, no disconnect.
-	if limitMB <= 160 {
+	if survivalTier(limitMB) {
 		base := 65
 		if normalizePerfMode(mode) == "eco" {
 			return base / 2
@@ -1829,23 +1906,264 @@ func hy2StreamCap(mode string, limitMB int) int {
 // side, modelled ~24+1.0xWconn MB (download side +
 // fixed cost is the floor the server window cannot
 // reach), so 5MiB connection window estimates ~29MB per
-// flood connection. Default Brutal upload (50Mbps) sits
-// far below the 2MiB/RTT cap (168Mbps at RTT 100ms);
-// only double-0 BBR high-RTT single-stream upload feels
-// it. Window-cut benefit is modelled, not yet measured
+// flood connection. The 2MiB stream window caps a
+// single upload stream at ~168Mbps at RTT 100ms, which
+// only high-RTT high-bandwidth uploads feel (default
+// BBR since 1978, or explicit Brutal above that). Window-cut benefit is modelled, not yet measured
 // -- variant stress is the acceptance gate. Connection
 // count itself has no config-field cap upstream
 // (verified field by field 2026-12-24); a hard aggregate
 // connection cap needs a custom inbound, staged as a
 // separate decision, not smuggled into this batch.
 func hy2WindowMB(mode string, limitMB int) (streamMB, connMB int) {
-	if limitMB <= 160 {
+	if survivalTier(limitMB) {
 		return 2, 5
 	}
 	if normalizePerfMode(mode) == "eco" {
 		return 0, 0
 	}
 	return 16, 0
+}
+
+// ---------- aggregate caps (HY2 streams/sessions, TCP send) ----------
+//
+// Stage-1 aggregate sealing (design audit seat5, 2026-12-24):
+// per-connection stream cap + receive windows bound one HY2
+// connection, but connection count itself has no upstream cap,
+// so the aggregate (connections x streams x window) was
+// unbounded. This budget caps aggregate authenticated HY2
+// streams and UDP sessions across all connections. It is NOT
+// a connection-count hard cap: unauthenticated connections and
+// idle authenticated connections are not counted here (that
+// needs an accept-loop hook upstream does not expose; staged
+// as a separate fork decision). Over-cap streams are refused
+// (closed at once, connection stays up); over-cap UDP sessions
+// are refused the same way. Only authenticated peers can reach
+// the budget, so the masquerade face is untouched.
+//
+// Tier values (loosened one tier above the first design table
+// for 256MB+; survival tier unchanged): aggregate streams =
+// 128 at <=160MB, else tier*2 capped 8192 (256->512, 512->1024,
+// 1G->2048, 2G->4096, 4G+->8192). Per-source sub-cap only on
+// the survival tier (128, = aggregate, so it only bites when
+// one source would take the whole pool after a limit change);
+// 256+ has no per-source cap. UDP sessions follow streams.
+// HY2_AGG_STREAMS overrides streams+sessions (0 = unlimited).
+func hy2AggCaps(limitMB int) (streams, perSource, sessions int) {
+	if limitMB <= 160 {
+		streams, perSource = 128, 128
+	} else {
+		streams = memTierMB(limitMB) * 2
+		if streams > 8192 {
+			streams = 8192
+		}
+	}
+	if v := strings.TrimSpace(envGet("HY2_AGG_STREAMS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			streams = n // 0 = unlimited
+			if perSource > streams && streams > 0 {
+				perSource = streams
+			}
+		}
+	}
+	return streams, perSource, streams
+}
+
+// aggBudget is a non-blocking admission counter with resizable
+// limits (same shape as httpRequestBudget): changing limits
+// preserves in-flight counts across box rebuilds and live tier
+// changes. Limit 0 means unlimited.
+type aggBudget struct {
+	mu            sync.Mutex
+	streamLimit   int
+	perSourceLim  int
+	sessionLimit  int
+	streams       int
+	sessions      int
+	per           map[string]int
+	refusedStream int64
+	refusedSess   int64
+}
+
+func newAggBudget() *aggBudget {
+	s, p, sess := hy2AggCaps(128) // survival defaults until first refresh
+	return &aggBudget{streamLimit: s, perSourceLim: p, sessionLimit: sess, per: map[string]int{}}
+}
+
+func (b *aggBudget) setLimits(streams, perSource, sessions int) {
+	b.mu.Lock()
+	b.streamLimit, b.perSourceLim, b.sessionLimit = streams, perSource, sessions
+	b.mu.Unlock()
+}
+
+func (b *aggBudget) acquireStream(key string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.streamLimit > 0 && b.streams >= b.streamLimit {
+		b.refusedStream++
+		return false
+	}
+	if b.perSourceLim > 0 && key != "" && b.per[key] >= b.perSourceLim {
+		b.refusedStream++
+		return false
+	}
+	b.streams++
+	if key != "" {
+		b.per[key]++
+	}
+	return true
+}
+
+func (b *aggBudget) releaseStream(key string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.streams > 0 {
+		b.streams--
+	}
+	if key != "" {
+		if b.per[key] > 1 {
+			b.per[key]--
+		} else {
+			delete(b.per, key)
+		}
+	}
+}
+
+func (b *aggBudget) acquireSession() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sessionLimit > 0 && b.sessions >= b.sessionLimit {
+		b.refusedSess++
+		return false
+	}
+	b.sessions++
+	return true
+}
+
+func (b *aggBudget) releaseSession() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sessions > 0 {
+		b.sessions--
+	}
+}
+
+func (b *aggBudget) snapshot() (streams, sessions int, refusedStream, refusedSess int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.streams, b.sessions, b.refusedStream, b.refusedSess
+}
+
+// hy2Agg is process-global: one engine per process, and the
+// box factory (prepareBox) has no engine pointer. Limits are
+// refreshed from refreshMemBudget; counters survive rebuilds.
+var hy2Agg = newAggBudget()
+
+// tcpSndCapBytes is the survival-tier TCP send-buffer cap:
+// set SO_SNDBUF=256KiB on both proxy legs (front-door accept
+// and direct outbound) at <=160MB only. Measured (seat2):
+// stalled connections pin txq 2.5MB/conn under autotune
+// (32 conns ~80MB, fatal at 128MB) vs 0.47MB/conn capped;
+// single-stream ceiling set*8/RTT ~26Mbps at RTT100ms.
+// Send side only: receive autotune does not grow while the
+// app is stalled (rxq 0.13MB/conn), and a post-handshake
+// SO_RCVBUF is clamped by the negotiated window scale.
+// TCP_SND_CAP_KIB overrides (0 = disabled, keep autotune).
+func tcpSndCapBytes(limitMB int) int {
+	if limitMB > 160 {
+		return 0
+	}
+	if v := strings.TrimSpace(envGet("TCP_SND_CAP_KIB")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n << 10
+		}
+	}
+	return 256 << 10
+}
+
+// tcpSndCapProbe verifies on a sacrificial socket that a
+// setsockopt of setBytes actually takes (kernel reports
+// double). On panels where wmem_max is small and /proc is
+// read-only, the set would be clamped AND autotune disabled,
+// which is worse than not setting at all -- so the cap only
+// enables when the probe reads back >= 2*setBytes.
+func tcpSndCapProbe(setBytes int) bool {
+	if setBytes <= 0 {
+		return false
+	}
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return false
+	}
+	defer syscall.Close(fd)
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, setBytes); err != nil {
+		return false
+	}
+	got, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF)
+	return err == nil && got >= 2*setBytes
+}
+
+var (
+	tcpCapMu      sync.Mutex
+	tcpCapBytes   int  // active set value, 0 = cap off
+	tcpCapProbed  int  // set value the verdict belongs to
+	tcpCapVerdict bool // probe result for tcpCapProbed
+)
+
+// refreshAggCaps re-derives aggregate limits + TCP cap state
+// for a memory tier. Called from refreshMemBudget (startup,
+// console save, heal). Probe runs only when the set value
+// changes.
+func refreshAggCaps(limitMB int) {
+	s, p, sess := hy2AggCaps(limitMB)
+	hy2Agg.setLimits(s, p, sess)
+	want := tcpSndCapBytes(limitMB)
+	tcpCapMu.Lock()
+	defer tcpCapMu.Unlock()
+	if want != tcpCapProbed {
+		tcpCapProbed = want
+		tcpCapVerdict = tcpSndCapProbe(want)
+		if want > 0 && !tcpCapVerdict {
+			logf("site: send buffer cap not applied (system limit too small), keeping automatic sizing")
+		}
+	}
+	if want > 0 && tcpCapVerdict {
+		tcpCapBytes = want
+	} else {
+		tcpCapBytes = 0
+	}
+}
+
+func activeTCPSndCap() int {
+	tcpCapMu.Lock()
+	defer tcpCapMu.Unlock()
+	return tcpCapBytes
+}
+
+// applyTCPSndCap sets the survival send-buffer cap on a fresh
+// TCP connection (front-door accept or direct outbound dial).
+// Loopback is exempt (tunnel origin, watchdog): RTT~0 makes
+// the cap pointless there. No-op when the cap is off or the
+// probe failed (autotune kept).
+func applyTCPSndCap(conn net.Conn) {
+	setBytes := activeTCPSndCap()
+	if setBytes <= 0 || conn == nil {
+		return
+	}
+	if ra, ok := conn.RemoteAddr().(*net.TCPAddr); ok && ra.IP != nil && ra.IP.IsLoopback() {
+		return
+	}
+	sc, ok := conn.(syscall.Conn)
+	if !ok {
+		return
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, setBytes)
+	})
 }
 
 // ---------- memory budget (128MB floor) ----------
@@ -2078,31 +2396,69 @@ func cpuQuotaAt(procCgroup, sysRoot string) float64 {
 // headroom only needs to cover non-heap memory (stacks,
 // code, loader, buffers).
 //
-//	auto (placeholder default): headroom cap/8 clamped
-//	  [18,32]MB, GC 100 from 128MB up (50 below, where the
-//	  natural peak exceeds the cap and survival wins).
-//	  128MB -> 110MB soft/GC100, 256MB -> 224MB/GC100.
+//	auto (placeholder default): 128MB survival soft 120MB
+//	  /GC100; 256+ headroom cap/16 clamped [8,32]MB (2G+
+//	  cap/32 clamped [64,128]MB), GC by tier table (256
+//	  tier 300, 512 200, 1G 250, 2G 400, 4G+ 600; 50
+//	  below a 128MB raw cap, where the natural peak
+//	  exceeds the cap and survival wins).
+//	  128MB -> 120MB soft/GC100, 256MB -> 240MB/GC300.
 //	eco 省电： the old frugal form, soft 3/4 cap, GC 50.
 //	  128MB -> 96MB, 256MB -> 192MB. Smallest footprint.
-//	balanced 均衡： headroom cap/6 clamped [18,48]MB, GC 75.
+//	balanced 均衡： headroom cap/6 clamped [18,48]MB, GC 75
+//	  (100 from a 1G raw cap, 200 from 2G raw); soft never
+//	  above auto (at 2G+ auto reserves 64-128MB, more than
+//	  balanced's 48MB cap, so balanced clamps to auto soft
+//	  and differs by GC alone).
 //	  128MB -> 107MB, 256MB -> 214MB.
-//	full 全速： headroom cap/12 clamped [12,24]MB, GC 150 --
-//	  squeeze performance, keep a real OOM margin.
-//	  128MB -> 116MB soft (12MB margin, above the measured
-//	  110MB peak), 256MB -> 235MB (21MB margin).
-func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
-	clampHeadroom := func(h, lo, hi int) int {
-		if h < lo {
-			return lo
-		}
-		if h > hi {
-			return hi
-		}
-		return h
+//	full 全速： 128MB tier 6MB margin, 256+ headroom cap/32
+//	  clamped [6,24]MB (256 tier soft capped at 240MB),
+//	  GC by tier table, never below auto.
+//	  128MB -> 122MB soft, 256MB -> 240MB.
+func clampHeadroom(h, lo, hi int) int {
+	if h < lo {
+		return lo
 	}
+	if h > hi {
+		return hi
+	}
+	return h
+}
+
+// autoSoftMB is the auto-mode soft limit. It must be
+// monotonic in the cap: a bigger panel never gets a
+// smaller soft limit. The 2G+ headroom regime (64-128MB)
+// would break that at the boundary -- 2047MB cap soft
+// 2015MB (32MB headroom) vs 2048MB soft 1984MB (64MB
+// headroom) -- so the 2G+ soft is floored at the 2047MB
+// value. The floor only binds at 2048-2078MB caps, where
+// the margin is 33-63MB: still never below the 32MB
+// margin a smaller panel gets, and from 2079MB up the
+// full 64-128MB reserve applies (3222MB -> 3122MB soft,
+// unchanged). Balanced clamps to this value so the mode
+// ordering eco <= balanced <= auto <= full holds at
+// every panel cap >=128MB.
+func autoSoftMB(limitMB int) int {
+	switch {
+	case limitMB < 128:
+		return limitMB - clampHeadroom(limitMB/8, 18, 32)
+	case limitMB == 128:
+		return 120
+	case limitMB >= 2048:
+		softMB := limitMB - clampHeadroom(limitMB/32, 64, 128)
+		if softMB < 2015 { // soft at a 2047MB cap: 2047-32
+			softMB = 2015
+		}
+		return softMB
+	default:
+		return limitMB - clampHeadroom(limitMB/16, 8, 32)
+	}
+}
+
+func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 	// Soft limit is proportional at every tier (headroom
 	// clamps keep only a real OOM margin, so 1G/2G/4G
-	// servers get ~992/2016/4064MB auto, ~1000/2024/4072
+	// servers get 992/2015/3968MB auto, 1000/2024/4072
 	// full); GC target rises with tier so big-memory
 	// boxes do not pay small-panel GC frequency.
 	switch normalizePerfMode(mode) {
@@ -2110,6 +2466,19 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 		softMB, gcPercent = limitMB*3/4, 50
 	case "balanced":
 		softMB, gcPercent = limitMB-clampHeadroom(limitMB/6, 18, 48), 75
+		// Never above auto: at 2G+ auto's 64-128MB reserve
+		// exceeds balanced's 48MB headroom cap, which put
+		// balanced soft above auto (3222MB: 3174 vs 3122)
+		// and inverted the mode ordering. Clamping to auto
+		// soft keeps balanced the smaller-footprint mode
+		// via its lower GC target; below ~2G the clamp
+		// never binds and values are unchanged. (Raising
+		// balanced's headroom cap instead would shrink
+		// mid-tier soft limits that are already tuned,
+		// e.g. 1G balanced 976MB.)
+		if autoSoft := autoSoftMB(limitMB); softMB > autoSoft {
+			softMB = autoSoft
+		}
 		if limitMB >= 2048 {
 			gcPercent = 200
 		} else if limitMB >= 1024 {
@@ -2132,70 +2501,49 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 			softMB = 240
 		}
 		// Full GC never below the auto tier table.
-		switch tier := memTierMB(limitMB); {
-		case tier <= 128:
-			gcPercent = 150
-		case tier <= 256:
-			gcPercent = 300
-		case tier <= 512:
-			gcPercent = 200
-		case tier <= 1024:
-			gcPercent = 250
-		default:
-			gcPercent = 600
-		}
+		gcPercent = memTierKnobsFor(limitMB).gcFull
 	default: // auto
 		// Headroom: below 128 keep the old tight margin;
 		// the 128MB survival tier runs a 120MB soft limit
 		// (8MB margin) paired with the HY2 aggregate
 		// budget that bounds flood live heap (see
-		// hy2WindowForTier); 256+ is off the survival
+		// hy2WindowMB); 256+ is off the survival
 		// gate, headroom cap/16 clamped [8,32]MB (256MB
 		// -> 240MB soft, was 224MB: soft-limit+GC was
 		// the measured 256-tier gate, throughput ~37% of
 		// the same load on a big tier); 2G+ tiers reserve
 		// 64-128MB so non-heap growth (stacks, socket
 		// buffers, browser children) does not ride the
-		// hard cap.
-		switch {
-		case limitMB < 128:
-			softMB = limitMB - clampHeadroom(limitMB/8, 18, 32)
-		case limitMB == 128:
-			softMB = 120
-		case limitMB >= 2048:
-			softMB = limitMB - clampHeadroom(limitMB/32, 64, 128)
-		default:
-			softMB = limitMB - clampHeadroom(limitMB/16, 8, 32)
-		}
+		// hard cap. autoSoftMB floors the 2G+ soft at the
+		// 2047MB value so the regime switch cannot make a
+		// bigger panel's soft limit smaller.
+		softMB = autoSoftMB(limitMB)
 		// GCPercent is relative to the live heap (~35MB
 		// idle), not to the cap: a fixed percentage pins
 		// the heap goal near small-panel size even on a
 		// 3.2GB panel (RSS ~94MB, small-panel GC frequency
 		// under load). Knob table by tier (2026-12-24):
-		// 128:100 256:300 512:200 1G:250 2G:400 3222+:600,
+		// 128:100 256:300 512:120 1G:250 2G:600 3222+:600
+		// (1978 static retune, seat4 A/B same load
+		// live~150MB: 512-tier GC200 steady RSS 91% of
+		// soft, over the 85% gate top -- 120 guards the
+		// peak, predicted ~75%; 2G-tier GC400 steady RSS
+		// ~49% of soft, under the 50% gate floor -- 600
+		// uses the memory, predicted ~61%. Full stays
+		// 512:200/2G:600, still >= auto. The hybrid GC
+		// controller is split to 1979.)
 		// so each tier actually uses its memory; the soft
 		// limit above still bounds the heap below the cap.
 		// Acceptance: loaded RSS 50-85% of soft limit,
 		// GC CPU <15%.
-		switch tier := memTierMB(limitMB); {
-		case limitMB < 128:
+		// (256 tier GC300: measured soft-limit+GC gated,
+		// RSS pinned at soft, throughput ~37% of big-tier
+		// same load; GC300 lets the soft limit be the
+		// binding gate alone.)
+		if limitMB < 128 {
 			gcPercent = 50
-		case tier <= 128:
-			gcPercent = 100
-		case tier <= 256:
-			// 256 tier measured soft-limit+GC gated
-			// (RSS pinned at soft, throughput ~37% of
-			// big-tier same load): GC300 lets the soft
-			// limit be the binding gate alone.
-			gcPercent = 300
-		case tier <= 512:
-			gcPercent = 200
-		case tier <= 1024:
-			gcPercent = 250
-		case tier <= 2048:
-			gcPercent = 400
-		default:
-			gcPercent = 600
+		} else {
+			gcPercent = memTierKnobsFor(limitMB).gcAuto
 		}
 	}
 	if softMB < 16 {
@@ -2286,9 +2634,13 @@ func memNoteWithHigh(note string, limitMB, highMB int, intermediate bool) string
 // exceeded the soft limit; intermediate matched by-max
 // throughput +0.03% with 2.5% lower RSS peak). So budget
 // on half the cap and cap GC at 150: heap goal stays
-// bounded without strangling GC. The 128MB survival tier
-// and an owner-set manual cap are exempt (manual means
-// the owner already stated the real allocation). Kernel
+// bounded without strangling GC. Raw caps below 256MB
+// are exempt -- the 128MB survival tier plus 161-255MB
+// panels close to the survival form, where halving an
+// already-small budget would strangle GC for a throttle
+// line the soft limit already sits near -- as is an
+// owner-set manual cap (manual means the owner already
+// stated the real allocation). Kernel
 // throttle events themselves are unverified locally (no
 // cgroup delegation in the test sandbox); this is the
 // GOMEMLIMIT-simulated result.
@@ -8570,7 +8922,7 @@ func (e *engine) consolePage() string {
 <button onclick="copyText(state.nodes,'全部节点')">复制全部节点</button>
 <button onclick="copyText(state.sub_clash_direct,'Clash 订阅（直连）')">复制 Clash 订阅（直连）</button>
 <button onclick="copyText(state.sub_clash_tunnel,'Clash 订阅（隧道）')">复制 Clash 订阅（隧道）</button></div>
-<div class="hint" style="margin-bottom:12px">NekoBox 导入 HY2 带宽要用 Clash 订阅：把上面任一 Clash 订阅链接填进 NekoBox 的订阅地址更新，最大上行/下行才会填上；普通订阅和节点链接导入 HY2 带宽会被它丢掉。</div>
+<div class="hint" style="margin-bottom:12px">HY2 带宽默认不填 = 双向 BBR，不用导入带宽。手动填了定速带宽时，NekoBox 要用 Clash 订阅导入才会填上最大上行/下行（把上面任一 Clash 订阅链接填进 NekoBox 的订阅地址更新）；普通订阅和节点链接导入会丢掉带宽、走 BBR。</div>
 <div class="card"><div class="row"><span>强制重启服务器（拉最新版）</span><button style="padding:7px 14px" onclick="forceRestart(this)">强制重启</button></div><div class="hint">点一次变确认，5 秒内再点一次执行；进程退出由面板拉起。</div></div>
 <div class="card"><h2>监控</h2><div class="grid">
 <div class="metric"><b id="mCpu">-</b><span>CPU</span></div>
@@ -8654,17 +9006,17 @@ func (e *engine) consolePage() string {
 <div class="hint">http2 被墙/被针对时切 quic（仅固定隧道生效，临时隧道强制 http2），保存后隧道自动重启。</div>
 <div class="row"><span>隧道守护</span><select id="tunnel_probe"><option value="">跟随默认/环境（未保存）</option><option value="1">开（严格探活）</option><option value="0">关（撒手）</option></select></div>
 <div class="hint">默认关：隧道注册成功即公布，之后不探活撤下、不主动重启连接器，靠官方自己重连、域名不变。开：低频探自己的隧道域名，2 连败撤下公布，失败跨约 9 分钟重启连接器。保存立即生效，不用重启。</div>
-<label>HY2 客户端上行带宽 Mbps（上传）</label><input id="hy2_up" inputmode="numeric" placeholder="没填默认 50，填 0 关">
-<label>HY2 客户端下行带宽 Mbps（下载）</label><input id="hy2_down" inputmode="numeric" placeholder="没填默认 100，填 0 关">
-<div class="hint">带宽进了客户端才生效：Clash 订阅导入走定速猛发（多线程合计封顶就是填的数），NekoBox 节点链接导入会丢带宽、双向走 BBR。单侧填 0 会连带另一侧也变 BBR；断流或面板 CPU 小时上下行双填 0 切 BBR 更稳。</div>
+<label>HY2 客户端上行带宽 Mbps（上传）</label><input id="hy2_up" inputmode="numeric" placeholder="没填 = BBR 不定速，填数定速">
+<label>HY2 客户端下行带宽 Mbps（下载）</label><input id="hy2_down" inputmode="numeric" placeholder="没填 = BBR 不定速，填数定速">
+<div class="hint">默认双侧没填（或双填 0、清除）= 双向 BBR 自适应，不定速，客户端声明的带宽会被忽略。手动填数是定速逃生口：Clash 订阅导入走定速猛发（多线程合计封顶就是填的数），填真实带宽的 80% 左右，填超真实带宽会队列丢包、反而掉速；NekoBox 节点链接导入丢带宽、仍走 BBR。只填一侧不会让另一侧单独变 BBR：声明带宽的客户端仍双向定速（填的那侧封顶、没填侧按客户端声明），要 BBR 就双侧留空，要定速就双侧都填。</div>
 <label>HY2 混淆密码</label><input id="hy2_obfs" type="password" placeholder="留空不修改，填 - 清除；改后重新导入节点">
 <div class="hint">混淆打散包头特征，防运营商按协议限速；多一层加解密，CPU 小慎开。</div>
 <label>REALITY 借用域名 <code>SNI</code></label><input id="sni" placeholder="没填默认 www.iij.ad.jp">
 <label>客户端指纹 <code>fp</code></label><input id="fp" placeholder="没填默认 chrome">
 <label>DNS 服务器</label><input id="dns" placeholder="没填默认 1.1.1.1，填 system 用系统解析">
-<label>最大连接数 <small>直连与隧道长连接上限，保存后立即生效</small></label><input id="max_conn" inputmode="numeric" placeholder="没填按性能档位自动">
+<label>最大连接数 <small>直连（REALITY）与隧道长连接上限，保存后立即生效；HY2 不计入此数，按内存档另设聚合流上限（128MB 档 128 条、大档自动放大）</small></label><input id="max_conn" inputmode="numeric" placeholder="没填按性能档位自动">
 <div class="row" style="margin-top:10px"><span>性能/内存档位</span><select id="perf_mode"><option value="">自动（按内存，默认）</option><option value="eco">省电（省内存）</option><option value="balanced">均衡</option><option value="full">全速（吃满性能）</option></select></div>
-<div class="hint">保存立即生效。按探测到的内存上限自动选档（128/256/512MB、1G/2G/4G+）比例缩放：自动软上限 120/240/480/992/1984/3968MB，全速 122/240/496/1000/2024/4072MB 且连接数翻倍，省电为上限的 3/4 且连接数减半。几 GB 的服务器不会被压进小面板档；探测不对时在下面手填实际规格（如 4096）。</div>
+<div class="hint">保存立即生效。按探测到的内存上限自动选档（128/256/512MB、1G/2G/4G+）比例缩放：自动软上限 120/240/480/992/2015/3968MB，全速 122/240/496/1000/2024/4072MB 且连接数翻倍，省电为上限的 3/4 且连接数减半。几 GB 的服务器不会被压进小面板档；探测不对时在下面手填实际规格（如 4096）。</div>
 <label>内存上限 MB <small>手动峰值上限，保存后立即生效</small></label><input id="mem_limit_mb" inputmode="numeric" placeholder="没填自动探测">
 <div class="hint" id="memInfo">内存信息加载中…</div>
 <div class="hint">探测不到或探测不对时手填实际规格（如 256、1024、4096），软上限与连接数按档位比例自动算；清空保存恢复自动探测。无 cgroup 时系统内存总量只按最高 1G 预算，几 GB 的机器手填可吃满。</div>
@@ -9082,7 +9434,7 @@ func parseBoolSel(v string) *bool {
 // layer-fallthrough already neutralises it. Clearing a field
 // is always allowed.
 func validateSettings(s, old settings, e *engine) string {
-	// HY2 bandwidth sides accept 0 = off (placeholder promise);
+	// HY2 bandwidth sides accept 0 = unset/BBR pair (placeholder promise);
 	// ports and max_conn start at 1.
 	for _, kv := range []struct {
 		name, val, oldVal string

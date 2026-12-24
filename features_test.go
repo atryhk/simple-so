@@ -550,7 +550,8 @@ func TestArgoLinksPreferredPort(t *testing.T) {
 // hy2_up (client upload) ships as link upmbps/up and
 // hy2_down (client download) as downmbps/down, same
 // direction NekoBox shows (its importer reads up/down only).
-// Defaults 50/100 ship; explicit 0 turns a side off.
+// 1978: no built-in default -- unfilled ships no bandwidth
+// (default BBR pair); only explicit sides ship.
 func TestHY2LinkBandwidth(t *testing.T) {
 	hy2 := func(e *engine) string {
 		for _, l := range e.nodes() {
@@ -562,29 +563,29 @@ func TestHY2LinkBandwidth(t *testing.T) {
 		return ""
 	}
 	e := testEngine()
-	// Defaults ship same-direction: client up 50, down 100.
+	// Default (unfilled): no bandwidth params at all -- the
+	// BBR pair, nothing for an importer to declare back.
 	got := hy2(e)
-	if !strings.Contains(got, "&upmbps=50") || !strings.Contains(got, "&downmbps=100") ||
-		!strings.Contains(got, "&up=50") || !strings.Contains(got, "&down=100") {
-		t.Fatalf("default bandwidth must ship client-direction both spellings: %s", got)
+	if strings.Contains(got, "mbps") || strings.Contains(got, "&up=") || strings.Contains(got, "&down=") {
+		t.Fatalf("default must ship no bandwidth params: %s", got)
 	}
 	if !strings.Contains(got, "sni=www.iij.ad.jp") {
 		t.Fatalf("default SNI must be www.iij.ad.jp: %s", got)
 	}
-	e.saved.HY2Down = "0"
+	// Explicit single side ships alone, same-direction.
+	e.saved.HY2Up, e.saved.HY2Down = "50", "0"
 	got = hy2(e)
 	if !strings.Contains(got, "&upmbps=50") || !strings.Contains(got, "&up=50") ||
 		strings.Contains(got, "downmbps") || strings.Contains(got, "&down=") {
-		t.Fatalf("explicit 0 side must ship alone: %s", got)
+		t.Fatalf("explicit single side must ship alone: %s", got)
 	}
-	// Invalid saved value no longer masks lower layers or
-	// silently becomes 0/BBR: it falls through to the
-	// built-in default (client up 50), while the explicit
-	// down=0 above still ships nothing for that side.
+	// Invalid saved value does not mask lower layers: with
+	// nothing valid underneath it resolves unset (no params),
+	// it does not resurrect a built-in 50/100.
 	e.saved.HY2Up = "junk"
-	if got := hy2(e); !strings.Contains(got, "&upmbps=50") || !strings.Contains(got, "&up=50") ||
-		strings.Contains(got, "downmbps") || strings.Contains(got, "&down=") {
-		t.Fatalf("invalid value must fall through to default, explicit 0 stays off: %s", got)
+	if got := hy2(e); strings.Contains(got, "mbps") || strings.Contains(got, "&up=") ||
+		strings.Contains(got, "&down=") {
+		t.Fatalf("invalid value must fall through to unset: %s", got)
 	}
 }
 
@@ -628,10 +629,15 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 		t.Fatalf("inbound must cross once: up=%v down=%v", in["up_mbps"], in["down_mbps"])
 	}
 
-	// Defaults: inbound up=100 (client down), down=50 (client up).
+	// Default (unfilled): ignore_client_bandwidth on, no
+	// mbps fields -- double BBR, declarations ignored.
 	e = testEngine()
-	if in := inbound(e); in["up_mbps"] != float64(100) || in["down_mbps"] != float64(50) {
-		t.Fatalf("default inbound wrong: up=%v down=%v", in["up_mbps"], in["down_mbps"])
+	if in := inbound(e); in["ignore_client_bandwidth"] != true {
+		t.Fatalf("default inbound must ignore client bandwidth: %v", in)
+	} else if _, ok := in["up_mbps"]; ok {
+		t.Fatalf("default inbound up_mbps must be absent: %v", in)
+	} else if _, ok := in["down_mbps"]; ok {
+		t.Fatalf("default inbound down_mbps must be absent: %v", in)
 	}
 
 	// Single side off: no 0 written, other side still set.
@@ -725,7 +731,6 @@ func TestClashSubscription(t *testing.T) {
 		"reality-opts:", `public-key: "pubkey"`, `short-id: "abcd1234"`,
 		`servername: "www.iij.ad.jp"`, `client-fingerprint: "chrome"`,
 		`name: "Hysteria2"`, "type: hysteria2", "skip-cert-verify: true",
-		`up: "50 Mbps"`, `down: "100 Mbps"`,
 		`name: "Argo-VMess"`, "type: vmess", "alterId: 0", "cipher: auto",
 		`name: "Argo-VLESS"`, `name: "Argo-Trojan"`, "type: trojan",
 		`server: "198.51.100.9"`, "port: 55014",
@@ -753,14 +758,20 @@ func TestClashSubscription(t *testing.T) {
 	}
 }
 
-// Single-side off omits only that field; double 0 omits both
-// (importers then use BBR), mirroring the link rules.
+// Default (unfilled) and double 0 omit both fields (the BBR
+// pair); an explicit single side omits only the other field.
+// A single omitted side is not single-side BBR for declaring
+// clients -- the copy must never claim it is.
 func TestClashHY2BandwidthOmit(t *testing.T) {
 	e := testEngine()
-	e.saved.HY2Down = "0"
 	y := e.clashFrom(e.snapshot())
+	if strings.Contains(y, "up:") || strings.Contains(y, "down:") {
+		t.Fatalf("default must omit both:\n%s", y)
+	}
+	e.saved.HY2Up, e.saved.HY2Down = "50", "0"
+	y = e.clashFrom(e.snapshot())
 	if !strings.Contains(y, `up: "50 Mbps"`) || strings.Contains(y, "down:") {
-		t.Fatalf("down=0 must omit only down:\n%s", y)
+		t.Fatalf("explicit up only must omit only down:\n%s", y)
 	}
 	e.saved.HY2Up = "0"
 	y = e.clashFrom(e.snapshot())

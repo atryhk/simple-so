@@ -67,18 +67,26 @@ import (
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/adapter/service"
+	"github.com/sagernet/sing-box/common/listener"
+	sbtls "github.com/sagernet/sing-box/common/tls"
+	sbconst "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/direct"
-	"github.com/sagernet/sing-box/protocol/hysteria2"
 	"github.com/sagernet/sing-box/protocol/trojan"
 	"github.com/sagernet/sing-box/protocol/vless"
 	"github.com/sagernet/sing-box/protocol/vmess"
 	"github.com/sagernet/sing-box/transport/v2raywebsocket"
+	qtls "github.com/sagernet/sing-quic"
+	"github.com/sagernet/sing-quic/hysteria"
+	hy2svc "github.com/sagernet/sing-quic/hysteria2"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
 	singbufio "github.com/sagernet/sing/common/bufio"
+	E "github.com/sagernet/sing/common/exceptions"
 	sjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -106,7 +114,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121977"
+var buildVersion = "2026121978"
 
 // ---------- state ----------
 
@@ -816,18 +824,7 @@ func raiseFDLimit() {
 // also what a flood can pin per socket, so the 128MB tier
 // gets a quarter of the large-tier value.
 func udpBufferCapBytes(limitMB int) int {
-	switch tier := memTierMB(limitMB); {
-	case tier <= 128:
-		return 4 << 20
-	case tier <= 512:
-		return 8 << 20
-	case tier <= 1024:
-		return 16 << 20
-	case tier <= 2048:
-		return 32 << 20
-	default:
-		return 64 << 20
-	}
+	return memTierKnobsFor(limitMB).udpMiB << 20
 }
 
 // raiseSysctlFloor writes value to a numeric sysctl only when
@@ -850,6 +847,112 @@ func raiseUDPBuffers(limitMB int) {
 	capBytes := udpBufferCapBytes(limitMB)
 	raiseSysctlFloor("/proc/sys/net/core/rmem_max", capBytes)
 	raiseSysctlFloor("/proc/sys/net/core/wmem_max", capBytes)
+}
+
+// tcpBufferFloorBytes tiers the TCP autotune ceiling floor
+// (tcp_rmem/tcp_wmem max) by memory budget. Per-socket TCP
+// buffers stay kernel-autotuned: a manual SO_RCVBUF/SNDBUF
+// would disable autotuning and, clamped by a stock
+// rmem_max on read-only-/proc panels, cap a stream far
+// below autotune. Raising only the sysctl ceiling lets
+// autotuning grow into high-BDP paths where the panel
+// allows the write, and changes nothing where it does
+// not. The survival form (<=160MB) keeps the stock
+// ceiling; its per-connection send cap is the aggregate
+// stage-one item (tcpSndCapBytes).
+// Values decided 2026-12-24: 256:4MiB 512:8MiB 1G+:16MiB
+// 3222+:32MiB, held in memTierTable's tcpMiB column with
+// two raw gates here: the survival form (<=160MB, so
+// 129-160MB panels included) raises nothing, and the
+// 32MiB step starts at raw 3222MB, so 2049-3221MB (4096
+// tier by ceil) stays at the 16MiB floor.
+func tcpBufferFloorBytes(limitMB int) int {
+	if survivalTier(limitMB) {
+		return 0
+	}
+	floor := memTierKnobsFor(limitMB).tcpMiB << 20
+	if limitMB < 3222 && floor > 16<<20 {
+		floor = 16 << 20
+	}
+	return floor
+}
+
+// parseTCPTriple parses a tcp_rmem/tcp_wmem "min default
+// max" sysctl value. Anything else is rejected untouched.
+func parseTCPTriple(raw string) (min, def, max int, ok bool) {
+	fields := strings.Fields(raw)
+	if len(fields) != 3 {
+		return 0, 0, 0, false
+	}
+	vals := make([]int, 3)
+	for i, f := range fields {
+		v, err := strconv.Atoi(f)
+		if err != nil || v < 0 {
+			return 0, 0, 0, false
+		}
+		vals[i] = v
+	}
+	return vals[0], vals[1], vals[2], true
+}
+
+// tcpTripleFloorValue returns the sysctl content with only
+// the max raised to floor (min/default untouched) and
+// whether a write is needed. Unparsable input, a
+// non-positive floor, or a max already at/above the floor
+// need no write.
+func tcpTripleFloorValue(raw string, floor int) (string, bool) {
+	min, def, max, ok := parseTCPTriple(raw)
+	if !ok || floor <= 0 || max >= floor {
+		return "", false
+	}
+	return fmt.Sprintf("%d %d %d", min, def, floor), true
+}
+
+// tcpTripleFloorSatisfied reports whether raw already
+// carries a max at or above floor (the readback check).
+func tcpTripleFloorSatisfied(raw string, floor int) bool {
+	_, _, max, ok := parseTCPTriple(raw)
+	return ok && floor > 0 && max >= floor
+}
+
+// raiseTCPTripleFloor raises one tcp_rmem/tcp_wmem max to
+// floor, then reads back to verify. Same semantics as
+// raiseSysctlFloor: read-only /proc, unparsable content,
+// or a kernel-clamped write all fail silently and keep
+// the stock value; a readback mismatch is not retried and
+// not logged (panel logs stay neutral, and a retry cannot
+// beat a read-only or clamped sysctl). Returns whether
+// the floor is in effect afterwards, for tests.
+func raiseTCPTripleFloor(path string, floor int) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	if tcpTripleFloorSatisfied(string(raw), floor) {
+		return true
+	}
+	next, need := tcpTripleFloorValue(string(raw), floor)
+	if !need {
+		return false
+	}
+	if err := os.WriteFile(path, []byte(next), 0o644); err != nil {
+		return false
+	}
+	back, err := os.ReadFile(path)
+	return err == nil && tcpTripleFloorSatisfied(string(back), floor)
+}
+
+// raiseTCPBuffers lifts the TCP autotune ceilings to the
+// tier floor. Floors only ever rise: a later tier
+// downgrade does not lower a ceiling already raised in
+// this boot, matching raiseUDPBuffers.
+func raiseTCPBuffers(limitMB int) {
+	floor := tcpBufferFloorBytes(limitMB)
+	if floor <= 0 {
+		return
+	}
+	raiseTCPTripleFloor("/proc/sys/net/ipv4/tcp_rmem", floor)
+	raiseTCPTripleFloor("/proc/sys/net/ipv4/tcp_wmem", floor)
 }
 
 // ownUDPSocketFDs returns this process's UDP socket fds
@@ -2961,6 +3064,7 @@ func startEngine() error {
 	e.setPhase(phaseStarting)
 	e.refreshMemBudget()
 	raiseUDPBuffers(e.memLimit())
+	raiseTCPBuffers(e.memLimit())
 	e.guardFlags = guardFlags
 	loadPrevDiag()
 	envNearMissDiag(envSnapKeys())
@@ -3071,6 +3175,22 @@ func (e *engine) buildBoxConfig() []byte {
 	// The server inbound speaks server-perspective, so the
 	// directions cross here and only here: server up carries
 	// client download, server down carries client upload.
+	// 1978 default BBR: unfilled/cleared both sides resolve
+	// 0/0 and land in the ignore branch below -- RxAuto
+	// negotiation, both directions BBR, client declarations
+	// ignored. Any explicit side keeps Brutal fixed-rate.
+	// Single-side 0 is NOT single-side BBR for a client that
+	// declares bandwidth (seat7 evidence): it still runs
+	// Brutal both ways, the filled side capping and the
+	// unfilled side following the client declaration; only
+	// a non-declaring client (NekoBox link import, 0/0)
+	// gets BBR. RED LINE: ignore_client_bandwidth must
+	// never ship with a receive bandwidth (down_mbps =
+	// clientUp > 0): upstream then refuses auth behind the
+	// masquerade 404 (handshake alive, no traffic). The
+	// branch shape below is the guard -- ignore only when
+	// both sides are 0, mbps fields only when a side is
+	// explicit; keep them mutually exclusive.
 	clientUp, clientDown := eff.HY2ClientUp, eff.HY2ClientDown
 	if clientUp > 0 || clientDown > 0 {
 		if clientDown > 0 {
@@ -3125,14 +3245,15 @@ func (e *engine) buildBoxConfig() []byte {
 	if eff.HY2Obfs != "" {
 		hy2["obfs"] = map[string]any{"type": "salamander", "password": eff.HY2Obfs}
 	}
-	// BBR profile follows the perf tier (only bites when HY2
-	// bandwidth is off / BBR congestion control; Brutal
-	// fixed-rate ignores it). Auto/balanced keep the upstream
-	// standard default by omitting the field.
-	switch eff.PerfMode {
-	case "eco":
-		hy2["bbr_profile"] = "conservative"
-	case "full":
+	// BBR profile follows the perf tier (only bites under
+	// BBR congestion control -- the 1978 default; Brutal
+	// fixed-rate ignores it). Auto/balanced/eco keep the
+	// upstream standard profile by omitting the field: eco
+	// no longer drops to conservative, whose slower
+	// startup and lower cwnd gain aggravate the
+	// under-fill symptom (seat7) for no measured saving.
+	// Full keeps aggressive.
+	if eff.PerfMode == "full" {
 		hy2["bbr_profile"] = "aggressive"
 	}
 	wsTr := func(path string) map[string]any { return vmessTransport(earlyData, path) }
@@ -3242,6 +3363,7 @@ func (e *engine) startBox() error {
 	// Size the HY2 UDP socket buffers to the tier cap now
 	// that the core socket exists (rebuilds re-apply).
 	raiseUDPBuffers(e.memLimit())
+	raiseTCPBuffers(e.memLimit())
 	applyUDPBufferSetsockopt(e.memLimit(), e.port)
 	return nil
 }
@@ -4144,8 +4266,10 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 				next.PrefixCleared = true
 			}
 		}
-		// Clearing a saved DNS/HY2 value returns to the built-in
-		// default; the tombstone stops launcher/env resurrecting
+		// Clearing a saved DNS value returns to the built-in
+		// default, clearing a saved HY2 bandwidth returns to
+		// unset (0, the BBR pair); the tombstone stops
+		// launcher/env resurrecting
 		// underneath (only on an actual clear transition, so an
 		// unrelated save never tombstones an env-only setup).
 		if _, ok := body["dns"]; ok {
@@ -4711,24 +4835,11 @@ func (e *engine) acquireConnKey(key string) bool {
 		return true
 	}
 	limit := e.maxConn()
-	// Per-source ceiling. NAT'd households and unmuxed clients
-	// easily exceed double digits; MAX_CONN_PER_IP overrides.
-	// Still capped at half the total below, so small tiers
-	// keep their old bound.
-	// Per-source ceiling scales with the memory tier too:
-	// a fixed 256 on a 3.2GB panel (maxConn 8192) refused
-	// the 257th connection from one NAT/household while
-	// the total budget sat nearly empty.
-	perCeil := 256
-	switch ml := e.memLimit(); {
-	case ml >= 2048:
-		perCeil = 1024
-	case ml >= 1024:
-		perCeil = 512
-	}
-	if e.perfMode() == "full" {
-		perCeil *= 2
-	}
+	// Per-source ceiling (perIPCeil). NAT'd households and
+	// unmuxed clients easily exceed double digits;
+	// MAX_CONN_PER_IP overrides. Still capped at half the
+	// total below, so small tiers keep their old bound.
+	perCeil := perIPCeil(e.memLimit(), e.perfMode())
 	perOverride := envInt("MAX_CONN_PER_IP", 0)
 	// Registered before the lock so it runs after unlock:
 	// refusal logging must not happen under g.mu, and a
@@ -4835,6 +4946,9 @@ func (c *releaseConnWrap) Close() error {
 }
 
 func (e *engine) frontConn(conn net.Conn, cl *chanListener) {
+	// Survival-tier send-buffer cap at accept birth (no-op
+	// off-tier / probe-failed / loopback; see tcpSndCapBytes).
+	applyTCPSndCap(conn)
 	key := connKeyOf(conn.RemoteAddr().String())
 	if !e.acquireConnKey(key) {
 		_ = conn.Close()
@@ -6346,12 +6460,266 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, 
 	_ = conn.SetReadDeadline(time.Time{})
 }
 
+// ---------- HY2 inbound with aggregate budget ----------
+//
+// Own assembly of the upstream hysteria2 inbound (sing-box
+// v1.14.10 protocol/hysteria2/inbound.go), minimal-necessary
+// copy: same TLS/obfs/masquerade-string/ServiceOptions wiring,
+// so the wire face is upstream's. Differences, deliberately:
+//   - Handler is wrapped with the aggregate stream/session
+//     budget (hy2Agg, features.go): over-cap authenticated
+//     streams/sessions are refused, connection stays up.
+//   - Realm and masquerade file/proxy forms are not supported
+//     (our config never emits them; unknown forms error at
+//     construction instead of silently diverging).
+//
+// Sync point on sing-box upgrade: diff upstream inbound.go
+// NewInbound/Start/NewConnectionEx against this block; new
+// option fields upstream adds are frozen out until copied.
+type hy2Inbound struct {
+	inbound.Adapter
+	router       adapter.Router
+	logger       log.ContextLogger
+	listener     *listener.Listener
+	tlsConfig    sbtls.ServerConfig
+	service      *hy2svc.Service[int]
+	userNameList []string
+}
+
+func registerHY2Inbound(reg *inbound.Registry) {
+	inbound.Register[option.Hysteria2InboundOptions](reg, sbconst.TypeHysteria2, newHY2Inbound)
+}
+
+func newHY2Inbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2InboundOptions) (adapter.Inbound, error) {
+	if options.TLS == nil || !options.TLS.Enabled {
+		return nil, sbconst.ErrTLSRequired
+	}
+	if options.Realm != nil {
+		return nil, E.New("realm is not supported in this build")
+	}
+	tlsConfig, err := sbtls.NewServer(ctx, logger, common.PtrValueOrDefault(options.TLS))
+	if err != nil {
+		return nil, err
+	}
+	var salamanderPassword, geckoPassword string
+	var geckoMinPacketSize, geckoMaxPacketSize int
+	if options.Obfs != nil {
+		if options.Obfs.Password == "" {
+			return nil, E.New("missing obfs password")
+		}
+		switch options.Obfs.Type {
+		case hy2svc.ObfsTypeSalamander:
+			salamanderPassword = options.Obfs.Password
+		case hy2svc.ObfsTypeGecko:
+			geckoPassword = options.Obfs.Password
+			geckoMinPacketSize = options.Obfs.GeckoOptions.MinPacketSize
+			geckoMaxPacketSize = options.Obfs.GeckoOptions.MaxPacketSize
+		default:
+			return nil, E.New("unknown obfs type: ", options.Obfs.Type)
+		}
+	}
+	var masqueradeHandler http.Handler
+	if options.Masquerade != nil && options.Masquerade.Type != "" {
+		if options.Masquerade.Type != sbconst.Hysterai2MasqueradeTypeString {
+			return nil, E.New("masquerade type is not supported in this build: ", options.Masquerade.Type)
+		}
+		masqueradeHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if options.Masquerade.StringOptions.StatusCode != 0 {
+				w.WriteHeader(options.Masquerade.StringOptions.StatusCode)
+			}
+			for key, values := range options.Masquerade.StringOptions.Headers {
+				for _, value := range values {
+					w.Header().Add(key, value)
+				}
+			}
+			_, _ = w.Write([]byte(options.Masquerade.StringOptions.Content))
+		})
+	}
+	in := &hy2Inbound{
+		Adapter: inbound.NewAdapter(sbconst.TypeHysteria2, tag),
+		router:  router,
+		logger:  logger,
+		listener: listener.New(listener.Options{
+			Context: ctx,
+			Logger:  logger,
+			Listen:  options.ListenOptions,
+		}),
+		tlsConfig: tlsConfig,
+	}
+	udpTimeout := sbconst.UDPTimeout
+	if options.UDPTimeout != 0 {
+		udpTimeout = time.Duration(options.UDPTimeout)
+	}
+	service, err := hy2svc.NewService[int](hy2svc.ServiceOptions{
+		Context:            ctx,
+		Logger:             logger,
+		BrutalDebug:        options.BrutalDebug,
+		SendBPS:            uint64(options.UpMbps * hysteria.MbpsToBps),
+		ReceiveBPS:         uint64(options.DownMbps * hysteria.MbpsToBps),
+		SalamanderPassword: salamanderPassword,
+		GeckoPassword:      geckoPassword,
+		GeckoMinPacketSize: geckoMinPacketSize,
+		GeckoMaxPacketSize: geckoMaxPacketSize,
+		TLSConfig:          tlsConfig,
+		QUICOptions: qtls.QUICOptions{
+			IdleTimeout:             options.IdleTimeout.Build(),
+			KeepAlivePeriod:         options.KeepAlivePeriod.Build(),
+			StreamReceiveWindow:     options.StreamReceiveWindow.Value(),
+			ConnectionReceiveWindow: options.ConnectionReceiveWindow.Value(),
+			MaxConcurrentStreams:    options.MaxConcurrentStreams,
+			InitialPacketSize:       options.InitialPacketSize,
+			DisablePathMTUDiscovery: options.DisablePathMTUDiscovery,
+		},
+		IgnoreClientBandwidth: options.IgnoreClientBandwidth,
+		UDPTimeout:            udpTimeout,
+		Handler:               in,
+		MasqueradeHandler:     masqueradeHandler,
+		BBRProfile:            options.BBRProfile,
+	})
+	if err != nil {
+		return nil, err
+	}
+	userList := make([]int, 0, len(options.Users))
+	userNameList := make([]string, 0, len(options.Users))
+	userPasswordList := make([]string, 0, len(options.Users))
+	for index, user := range options.Users {
+		userList = append(userList, index)
+		userNameList = append(userNameList, user.Name)
+		userPasswordList = append(userPasswordList, user.Password)
+	}
+	service.UpdateUsers(userList, userPasswordList)
+	in.service = service
+	in.userNameList = userNameList
+	return in, nil
+}
+
+func (h *hy2Inbound) metadata(ctx context.Context, source, destination M.Socksaddr) (context.Context, adapter.InboundContext) {
+	ctx = log.ContextWithNewID(ctx)
+	var metadata adapter.InboundContext
+	metadata.Inbound = h.Tag()
+	metadata.InboundType = h.Type()
+	//nolint:staticcheck
+	metadata.InboundDetour = h.listener.ListenOptions().Detour
+	//nolint:staticcheck
+	metadata.OriginDestination = h.listener.UDPAddr()
+	metadata.Source = source
+	metadata.Destination = destination
+	if userID, loaded := auth.UserFromContext[int](ctx); loaded && userID >= 0 && userID < len(h.userNameList) {
+		metadata.User = h.userNameList[userID]
+	}
+	return ctx, metadata
+}
+
+// NewConnectionEx is the aggregate-budget gate for HY2 TCP
+// streams. Refusal closes just this stream (client sees a
+// stream reset / failed request, the connection and its other
+// streams stay up) -- unlike the per-connection stream cap,
+// which queues for credit inside QUIC. Only authenticated
+// streams reach here, so unauthenticated probes see no change.
+func (h *hy2Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	key := connPrefixKey(net.IP(source.Addr.AsSlice()))
+	if !hy2Agg.acquireStream(key) {
+		_ = conn.Close()
+		if onClose != nil {
+			onClose(nil)
+		}
+		return
+	}
+	var once sync.Once
+	release := func(err error) {
+		once.Do(func() {
+			hy2Agg.releaseStream(key)
+			if onClose != nil {
+				onClose(err)
+			}
+		})
+	}
+	ctx, metadata := h.metadata(ctx, source, destination)
+	h.router.RouteConnectionEx(ctx, conn, metadata, release)
+}
+
+// NewPacketConnectionEx gates UDP sessions the same way
+// (datagrams do not consume stream credit, so without this
+// the session map upstream is unbounded).
+func (h *hy2Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if !hy2Agg.acquireSession() {
+		_ = conn.Close()
+		if onClose != nil {
+			onClose(nil)
+		}
+		return
+	}
+	var once sync.Once
+	release := func(err error) {
+		once.Do(func() {
+			hy2Agg.releaseSession()
+			if onClose != nil {
+				onClose(err)
+			}
+		})
+	}
+	ctx, metadata := h.metadata(ctx, source, destination)
+	h.router.RoutePacketConnectionEx(ctx, conn, metadata, release)
+}
+
+func (h *hy2Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateStart {
+		return nil
+	}
+	if h.tlsConfig != nil {
+		if err := h.tlsConfig.Start(); err != nil {
+			return err
+		}
+		scope.Add(h.tlsConfig.Close)
+	}
+	packetConn, err := h.listener.ListenUDP()
+	if err != nil {
+		return err
+	}
+	scope.Add(h.listener.Close)
+	if err := h.service.Start(packetConn); err != nil {
+		return err
+	}
+	scope.Add(h.service.Close)
+	return nil
+}
+
+func (h *hy2Inbound) InterfaceUpdated(ctx context.Context) {
+	h.service.Reset()
+}
+
+// cappedDirectOutbound wraps the upstream direct outbound to
+// apply the survival-tier TCP send-buffer cap at dial birth
+// (see tcpSndCapBytes). Everything else is upstream's.
+type cappedDirectOutbound struct {
+	adapter.Outbound
+}
+
+func (o *cappedDirectOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := o.Outbound.DialContext(ctx, network, destination)
+	if err == nil && conn != nil {
+		applyTCPSndCap(conn)
+	}
+	return conn, err
+}
+
+func registerDirectOutbound(reg *outbound.Registry) {
+	outbound.Register[option.DirectOutboundOptions](reg, sbconst.TypeDirect,
+		func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.DirectOutboundOptions) (adapter.Outbound, error) {
+			inner, err := direct.NewOutbound(ctx, router, logger, tag, options)
+			if err != nil {
+				return nil, err
+			}
+			return &cappedDirectOutbound{Outbound: inner}, nil
+		})
+}
+
 func buildContext(ctx context.Context) context.Context {
 	inReg := inbound.NewRegistry()
 	registerWSInbounds(inReg)
-	hysteria2.RegisterInbound(inReg)
+	registerHY2Inbound(inReg)
 	outReg := outbound.NewRegistry()
-	direct.RegisterOutbound(outReg)
+	registerDirectOutbound(outReg)
 	dnsReg := dns.NewTransportRegistry()
 	transport.RegisterUDP(dnsReg)
 	transport.RegisterHTTPS(dnsReg)
@@ -7414,8 +7782,11 @@ func (e *engine) nodesFromParams(p nodeParams) []string {
 	// sees it: console hy2_up = client upload = link upmbps
 	// (NekoBox max up), hy2_down = client download = link
 	// downmbps (NekoBox max down). No swap here; the only
-	// crossing is at the server inbound above. Only configured
-	// sides ship; explicit 0 turns a side off.
+	// crossing is at the server inbound above. Only
+	// explicitly configured sides ship; unfilled/0 sides are
+	// omitted (both omitted = the default BBR pair; a single
+	// omitted side is not single-side BBR for declaring
+	// clients -- see the inbound note).
 	// Both alias spellings ship: upmbps/downmbps (sing-box
 	// style) and up/down (mihomo-family importers). Note
 	// NekoBox's hysteria2:// parser reads neither spelling
@@ -7578,8 +7949,10 @@ func (e *engine) clashFromParams(p nodeParams) string {
 			"alpn: [h3]",
 		}
 		// Client-perspective, same direction as the console and
-		// the link params. A side that is off (0) is omitted,
-		// which importers read as BBR for that side.
+		// the link params. An unset side (0) is omitted: both
+		// omitted is the default BBR pair (server ignores
+		// declarations), a single omitted side does not make
+		// that side BBR for a declaring client.
 		if p.hy2Up > 0 {
 			hy2 = append(hy2, fmt.Sprintf("up: %q", fmt.Sprintf("%d Mbps", p.hy2Up)))
 		}

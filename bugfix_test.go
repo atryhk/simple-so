@@ -51,6 +51,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/socks"
 	"github.com/sagernet/sing-box/protocol/vless"
 	sjson "github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 // ===== merged from bugfix_test.go =====
@@ -1506,7 +1507,7 @@ func TestEffectiveSnapshot(t *testing.T) {
 	}
 	e2 := testEngine()
 	eff2 := e2.effective()
-	if eff2.SNI != defaultSNI || eff2.HY2ClientUp != defaultHY2Up || eff2.HY2ClientDown != defaultHY2Down {
+	if eff2.SNI != defaultSNI || eff2.HY2ClientUp != 0 || eff2.HY2ClientDown != 0 {
 		t.Fatalf("defaults = %q %d/%d", eff2.SNI, eff2.HY2ClientUp, eff2.HY2ClientDown)
 	}
 	if n, ok := parsePortCfg("8443"); !ok || n != 8443 {
@@ -1816,17 +1817,18 @@ func TestCfgInvalidFallsThrough(t *testing.T) {
 	if v, src := cfgSource(e.saved, e.launcher, "dns"); v != defaultDNS || src != "default" {
 		t.Fatalf("tombstoned DNS = %q %q, want default", v, src)
 	}
-	// Invalid HY2 bandwidth falls through instead of becoming
-	// 0/BBR silently.
+	// Invalid HY2 bandwidth falls through to the next valid
+	// layer; with nothing valid underneath it resolves unset
+	// (0, the BBR pair) -- no built-in 50/100 since 1978.
 	e.saved.HY2Up, e.launcher.HY2Up = "abc", "30"
 	e.saved.HY2Down = "-5"
 	eff := e.effective()
-	if eff.HY2ClientUp != 30 || eff.HY2ClientDown != defaultHY2Down {
+	if eff.HY2ClientUp != 30 || eff.HY2ClientDown != 0 {
 		t.Fatalf("HY2 fallthrough up=%d down=%d", eff.HY2ClientUp, eff.HY2ClientDown)
 	}
 	e.saved.HY2Up, e.saved.HY2UpCleared, e.launcher.HY2Up = "", true, "30"
-	if v := e.cfg("hy2_up"); v != "50" {
-		t.Fatalf("tombstoned HY2 up = %q, want default 50", v)
+	if v := e.cfg("hy2_up"); v != "" {
+		t.Fatalf("tombstoned HY2 up = %q, want unset (BBR)", v)
 	}
 }
 
@@ -3116,7 +3118,7 @@ func TestMemBudgetTiers(t *testing.T) {
 		{161, 151, 300},
 		{192, 180, 300},
 		{256, 240, 300},
-		{512, 480, 200},
+		{512, 480, 120},
 		{1024, 992, 250},
 	} {
 		soft, gc := memBudgetForMode(tc.limit, "auto")
@@ -3237,11 +3239,11 @@ func TestPerfModes(t *testing.T) {
 		{1024, "balanced", 976, 100},
 		{1024, "auto", 992, 250},
 		{1024, "full", 1000, 250},
-		{2048, "auto", 1984, 400},
+		{2048, "auto", 2015, 600},
 		{2048, "full", 2024, 600},
 		{4096, "auto", 3968, 600},
 		{3222, "auto", 3122, 600},
-		{3222, "balanced", 3174, 200},
+		{3222, "balanced", 3122, 200},
 		{4096, "full", 4072, 600},
 	} {
 		soft, gc := memBudgetForMode(tc.limit, tc.mode)
@@ -3316,14 +3318,18 @@ func TestPerfModes(t *testing.T) {
 	if got := cfgFrom(settings{}, settings{}, "perf_mode"); got != "full" {
 		t.Fatalf("env PERF_MODE must resolve: %q", got)
 	}
-	// HY2 BBR profile follows tier; auto omits (standard).
+	// HY2 BBR profile: full aggressive; auto/balanced/eco
+	// omit (upstream standard). Eco dropped conservative in
+	// 1978 -- it aggravated under-fill for no measured gain.
 	te.saved.PerfMode = "full"
 	if cfg := string(te.buildBoxConfig()); !strings.Contains(cfg, `"bbr_profile":"aggressive"`) {
 		t.Fatalf("full mode must set aggressive BBR: %s", cfg)
 	}
-	te.saved.PerfMode = "eco"
-	if cfg := string(te.buildBoxConfig()); !strings.Contains(cfg, `"bbr_profile":"conservative"`) {
-		t.Fatalf("eco mode must set conservative BBR: %s", cfg)
+	for _, mode := range []string{"eco", "balanced"} {
+		te.saved.PerfMode = mode
+		if cfg := string(te.buildBoxConfig()); strings.Contains(cfg, "bbr_profile") {
+			t.Fatalf("%s mode must omit bbr_profile (standard): %s", mode, cfg)
+		}
 	}
 	te.saved.PerfMode, te.saved.PerfCleared = "", true // auto, env tombstoned
 	if cfg := string(te.buildBoxConfig()); strings.Contains(cfg, "bbr_profile") {
@@ -4208,6 +4214,96 @@ func TestRaiseSysctlFloorOnlyRaises(t *testing.T) {
 	}
 }
 
+func TestTCPBufferFloorTiers(t *testing.T) {
+	for limit, want := range map[int]int{
+		0: 0, 128: 0, 129: 0, 160: 0, // survival form (<=160): stock ceiling, no raise
+		161: 4 << 20, 255: 4 << 20, 256: 4 << 20,
+		257: 8 << 20, 512: 8 << 20,
+		513: 16 << 20, 1024: 16 << 20, 2048: 16 << 20, 3221: 16 << 20,
+		3222: 32 << 20, 4096: 32 << 20, 8192: 32 << 20,
+	} {
+		if got := tcpBufferFloorBytes(limit); got != want {
+			t.Fatalf("tcpBufferFloorBytes(%d)=%d want %d", limit, got, want)
+		}
+	}
+}
+
+func TestTCPTripleFloorValue(t *testing.T) {
+	for _, c := range []struct {
+		raw   string
+		floor int
+		want  string
+		need  bool
+	}{
+		{"4096 131072 6291456", 16 << 20, "4096 131072 16777216", true}, // only max raised
+		{"4096\t16384\t4194304\n", 8 << 20, "4096 16384 8388608", true}, // tab/newline stock form
+		{"4096 131072 33554432", 16 << 20, "", false},                   // already above: untouched
+		{"4096 131072 16777216", 16 << 20, "", false},                   // exactly at floor
+		{"4096 131072 6291456", 0, "", false},                           // 128 tier: no floor
+		{"garbage", 16 << 20, "", false},
+		{"4096 131072", 16 << 20, "", false},           // two values: reject
+		{"4096 131072 6291456 7", 16 << 20, "", false}, // four values: reject
+		{"4096 -1 6291456", 16 << 20, "", false},       // negative: reject
+		{"", 16 << 20, "", false},
+	} {
+		got, need := tcpTripleFloorValue(c.raw, c.floor)
+		if got != c.want || need != c.need {
+			t.Fatalf("tcpTripleFloorValue(%q,%d)=(%q,%v) want (%q,%v)", c.raw, c.floor, got, need, c.want, c.need)
+		}
+	}
+	// readback check: satisfied only when max really reached the floor
+	if tcpTripleFloorSatisfied("4096 131072 6291456", 16<<20) {
+		t.Fatal("clamped readback reported satisfied")
+	}
+	if !tcpTripleFloorSatisfied("4096 131072 16777216", 16<<20) {
+		t.Fatal("raised readback not satisfied")
+	}
+	if tcpTripleFloorSatisfied("garbage", 16<<20) {
+		t.Fatal("garbage readback reported satisfied")
+	}
+}
+
+func TestRaiseTCPTripleFloorFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tcp_rmem")
+	if err := os.WriteFile(path, []byte("4096 131072 6291456\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !raiseTCPTripleFloor(path, 16<<20) {
+		t.Fatal("raise+readback failed")
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != "4096 131072 16777216" {
+		t.Fatalf("min/default touched or max wrong: %q", raw)
+	}
+	if !raiseTCPTripleFloor(path, 8<<20) { // lower floor later: no-op, still satisfied
+		t.Fatal("already-above floor not satisfied")
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != "4096 131072 16777216" {
+		t.Fatalf("ceiling lowered: %q", raw)
+	}
+	if raiseTCPTripleFloor(filepath.Join(dir, "missing"), 16<<20) {
+		t.Fatal("missing file reported satisfied")
+	}
+	if err := os.WriteFile(path, []byte("garbage"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if raiseTCPTripleFloor(path, 16<<20) {
+		t.Fatal("garbage reported satisfied")
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != "garbage" {
+		t.Fatalf("garbage overwritten: %q", raw)
+	}
+	// read-only file: write fails, silent false, content kept
+	// (root ignores mode bits, so only assert content either way)
+	if err := os.WriteFile(path, []byte("4096 16384 4194304"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	_ = raiseTCPTripleFloor(path, 16<<20)
+	if raw, _ := os.ReadFile(path); string(raw) != "4096 16384 4194304" && string(raw) != "4096 16384 16777216" {
+		t.Fatalf("unexpected content after read-only attempt: %q", raw)
+	}
+}
+
 func TestBoxConfigMasqueradeAndRealityWindow(t *testing.T) {
 	e := testEngine()
 	fillValidIdentity(t, e.st)
@@ -5036,8 +5132,8 @@ func TestAudit1976HY2StreamCapByTier(t *testing.T) {
 // queue/high RTT/low-rate boundaries unmeasured).
 func TestAudit1977Knobs(t *testing.T) {
 	for _, tc := range []struct{ limit, soft, gc int }{
-		{128, 120, 100}, {256, 240, 300}, {512, 480, 200},
-		{1024, 992, 250}, {2048, 1984, 400}, {3222, 3122, 600},
+		{128, 120, 100}, {256, 240, 300}, {512, 480, 120},
+		{1024, 992, 250}, {2048, 2015, 600}, {3222, 3122, 600},
 		{4096, 3968, 600},
 	} {
 		soft, gc := memBudgetForMode(tc.limit, "auto")
@@ -5059,8 +5155,8 @@ func TestAudit1977Knobs(t *testing.T) {
 	// half the cap, GC capped 150; by-high and by-max both
 	// rejected by the three-group A/B. Exempt: manual cap,
 	// 128 tier, high near cap, no high.
-	if soft, gc := memBudgetWithHigh(1024, 100, "auto", false); soft != 480 || gc != 150 {
-		t.Fatalf("high intermediate 1024/100 = %d/gc%d, want 480/gc150", soft, gc)
+	if soft, gc := memBudgetWithHigh(1024, 100, "auto", false); soft != 480 || gc != 120 {
+		t.Fatalf("high intermediate 1024/100 = %d/gc%d, want 480/gc120 (512-tier table value, below the 150 cap)", soft, gc)
 	}
 	if soft, gc := memBudgetWithHigh(3222, 100, "auto", false); soft != 1579 || gc != 150 {
 		t.Fatalf("high intermediate 3222/100 = %d/gc%d, want 1579/gc150", soft, gc)
@@ -5103,10 +5199,14 @@ func TestAudit1977Knobs(t *testing.T) {
 		!strings.Contains(err.Error(), "with_utls") {
 		t.Fatalf("prepareBox rejects 16MiB stream window: %v", err)
 	}
-	// Brutal defaults untouched: placeholder 50/100 stays.
+	// 1978 BBR flip: placeholder says unfilled = BBR, and
+	// the hint must not claim single-side BBR.
 	page := te.consolePage()
-	if !strings.Contains(page, "没填默认 50") {
-		t.Fatal("HY2 up placeholder default changed")
+	if !strings.Contains(page, "没填 = BBR 不定速") {
+		t.Fatal("HY2 placeholder must say unfilled = BBR")
+	}
+	if strings.Contains(page, "单侧填 0 会连带") || !strings.Contains(page, "只填一侧不会让另一侧单独变 BBR") {
+		t.Fatal("HY2 hint must state single-side semantics truthfully")
 	}
 }
 
@@ -5148,5 +5248,591 @@ func TestUDPBufferSetsockopt(t *testing.T) {
 	}
 	if small > after || small > 8<<20 {
 		t.Fatalf("128 tier SO_RCVBUF = %d, want at most %d and near 4MiB cap", small, after)
+	}
+}
+
+// Tier-table convergence equivalence: the memTierTable /
+// survivalTier / perIPCeil refactor must reproduce the
+// pre-table scattered switches exactly, at every cap and
+// mode, including the raw-vs-ceil boundary offsets and
+// the unknown-cap (0) values. Reference bodies below are
+// the 2026121977 implementations verbatim in logic.
+func TestTierTableEquivalence1977(t *testing.T) {
+	oldTier := func(limitMB int) int {
+		for _, tier := range []int{128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536} {
+			if limitMB <= tier {
+				return tier
+			}
+		}
+		return 65536
+	}
+	oldMaxConn := func(mode string, ml int) int {
+		base := oldTier(ml) * 2
+		if base < 128 {
+			base = 128
+		}
+		if ml > 0 && ml <= 160 {
+			base = 128
+		}
+		if base > 8192 {
+			base = 8192
+		}
+		switch mode {
+		case "eco":
+			return base / 2
+		case "full":
+			return base * 2
+		}
+		return base
+	}
+	oldHTTP := func(mode string, limitMB int) int {
+		base := oldTier(limitMB) / 2
+		if base < 64 {
+			base = 64
+		}
+		if base > 2048 {
+			base = 2048
+		}
+		switch normalizePerfMode(mode) {
+		case "eco":
+			return base / 2
+		case "full":
+			return base * 2
+		}
+		return base
+	}
+	oldHY2Cap := func(mode string, limitMB int) int {
+		if limitMB <= 160 {
+			base := 65
+			if normalizePerfMode(mode) == "eco" {
+				return base / 2
+			}
+			return base
+		}
+		base := oldTier(limitMB) + 1
+		if base > 2049 {
+			base = 2049
+		}
+		if normalizePerfMode(mode) == "eco" {
+			return base / 2
+		}
+		return base
+	}
+	oldHY2Win := func(mode string, limitMB int) (int, int) {
+		if limitMB <= 160 {
+			return 2, 5
+		}
+		if normalizePerfMode(mode) == "eco" {
+			return 0, 0
+		}
+		return 16, 0
+	}
+	oldUDP := func(limitMB int) int {
+		switch tier := oldTier(limitMB); {
+		case tier <= 128:
+			return 4 << 20
+		case tier <= 512:
+			return 8 << 20
+		case tier <= 1024:
+			return 16 << 20
+		case tier <= 2048:
+			return 32 << 20
+		default:
+			return 64 << 20
+		}
+	}
+	oldPerIP := func(ml int, mode string) int {
+		perCeil := 256
+		switch {
+		case ml >= 2048:
+			perCeil = 1024
+		case ml >= 1024:
+			perCeil = 512
+		}
+		if mode == "full" {
+			perCeil *= 2
+		}
+		return perCeil
+	}
+	oldBudget := func(limitMB int, mode string) (softMB, gcPercent int) {
+		clampHeadroom := func(h, lo, hi int) int {
+			if h < lo {
+				return lo
+			}
+			if h > hi {
+				return hi
+			}
+			return h
+		}
+		switch normalizePerfMode(mode) {
+		case "eco":
+			softMB, gcPercent = limitMB*3/4, 50
+		case "balanced":
+			softMB, gcPercent = limitMB-clampHeadroom(limitMB/6, 18, 48), 75
+			if limitMB >= 2048 {
+				gcPercent = 200
+			} else if limitMB >= 1024 {
+				gcPercent = 100
+			}
+		case "full":
+			if limitMB <= 128 {
+				softMB = limitMB - 6
+			} else {
+				softMB = limitMB - clampHeadroom(limitMB/32, 6, 24)
+			}
+			if oldTier(limitMB) == 256 && softMB > 240 {
+				softMB = 240
+			}
+			switch tier := oldTier(limitMB); {
+			case tier <= 128:
+				gcPercent = 150
+			case tier <= 256:
+				gcPercent = 300
+			case tier <= 512:
+				gcPercent = 200
+			case tier <= 1024:
+				gcPercent = 250
+			default:
+				gcPercent = 600
+			}
+		default:
+			switch {
+			case limitMB < 128:
+				softMB = limitMB - clampHeadroom(limitMB/8, 18, 32)
+			case limitMB == 128:
+				softMB = 120
+			case limitMB >= 2048:
+				softMB = limitMB - clampHeadroom(limitMB/32, 64, 128)
+			default:
+				softMB = limitMB - clampHeadroom(limitMB/16, 8, 32)
+			}
+			switch tier := oldTier(limitMB); {
+			case limitMB < 128:
+				gcPercent = 50
+			case tier <= 128:
+				gcPercent = 100
+			case tier <= 256:
+				gcPercent = 300
+			case tier <= 512:
+				gcPercent = 200
+			case tier <= 1024:
+				gcPercent = 250
+			case tier <= 2048:
+				gcPercent = 400
+			default:
+				gcPercent = 600
+			}
+		}
+		if softMB < 16 {
+			softMB = 16
+		}
+		return softMB, gcPercent
+	}
+	// Intentional behaviour changes on top of the
+	// equivalence refactor: B3 (auto soft floored at the
+	// 2047MB value (2015) in the 2G+ regime, balanced soft
+	// clamped to auto) and the seat4 static GC retune
+	// (auto 512 tier 200->120, 2G tier 400->600).
+	// newBudget is the post-change reference; it must
+	// differ from the 1977 reference only inside those
+	// domains (B3: auto caps 2048-2078, balanced caps
+	// >=2064; GC retune: auto caps 257-512 and
+	// 1025-2048), asserted per comparison below.
+	newAutoSoft := func(limitMB int) int {
+		softMB, _ := oldBudget(limitMB, "auto")
+		if limitMB >= 2048 && softMB < 2015 {
+			softMB = 2015
+		}
+		return softMB
+	}
+	newBudget := func(limitMB int, mode string) (int, int) {
+		softMB, gcPercent := oldBudget(limitMB, mode)
+		switch normalizePerfMode(mode) {
+		case "balanced":
+			if autoSoft := newAutoSoft(limitMB); softMB > autoSoft {
+				softMB = autoSoft
+			}
+		case "eco", "full":
+		default: // auto
+			if limitMB >= 2048 && softMB < 2015 {
+				softMB = 2015
+			}
+			switch {
+			case limitMB > 256 && limitMB <= 512:
+				gcPercent = 120
+			case limitMB > 1024 && limitMB <= 2048:
+				gcPercent = 600
+			}
+		}
+		return softMB, gcPercent
+	}
+	modes := []string{"auto", "eco", "balanced", "full", "", "bogus"}
+	limits := []int{}
+	for ml := 0; ml <= 8192; ml++ {
+		limits = append(limits, ml)
+	}
+	limits = append(limits, 8193, 16384, 32222, 65535, 65536, 65537, 70000, 100000)
+	checked := 0
+	for _, ml := range limits {
+		if got, want := memTierMB(ml), oldTier(ml); got != want {
+			t.Fatalf("memTierMB(%d) = %d, want %d", ml, got, want)
+		}
+		if got, want := udpBufferCapBytes(ml), oldUDP(ml); got != want {
+			t.Fatalf("udpBufferCapBytes(%d) = %d, want %d", ml, got, want)
+		}
+		checked += 2
+		for _, mode := range modes {
+			if got, want := httpSemForMode(mode, ml), oldHTTP(mode, ml); got != want {
+				t.Fatalf("httpSemForMode(%q,%d) = %d, want %d", mode, ml, got, want)
+			}
+			if got, want := hy2StreamCap(mode, ml), oldHY2Cap(mode, ml); got != want {
+				t.Fatalf("hy2StreamCap(%q,%d) = %d, want %d", mode, ml, got, want)
+			}
+			gs, gc := hy2WindowMB(mode, ml)
+			ws, wc := oldHY2Win(mode, ml)
+			if gs != ws || gc != wc {
+				t.Fatalf("hy2WindowMB(%q,%d) = %d/%d, want %d/%d", mode, ml, gs, gc, ws, wc)
+			}
+			gs2, gc2 := memBudgetForMode(ml, mode)
+			ws2, wc2 := newBudget(ml, mode)
+			if gs2 != ws2 || gc2 != wc2 {
+				t.Fatalf("memBudgetForMode(%d,%q) = %d/%d, want %d/%d", ml, mode, gs2, gc2, ws2, wc2)
+			}
+			// Outside the intentional domains the new
+			// reference must equal the 1977 reference
+			// exactly (pure equivalence); inside B3 only
+			// soft moves, inside the GC retune only GC.
+			os2, og2 := oldBudget(ml, mode)
+			autoLike := normalizePerfMode(mode) != "eco" &&
+				normalizePerfMode(mode) != "balanced" &&
+				normalizePerfMode(mode) != "full" // auto, "", bogus
+			b3 := (autoLike && ml >= 2048 && ml <= 2078) ||
+				(normalizePerfMode(mode) == "balanced" && ml >= 2064)
+			gcRetune := autoLike && ((ml > 256 && ml <= 512) ||
+				(ml > 1024 && ml <= 2048))
+			if !b3 && !gcRetune && (ws2 != os2 || wc2 != og2) {
+				t.Fatalf("budget diff outside intentional domains (%d,%q): new %d/%d old %d/%d", ml, mode, ws2, wc2, os2, og2)
+			}
+			if b3 && !gcRetune && wc2 != og2 {
+				t.Fatalf("B3 must not change GC (%d,%q): %d vs %d", ml, mode, wc2, og2)
+			}
+			if gcRetune && !b3 && ws2 != os2 {
+				t.Fatalf("GC retune must not change soft (%d,%q): %d vs %d", ml, mode, ws2, os2)
+			}
+			// perIPCeil normalizes the mode; the old inline
+			// code compared the already-normalized perfMode.
+			if got, want := perIPCeil(ml, mode), oldPerIP(ml, normalizePerfMode(mode)); got != want {
+				t.Fatalf("perIPCeil(%d,%q) = %d, want %d", ml, mode, got, want)
+			}
+			for _, high := range []int{0, 30, 100, ml/2 - 1, ml / 2} {
+				for _, manual := range []bool{false, true} {
+					gs3, gc3 := memBudgetWithHigh(ml, high, mode, manual)
+					ws3, wc3 := func() (int, int) {
+						if manual || ml < 256 || high <= 0 || high >= ml/2 {
+							return newBudget(ml, mode)
+						}
+						s3, g3 := newBudget(ml/2, mode)
+						if g3 > 150 {
+							g3 = 150
+						}
+						return s3, g3
+					}()
+					if gs3 != ws3 || gc3 != wc3 {
+						t.Fatalf("memBudgetWithHigh(%d,%d,%q,%v) = %d/%d, want %d/%d",
+							ml, high, mode, manual, gs3, gc3, ws3, wc3)
+					}
+					checked++
+				}
+			}
+			checked += 5
+		}
+		for _, mode := range []string{"auto", "eco", "balanced", "full"} {
+			e := &engine{memLimitMB: ml, saved: settings{PerfMode: mode}}
+			if got, want := e.maxConn(), oldMaxConn(mode, ml); got != want {
+				t.Fatalf("maxConn(%q,%d) = %d, want %d", mode, ml, got, want)
+			}
+			checked++
+		}
+	}
+	t.Logf("tier equivalence comparisons: %d", checked)
+}
+
+// B3: soft limit monotonic in the cap for every mode, and
+// mode ordering eco <= balanced <= auto <= full at every
+// panel cap >=128MB. (Below 128MB ordering is exempt:
+// at tiny caps eco's 3/4 soft exceeds balanced's
+// cap-18MB form -- B10, no real panel; monotonicity
+// still holds and is asserted from 16MB.)
+func TestMemBudgetMonotonicOrdering(t *testing.T) {
+	modes := []string{"eco", "balanced", "auto", "full"}
+	prev := map[string]int{}
+	for ml := 16; ml <= 16384; ml++ {
+		softs := map[string]int{}
+		for _, mode := range modes {
+			soft, _ := memBudgetForMode(ml, mode)
+			softs[mode] = soft
+			if p, ok := prev[mode]; ok && soft < p {
+				t.Fatalf("soft not monotonic: mode %s cap %d soft %d < previous %d", mode, ml, soft, p)
+			}
+			prev[mode] = soft
+		}
+		if ml >= 128 && !(softs["eco"] <= softs["balanced"] &&
+			softs["balanced"] <= softs["auto"] &&
+			softs["auto"] <= softs["full"]) {
+			t.Fatalf("mode ordering broken at cap %d: eco=%d balanced=%d auto=%d full=%d",
+				ml, softs["eco"], softs["balanced"], softs["auto"], softs["full"])
+		}
+	}
+	// Anchors that must not move: survival/256/3222 auto.
+	for _, tc := range []struct {
+		limit int
+		mode  string
+		soft  int
+	}{
+		{128, "auto", 120}, {256, "auto", 240}, {3222, "auto", 3122},
+		{2047, "auto", 2015}, {2048, "auto", 2015}, {4096, "auto", 3968},
+		{3222, "balanced", 3122}, {4096, "balanced", 3968}, {8192, "balanced", 8064},
+	} {
+		if soft, _ := memBudgetForMode(tc.limit, tc.mode); soft != tc.soft {
+			t.Fatalf("memBudgetForMode(%d,%q) soft = %d, want %d", tc.limit, tc.mode, soft, tc.soft)
+		}
+	}
+}
+
+// ===== aggregate caps stage 1 (seat5, 2026-12-24) =====
+
+func TestHY2AggCapsTiers(t *testing.T) {
+	t.Setenv("HY2_AGG_STREAMS", "")
+	for _, tc := range []struct{ limit, streams, perSource, sessions int }{
+		{96, 128, 128, 128}, {128, 128, 128, 128}, {160, 128, 128, 128},
+		{161, 512, 0, 512}, {256, 512, 0, 512}, {512, 1024, 0, 1024},
+		{1024, 2048, 0, 2048}, {2048, 4096, 0, 4096}, {3222, 8192, 0, 8192},
+		{8192, 8192, 0, 8192},
+	} {
+		s, p, sess := hy2AggCaps(tc.limit)
+		if s != tc.streams || p != tc.perSource || sess != tc.sessions {
+			t.Fatalf("hy2AggCaps(%d) = %d/%d/%d, want %d/%d/%d",
+				tc.limit, s, p, sess, tc.streams, tc.perSource, tc.sessions)
+		}
+	}
+	// Env escape: 0 = unlimited, >0 overrides streams+sessions.
+	t.Setenv("HY2_AGG_STREAMS", "0")
+	if s, _, sess := hy2AggCaps(128); s != 0 || sess != 0 {
+		t.Fatalf("HY2_AGG_STREAMS=0 must be unlimited, got %d/%d", s, sess)
+	}
+	t.Setenv("HY2_AGG_STREAMS", "7")
+	if s, p, sess := hy2AggCaps(128); s != 7 || sess != 7 || p != 7 {
+		t.Fatalf("HY2_AGG_STREAMS=7 = %d/%d/%d, want 7/7/7", s, p, sess)
+	}
+	t.Setenv("HY2_AGG_STREAMS", "junk")
+	if s, _, _ := hy2AggCaps(128); s != 128 {
+		t.Fatalf("junk env must fall back to tier value, got %d", s)
+	}
+}
+
+func TestAggBudgetRefusalAndRelease(t *testing.T) {
+	b := newAggBudget()
+	b.setLimits(3, 2, 1)
+	if !b.acquireStream("peer:a") || !b.acquireStream("peer:a") {
+		t.Fatal("first streams must pass")
+	}
+	if b.acquireStream("peer:a") {
+		t.Fatal("per-source cap 2 must refuse third stream from same source")
+	}
+	if !b.acquireStream("peer:b") {
+		t.Fatal("other source must still pass under aggregate cap")
+	}
+	if b.acquireStream("peer:c") {
+		t.Fatal("aggregate cap 3 must refuse")
+	}
+	b.releaseStream("peer:a")
+	if !b.acquireStream("peer:c") {
+		t.Fatal("released slot must be reusable")
+	}
+	// Over-release must not go negative or mint slots.
+	for i := 0; i < 10; i++ {
+		b.releaseStream("peer:zz")
+	}
+	if s, _, _, _ := b.snapshot(); s != 0 {
+		t.Fatalf("streams after over-release = %d, want 0 (clamped)", s)
+	}
+	if !b.acquireSession() || b.acquireSession() {
+		t.Fatal("session cap 1 must admit one, refuse second")
+	}
+	b.releaseSession()
+	if !b.acquireSession() {
+		t.Fatal("released session slot must be reusable")
+	}
+	// Unlimited (0) never refuses.
+	b.setLimits(0, 0, 0)
+	for i := 0; i < 100; i++ {
+		if !b.acquireStream("peer:a") || !b.acquireSession() {
+			t.Fatal("unlimited budget refused")
+		}
+	}
+}
+
+type aggFakeRouter struct {
+	adapter.Router
+	routed atomic.Int64
+}
+
+func (r *aggFakeRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose func(error)) {
+	r.routed.Add(1)
+	_ = conn.Close()
+	if onClose != nil {
+		onClose(nil)
+	}
+}
+
+// Over-cap HY2 stream: refused at the handler (closed, never
+// routed), admitted stream routed and its slot released on
+// close. This is the differential vs upstream (which routes
+// every authenticated stream; per-connection cap queues).
+func TestHY2InboundAggGate(t *testing.T) {
+	oldS, oldP, oldSess := hy2Agg.streamLimit, hy2Agg.perSourceLim, hy2Agg.sessionLimit
+	defer hy2Agg.setLimits(oldS, oldP, oldSess)
+	hy2Agg.setLimits(1, 0, 1)
+	router := &aggFakeRouter{}
+	in := &hy2Inbound{router: router}
+	// Refusal returns before metadata()/listener access, so a
+	// listener-less inbound is a valid unit shape here.
+	src := M.ParseSocksaddr("203.0.113.9:40000")
+	dst := M.ParseSocksaddr("198.51.100.1:443")
+	// Hold the only slot directly; handler must refuse.
+	if !hy2Agg.acquireStream("peer:203.0.113.9") {
+		t.Fatal("setup acquire failed")
+	}
+	defer hy2Agg.releaseStream("peer:203.0.113.9")
+	c1, c2 := net.Pipe()
+	closed := make(chan struct{})
+	go func() { _, _ = c2.Read(make([]byte, 1)); close(closed) }()
+	in.NewConnectionEx(context.Background(), c1, src, dst, nil)
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("over-cap stream was not closed")
+	}
+	if router.routed.Load() != 0 {
+		t.Fatal("over-cap stream reached router")
+	}
+	if _, _, refused, _ := hy2Agg.snapshot(); refused == 0 {
+		t.Fatal("refusal not counted")
+	}
+}
+
+func TestTCPSndCapProbeAndTiers(t *testing.T) {
+	t.Setenv("TCP_SND_CAP_KIB", "")
+	if got := tcpSndCapBytes(128); got != 256<<10 {
+		t.Fatalf("128 tier cap = %d, want %d", got, 256<<10)
+	}
+	if got := tcpSndCapBytes(160); got != 256<<10 {
+		t.Fatalf("160 cap = %d, want survival value", got)
+	}
+	if got := tcpSndCapBytes(161); got != 0 {
+		t.Fatalf("161 must be off survival cap, got %d", got)
+	}
+	if got := tcpSndCapBytes(3222); got != 0 {
+		t.Fatalf("big tier must not cap, got %d", got)
+	}
+	t.Setenv("TCP_SND_CAP_KIB", "0")
+	if got := tcpSndCapBytes(128); got != 0 {
+		t.Fatalf("env 0 must disable cap, got %d", got)
+	}
+	t.Setenv("TCP_SND_CAP_KIB", "128")
+	if got := tcpSndCapBytes(128); got != 128<<10 {
+		t.Fatalf("env override = %d, want %d", got, 128<<10)
+	}
+	// Probe: a huge set is clamped by wmem_max on any sane
+	// host, readback << 2*set, probe must say no. A small set
+	// must say yes where wmem_max allows (skip assert if the
+	// host ceiling is below 512KiB readback).
+	if tcpSndCapProbe(1 << 30) {
+		t.Fatal("probe accepted a clamped 1GiB set")
+	}
+	if tcpSndCapProbe(0) || tcpSndCapProbe(-1) {
+		t.Fatal("probe accepted non-positive set")
+	}
+	// Refresh wiring: survival tier + env off => cap inactive.
+	t.Setenv("TCP_SND_CAP_KIB", "0")
+	refreshAggCaps(128)
+	if activeTCPSndCap() != 0 {
+		t.Fatal("cap active despite env off")
+	}
+	refreshAggCaps(3222)
+	if activeTCPSndCap() != 0 {
+		t.Fatal("cap active on big tier")
+	}
+	refreshAggCaps(128)
+}
+
+// 1978 HY2 default BBR flip (seat6/seat7 evidence): unfilled
+// or cleared both sides = 0/0 + ignore_client_bandwidth
+// (double BBR, declarations ignored); any explicit side
+// keeps Brutal; single-side 0 is not single-side BBR for
+// declaring clients, so the inbound keeps the filled side
+// and no ignore flag. RED LINE invariant across every
+// combination: ignore never ships with an mbps field
+// (upstream refuses auth behind the masquerade otherwise).
+func TestHY2DefaultBBR1978(t *testing.T) {
+	inbound := func(e *engine) map[string]any {
+		var cfg struct {
+			Inbounds []map[string]any `json:"inbounds"`
+		}
+		if err := json.Unmarshal(e.buildBoxConfig(), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		for _, in := range cfg.Inbounds {
+			if in["tag"] == "hy2" {
+				return in
+			}
+		}
+		t.Fatal("no hy2 inbound")
+		return nil
+	}
+	for _, tc := range []struct {
+		name        string
+		up, down    string
+		upCleared   bool
+		downCleared bool
+		wantIgnore  bool
+		wantUp      float64 // inbound up_mbps (client down), -1 absent
+		wantDown    float64 // inbound down_mbps (client up), -1 absent
+	}{
+		{"unfilled", "", "", false, false, true, -1, -1},
+		{"cleared both", "", "", true, true, true, -1, -1},
+		{"explicit double 0", "0", "0", false, false, true, -1, -1},
+		{"explicit pair", "50", "100", false, false, false, 100, 50},
+		{"single up", "50", "", false, false, false, -1, 50},
+		{"single down", "", "100", false, false, false, 100, -1},
+		{"single up zero", "0", "100", false, false, false, 100, -1},
+		{"single down zero", "50", "0", false, false, false, -1, 50},
+	} {
+		e := testEngine()
+		e.saved.HY2Up, e.saved.HY2Down = tc.up, tc.down
+		e.saved.HY2UpCleared, e.saved.HY2DownCleared = tc.upCleared, tc.downCleared
+		in := inbound(e)
+		_, hasUp := in["up_mbps"]
+		_, hasDown := in["down_mbps"]
+		if in["ignore_client_bandwidth"] == true && (hasUp || hasDown) {
+			t.Fatalf("%s: RED LINE ignore with mbps field: %v", tc.name, in)
+		}
+		if got := in["ignore_client_bandwidth"] == true; got != tc.wantIgnore {
+			t.Fatalf("%s: ignore=%v want %v (%v)", tc.name, got, tc.wantIgnore, in)
+		}
+		if tc.wantUp < 0 && hasUp || tc.wantUp >= 0 && in["up_mbps"] != tc.wantUp {
+			t.Fatalf("%s: up_mbps=%v want %v", tc.name, in["up_mbps"], tc.wantUp)
+		}
+		if tc.wantDown < 0 && hasDown || tc.wantDown >= 0 && in["down_mbps"] != tc.wantDown {
+			t.Fatalf("%s: down_mbps=%v want %v", tc.name, in["down_mbps"], tc.wantDown)
+		}
+	}
+	// Cleared tombstone beats launcher/env resurrection.
+	t.Setenv("HY2_UP_MBPS", "50")
+	t.Setenv("HY2_DOWN_MBPS", "100")
+	e := testEngine()
+	e.saved.HY2UpCleared, e.saved.HY2DownCleared = true, true
+	if eff := e.effective(); eff.HY2ClientUp != 0 || eff.HY2ClientDown != 0 {
+		t.Fatalf("cleared must resolve 0/0, got %d/%d", eff.HY2ClientUp, eff.HY2ClientDown)
 	}
 }
