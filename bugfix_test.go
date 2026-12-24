@@ -4686,18 +4686,18 @@ func TestAudit1976MasqueradeHeadersLive(t *testing.T) {
 
 func TestAudit1976MemNoteWithHighNotSwallowed(t *testing.T) {
 	base := "内存上限未从系统读到，已按面板上报的 3222 MB 做预算。"
-	got := memNoteWithHigh(base, 3222, 100, true)
+	got := memNoteWithHigh(base, 3222, 100)
 	if !strings.Contains(got, base) || !strings.Contains(got, "memory.high 只有 100") {
 		t.Fatalf("high warning swallowed by base note: %q", got)
 	}
-	if got := memNoteWithHigh("", 3222, 100, false); !strings.Contains(got, "memory.high 只有 100") {
+	if got := memNoteWithHigh("", 3222, 100); !strings.Contains(got, "memory.high 只有 100") {
 		t.Fatalf("high warning missing alone: %q", got)
 	}
 	// No warning when the throttle line is absent or sane.
-	if got := memNoteWithHigh(base, 3222, 0, false); got != base {
+	if got := memNoteWithHigh(base, 3222, 0); got != base {
 		t.Fatalf("note changed with no high: %q", got)
 	}
-	if got := memNoteWithHigh(base, 3222, 3000, false); got != base {
+	if got := memNoteWithHigh(base, 3222, 3000); got != base {
 		t.Fatalf("note changed with sane high: %q", got)
 	}
 }
@@ -4830,7 +4830,7 @@ func TestAudit1977Knobs(t *testing.T) {
 	}{{"auto", 128, 2, 5}, {"auto", 129, 16, 0}, {"eco", 128, 2, 5},
 		{"auto", 256, 16, 0}, {"auto", 3222, 16, 0},
 		{"eco", 3222, 16, 0}, {"full", 256, 16, 0}} {
-		gs, gc := hy2WindowMB(tc.mode, tc.limit)
+		gs, gc := hy2WindowMB(tc.limit)
 		if gs != tc.wantS || gc != tc.wantC {
 			t.Fatalf("hy2WindowMB(%q,%d) = %d/%d, want %d/%d",
 				tc.mode, tc.limit, gs, gc, tc.wantS, tc.wantC)
@@ -5036,7 +5036,7 @@ func TestDelimit1982(t *testing.T) {
 			if got := hy2StreamCap(mode, ml); got != 0 {
 				t.Fatalf("hy2StreamCap(%q,%d) = %d, want 0", mode, ml, got)
 			}
-			if s, c := hy2WindowMB(mode, ml); s != 16 || c != 0 {
+			if s, c := hy2WindowMB(ml); s != 16 || c != 0 {
 				t.Fatalf("hy2WindowMB(%q,%d) = %d/%d, want 16/0", mode, ml, s, c)
 			}
 			soft, gc := memBudgetForMode(ml, mode)

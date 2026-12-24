@@ -539,7 +539,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121983
+_BUILD_VERSION = 2026121984
 
 
 def _parse_version(value):
@@ -553,7 +553,7 @@ def _parse_version(value):
         return value if 0 < value <= 999999999999 else None
     if isinstance(value, str):
         text = value.strip()
-        if text.isdigit() and len(text) <= 12:
+        if text.isascii() and text.isdigit() and len(text) <= 12:
             return int(text)
     return None
 

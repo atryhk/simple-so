@@ -1705,13 +1705,7 @@ func survivalTier(limitMB int) bool { return limitMB <= survivalMaxMB }
 // surprise with a per-IP cap; MAX_CONN_PER_IP is the
 // explicit knob there. Survival full mode doubles it.
 func perIPCeil(limitMB int, mode string) int {
-	ceil := 256
-	switch {
-	case limitMB >= 2048:
-		ceil = 1024
-	case limitMB >= 1024:
-		ceil = 512
-	}
+	ceil := 256 // 1984: >=1024 branches dead (survival-only caller)
 	if survivalTier(limitMB) && normalizePerfMode(mode) == "full" {
 		ceil *= 2
 	}
@@ -1834,7 +1828,7 @@ func hy2StreamCap(mode string, limitMB int) int {
 // (verified field by field 2026-12-24); a hard aggregate
 // connection cap needs a custom inbound, staged as a
 // separate decision, not smuggled into this batch.
-func hy2WindowMB(mode string, limitMB int) (streamMB, connMB int) {
+func hy2WindowMB(limitMB int) (streamMB, connMB int) {
 	if survivalTier(limitMB) {
 		return 2, 5
 	}
@@ -2437,16 +2431,13 @@ type memBudgetInfo struct {
 // meminfo / fallback budget): a throttle line far below the
 // cap is exactly the case where RSS looks pinned, and hiding
 // it behind the budget-source note misdiagnoses the panel.
-func memNoteWithHigh(note string, limitMB, highMB int, intermediate bool) string {
+func memNoteWithHigh(note string, limitMB, highMB int) string {
 	if highMB <= 0 || highMB >= limitMB/2 {
 		return note
 	}
 	warn := "系统节流线 memory.high 只有 " + strconv.Itoa(highMB) +
 		" MB，远低于上限 " + strconv.Itoa(limitMB) +
 		" MB：内存涨过节流线会被内核强力回收，RSS 会钉在节流线附近、CPU 烧在回收上，看着像被压住；这是面板/宿主设置，不是本进程的预算。"
-	if intermediate {
-		warn += "预算已按中间组（上限一半）收，免得堆目标远超节流线被内核回收烧 CPU。"
-	}
 	if note == "" {
 		return warn
 	}
@@ -2496,7 +2487,7 @@ func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 		mode = "auto"
 	}
 	highMB := cgroupHighMB()
-	note = memNoteWithHigh(note, limit, highMB, false)
+	note = memNoteWithHigh(note, limit, highMB)
 	softMB, gcPercent := memBudgetForMode(limit, mode)
 	debug.SetMemoryLimit(int64(softMB) << 20)
 	debug.SetGCPercent(gcPercent)
@@ -7398,7 +7389,10 @@ func captureScreenshot(cdp *cdpClient) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return nil, err2
+	if err2 != nil {
+		return nil, err2
+	}
+	return nil, errors.New("screenshot: empty frame")
 }
 
 // browserOnEvent handles screencast frames + navigations.
@@ -8366,8 +8360,10 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 	case "click":
 		x, y := body.X*browserW, body.Y*browserH
 		for _, t := range []string{"mousePressed", "mouseReleased"} {
-			_, err = cdp.call("Input.dispatchMouseEvent", map[string]any{
-				"type": t, "x": x, "y": y, "button": "left", "clickCount": 1})
+			if _, e2 := cdp.call("Input.dispatchMouseEvent", map[string]any{
+				"type": t, "x": x, "y": y, "button": "left", "clickCount": 1}); e2 != nil && err == nil {
+				err = e2
+			}
 		}
 	case "scroll":
 		// mouseWheel alone did nothing on king's real page;
@@ -8397,8 +8393,10 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 			break
 		}
 		for _, t := range []string{"keyDown", "keyUp"} {
-			_, err = cdp.call("Input.dispatchKeyEvent", map[string]any{
-				"type": t, "key": k[0], "code": k[1]})
+			if _, e2 := cdp.call("Input.dispatchKeyEvent", map[string]any{
+				"type": t, "key": k[0], "code": k[1]}); e2 != nil && err == nil {
+				err = e2
+			}
 		}
 	case "copy":
 		v, e2 := cdp.eval("String(window.getSelection()||'')")
@@ -9283,7 +9281,8 @@ func settingsCoreChanged(old, next settings) bool {
 	return old.ArgoPort != next.ArgoPort || boolStr(old.EarlyData) != boolStr(next.EarlyData) ||
 		old.HY2Up != next.HY2Up || old.HY2Down != next.HY2Down || old.HY2Obfs != next.HY2Obfs ||
 		old.HY2ObfsCleared != next.HY2ObfsCleared ||
-		old.SNI != next.SNI || old.DNS != next.DNS || old.PerfMode != next.PerfMode
+		old.SNI != next.SNI || old.DNS != next.DNS || old.PerfMode != next.PerfMode ||
+		old.MemLimitMB != next.MemLimitMB // 1984: HY2 window/stream/BBR baked at core build
 }
 
 func (e *engine) applySettings(old, next settings, seq int64) {

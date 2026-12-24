@@ -554,7 +554,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121983
+_BUILD_VERSION = 2026121984
 
 
 def _parse_version(value):
@@ -568,7 +568,7 @@ def _parse_version(value):
         return value if 0 < value <= 999999999999 else None
     if isinstance(value, str):
         text = value.strip()
-        if text.isdigit() and len(text) <= 12:
+        if text.isascii() and text.isdigit() and len(text) <= 12:
             return int(text)
     return None
 
@@ -865,7 +865,7 @@ def _clamp_timeout(raw):
     # (and the download deadline derived from it) for hours.
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 6.0
     if value != value or value in (float("inf"), float("-inf")):
         return 6.0
@@ -1659,7 +1659,7 @@ class Handler(BaseHTTPRequestHandler):
             data = self._read_json()
             room = data.get("room") if data else None
             caps = dict(ROOMS)
-            if room not in caps:
+            if not isinstance(room, str) or room not in caps:
                 self._json(400, {"error": "no such room"})
                 return
             sid, extra = self._touch()
