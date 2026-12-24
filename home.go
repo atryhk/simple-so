@@ -1279,6 +1279,24 @@ func (e *engine) serveScore(w http.ResponseWriter, r *http.Request) {
 	}
 	// Pointer fields distinguish missing/null (nil) from a
 	// present zero; type errors fail the decode.
+	// Exact lowercase keys only: encoding/json matches field
+	// names case-insensitively, so {"Name":..,"SCORE":..}
+	// would otherwise be accepted as a second spelling of
+	// the same request (1981 low note). Unknown keys reject
+	// too; the page sends exactly name+score.
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(raw, &keys) != nil || len(keys) != 2 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
+		return
+	}
+	if _, ok := keys["name"]; !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
+		return
+	}
+	if _, ok := keys["score"]; !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
+		return
+	}
 	var body struct {
 		Name  *string  `json:"name"`
 		Score *float64 `json:"score"`

@@ -87,7 +87,7 @@ func hy2InboundCfg(t *testing.T, e *engine) map[string]any {
 	var cfg struct {
 		Inbounds []map[string]any `json:"inbounds"`
 	}
-	mustOK(json.Unmarshal(e.buildBoxConfig(), &cfg))
+	mustJSON(e.buildBoxConfig(), &cfg)
 	for _, in := range cfg.Inbounds {
 		if in["tag"] == "hy2" {
 			return in
@@ -248,7 +248,7 @@ func TestStateFieldValidation(t *testing.T) {
 	}
 	var st state
 	raw := []byte(`{"uuid":"123e4567-e89b-12d3-a456-426614174000","ws_paths":["/a","/b","/c"],"egress_at":123}`)
-	mustOK(json.Unmarshal(raw, &st))
+	mustJSON(raw, &st)
 	if st.WSPaths != [3]string{"/a", "/b", "/c"} || st.EgressAt != 123 {
 		t.Fatalf("long-key state misread: %+v", st)
 	}
@@ -2036,7 +2036,7 @@ func TestBoxConfigInboundsOpenNoTCPListener(t *testing.T) {
 	var cfg struct {
 		Inbounds []map[string]any `json:"inbounds"`
 	}
-	mustOK(json.Unmarshal(e.buildBoxConfig(), &cfg))
+	mustJSON(e.buildBoxConfig(), &cfg)
 	seen := map[string]bool{}
 	for _, in := range cfg.Inbounds {
 		tag, _ := in["tag"].(string)
@@ -2819,12 +2819,12 @@ func TestStateMACGenCoveredAndStripRejected(t *testing.T) {
 	raw, _ := os.ReadFile(path)
 	plain := must(decodeBlob(raw))
 	var m map[string]string
-	mustOK(json.Unmarshal(plain, &m))
+	mustJSON(plain, &m)
 	// Raise Gen, keep MAC: must not verify (Gen is covered).
 	m["p"] = "999999"
 	forged, _ := json.Marshal(m)
 	var cand state
-	mustOK(json.Unmarshal(forged, &cand))
+	mustJSON(forged, &cand)
 	if ok, legacy := stateMACOK(&cand); ok || legacy {
 		t.Fatal("raised-Gen state verified under old MAC")
 	}
@@ -2832,7 +2832,7 @@ func TestStateMACGenCoveredAndStripRejected(t *testing.T) {
 	// loadState keeps the real identity from .prev.
 	delete(m, "q")
 	forged, _ = json.Marshal(m)
-	mustOK(json.Unmarshal(forged, &cand))
+	mustJSON(forged, &cand)
 	if ok, legacy := stateMACOK(&cand); ok || legacy {
 		t.Fatal("stripped-MAC state treated as legacy/valid")
 	}
@@ -4051,7 +4051,7 @@ func TestBoxConfigMasqueradeAndRealityWindow(t *testing.T) {
 	var cfg struct {
 		Inbounds []map[string]any `json:"inbounds"`
 	}
-	mustOK(json.Unmarshal(raw, &cfg))
+	mustJSON(raw, &cfg)
 	var hy2, reality map[string]any
 	for _, in := range cfg.Inbounds {
 		switch in["tag"] {
@@ -4670,7 +4670,7 @@ func TestAudit1976MasqueradeHeadersLive(t *testing.T) {
 	var cfg struct {
 		Inbounds []map[string]any `json:"inbounds"`
 	}
-	mustOK(json.Unmarshal(raw, &cfg))
+	mustJSON(raw, &cfg)
 	for _, in := range cfg.Inbounds {
 		if in["tag"] != "hy2" {
 			continue

@@ -5840,18 +5840,18 @@ func unzipBrowser(zipPath, dest string) error {
 		// host OS reinterpret the same archive differently.
 		name := f.Name
 		if strings.ContainsRune(name, '\\') || strings.ContainsRune(name, '\x00') || strings.Contains(name, ":") {
-			return fmt.Errorf("压缩包路径不合规: %s", f.Name)
+			return errors.New("压缩包路径不合规，已拒绝")
 		}
 		if strings.HasPrefix(name, "/") {
-			return fmt.Errorf("压缩包路径不合规: %s", f.Name)
+			return errors.New("压缩包路径不合规，已拒绝")
 		}
 		for _, part := range strings.Split(name, "/") {
 			if part == ".." || strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
-				return fmt.Errorf("压缩包路径不合规: %s", f.Name)
+				return errors.New("压缩包路径不合规，已拒绝")
 			}
 			for _, r := range part {
 				if r < 0x20 || r == 0x7f || strings.ContainsRune(`<>|?*"`, r) {
-					return fmt.Errorf("压缩包路径不合规: %s", f.Name)
+					return errors.New("压缩包路径不合规，已拒绝")
 				}
 			}
 		}
@@ -5860,10 +5860,10 @@ func unzipBrowser(zipPath, dest string) error {
 			continue
 		}
 		if clean == ".." || strings.HasPrefix(clean, "../") || filepath.IsAbs(filepath.FromSlash(clean)) || filepath.VolumeName(filepath.FromSlash(clean)) != "" {
-			return fmt.Errorf("压缩包路径不合规: %s", f.Name)
+			return errors.New("压缩包路径不合规，已拒绝")
 		}
 		if _, duplicate := seen[clean]; duplicate {
-			return fmt.Errorf("压缩包存在重复路径: %s", clean)
+			return errors.New("压缩包存在重复路径，已拒绝")
 		}
 		seen[clean] = struct{}{}
 		target := filepath.Join(dest, filepath.FromSlash(clean))
@@ -5878,7 +5878,7 @@ func unzipBrowser(zipPath, dest string) error {
 		// other special entries as ordinary files: their semantics
 		// differ across platforms and can hide unexpected payloads.
 		if !f.Mode().IsRegular() {
-			return fmt.Errorf("压缩包包含不支持的特殊文件: %s", clean)
+			return errors.New("压缩包包含不支持的特殊文件，已拒绝")
 		}
 		// Check the uint64 archive field before converting it to
 		// int64: a wrapped size used to make the total-size guard

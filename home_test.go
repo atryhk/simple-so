@@ -33,7 +33,7 @@ func statusOf(t *testing.T, h http.Handler, cookie *http.Cookie) map[string]any 
 		t.Fatalf("status -> %d", rec.Code)
 	}
 	var m map[string]any
-	mustOK(json.Unmarshal(rec.Body.Bytes(), &m))
+	mustJSON(rec.Body.Bytes(), &m)
 	return m
 }
 
@@ -183,7 +183,7 @@ func TestGameLeaderboard(t *testing.T) {
 		!strings.Contains(rec.Body.String(), `"score":1000000`) {
 		t.Fatalf("clamp high -> %d %s", rec.Code, rec.Body)
 	}
-	for _, bad := range []string{`null`, `{"name":null,"score":1}`, `{"name":"x"}`, `not json`, `[1,2]`} {
+	for _, bad := range []string{`null`, `{"name":null,"score":1}`, `{"name":"x"}`, `{"Name":"x","Score":1}`, `{"name":"x","SCORE":1}`, `{"name":"x","score":1,"extra":2}`, `not json`, `[1,2]`} {
 		if rec := post(bad, "198.51.100.5:1"); rec.Code != 400 {
 			t.Fatalf("bad score body %q -> %d, want 400", bad, rec.Code)
 		}

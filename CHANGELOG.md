@@ -2,6 +2,12 @@
 
 每版发版时在本文件顶部追加一条（与版本提交同批）。条目只写用户能感知或生存相关的变化，细节看提交记录。
 
+## 2026121981（2026-12-24）
+
+- 低备注四件收尾（1980 评审备注）：游戏分数接口只认小写 name/score 两键，大写变体与多余键拒绝（此前 JSON 大小写不敏感会接受第二种拼写）；浏览器包解压错误文案不再回显压缩包内路径；陈旧注释对齐现行形态；测试 must 失败带调用点文件行号。
+- 测试样板余量收尾：JSON 解码样板收敛为 mustJSON，新增三处回归（分数键大小写、解压文案、must 调用点）。
+- 启动器逻辑未改（仅版本号），重启拉新版即可，不用覆盖启动文件。
+
 ## 2026121980（2026-12-24）
 
 - 代码精简（功能/性能/隐蔽三门实测不减弱）：启动器改为单正本加 CI 生成，删 7 件逐字复制件（旧 raw 直链 launcher/index.js、launcher/python/normal/app.py、launcher/node/normal/{app.js,index.js,package.json}、launcher/node/retire/{index.js,package.json} 失效，改拿正本：Python 用 launcher/app.py、Node 用 launcher/app.js 改名 index.js 并配 launcher/package.json，退休版拿 python/retire/app.py 或 node/retire/app.js 改名配平铺 package.json）；核心死代码与重复合并、测试样板收敛，净减约 5800 行。本地压测吞吐不劣于 1979、内存峰同档，garble 出货形态协议词计数不变、strings 不增。

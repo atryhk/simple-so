@@ -547,7 +547,7 @@ func TestArgoLinksPreferredPort(t *testing.T) {
 	}
 	raw := must(base64.StdEncoding.DecodeString(strings.TrimPrefix(links[0], "vmess://")))
 	var vm map[string]any
-	mustOK(json.Unmarshal(raw, &vm))
+	mustJSON(raw, &vm)
 	if vm["add"] != "2606:4700::6810:1" || vm["port"] != "8443" ||
 		vm["host"] != "tun.example.com" || vm["sni"] != "tun.example.com" {
 		t.Errorf("vmess front = %v", vm)
@@ -976,8 +976,12 @@ func TestUnzipBrowserRejectsUnsafeAndDuplicatePaths(t *testing.T) {
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			dest := t.TempDir()
-			if err := unzipBrowser(makeZip(t, tc.names...), dest); err == nil {
+			err := unzipBrowser(makeZip(t, tc.names...), dest)
+			if err == nil {
 				t.Fatal("unsafe archive accepted")
+			}
+			if strings.Contains(err.Error(), tc.names[0]) {
+				t.Fatalf("unzip error echoes archive path: %v", err)
 			}
 		})
 	}
@@ -1604,7 +1608,7 @@ func TestConsoleFileListCapsAndSortsLargeDirectory(t *testing.T) {
 		} `json:"items"`
 		Truncated bool `json:"truncated"`
 	}
-	mustOK(json.Unmarshal(raw, &decoded))
+	mustJSON(raw, &decoded)
 	if len(decoded.Items) != 500 || !decoded.Truncated {
 		t.Fatalf("directory page items=%d truncated=%v, want 500/true", len(decoded.Items), decoded.Truncated)
 	}

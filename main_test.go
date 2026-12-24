@@ -36,18 +36,35 @@ const (
 	testHost  = "alpha-beta-gamma.trycloudflare.com"
 )
 
-// must/mustOK/must2 collapse the err-check boilerplate: a
-// non-nil err panics (failing the test binary, stack naming
-// the call line) instead of t.Fatal.
+// must/mustOK/must2 collapse the err-check boilerplate. A
+// non-nil err panics with the first non-helper call site
+// (file:line) wrapped around it, so the failure names the
+// exact test line like t.Fatal would, without threading
+// *testing.T through every call site (1981 low note).
 func must[T any](v T, err error) T { mustOK(err); return v }
 
 func must2[T, U any](a T, b U, err error) (T, U) { mustOK(err); return a, b }
 
 func mustOK(err error) {
-	if err != nil {
-		panic(err)
+	if err == nil {
+		return
 	}
+	for skip := 1; ; skip++ {
+		pc, file, line, ok := runtime.Caller(skip)
+		if !ok {
+			break
+		}
+		name := runtime.FuncForPC(pc).Name()
+		if strings.HasSuffix(name, ".mustOK") || strings.Contains(name, ".must[") || strings.Contains(name, ".must2[") {
+			continue
+		}
+		panic(fmt.Errorf("%s:%d: %w", filepath.Base(file), line, err))
+	}
+	panic(err)
 }
+
+// mustJSON collapses mustOK(json.Unmarshal(...)) call sites.
+func mustJSON(raw []byte, v any) { mustOK(json.Unmarshal(raw, v)) }
 
 // mkReq builds one request (body passed through as-is: nil
 // stays nil, an empty reader stays non-nil) and applies mods.
@@ -371,7 +388,7 @@ func TestTunnelNodeFields(t *testing.T) {
 	decode := func(link string) map[string]any {
 		raw := must(base64.StdEncoding.DecodeString(strings.TrimPrefix(link, "vmess://")))
 		var m map[string]any
-		mustOK(json.Unmarshal(raw, &m))
+		mustJSON(raw, &m)
 		return m
 	}
 	links := e.nodes()
@@ -886,7 +903,7 @@ func TestHealthzOKSemantics(t *testing.T) {
 		t.Fatalf("healthz -> %d", rec.Code)
 	}
 	var hz map[string]any
-	mustOK(json.Unmarshal(rec.Body.Bytes(), &hz))
+	mustJSON(rec.Body.Bytes(), &hz)
 	if len(hz) != 2 || hz["ok"] != true {
 		t.Fatalf("healthz must be {ok:true, uptime_s:N}: %s", rec.Body)
 	}
@@ -904,7 +921,7 @@ func TestJoinResponseHasNoCounted(t *testing.T) {
 		t.Fatalf("join -> %d %s", rec.Code, rec.Body)
 	}
 	var payload map[string]any
-	mustOK(json.Unmarshal(rec.Body.Bytes(), &payload))
+	mustJSON(rec.Body.Bytes(), &payload)
 	if _, leaked := payload["counted"]; leaked {
 		t.Fatalf("join response leaks counted: %s", rec.Body)
 	}
@@ -1733,7 +1750,7 @@ func TestRound5BLegacyCookieGating(t *testing.T) {
 		t.Fatalf("status did not migrate live legacy cookie: %+v", c)
 	}
 	var st map[string]any
-	mustOK(json.Unmarshal(rec.Body.Bytes(), &st))
+	mustJSON(rec.Body.Bytes(), &st)
 	rooms := st["rooms"].([]any)
 	if rooms[1].(map[string]any)["players"] != float64(1) {
 		t.Fatalf("migrated pilot lost seat: %v", rooms[1])
@@ -3080,4 +3097,14 @@ func TestConsoleCopyFallback(t *testing.T) {
 			t.Fatalf("console page missing copy fallback marker %q", want)
 		}
 	}
+}
+
+func TestMustPanicNamesCallSite1981(t *testing.T) {
+	defer func() {
+		rec := recover()
+		if rec == nil || !strings.Contains(fmt.Sprint(rec), "main_test.go:") {
+			t.Fatalf("must panic = %v, want call-site file:line", rec)
+		}
+	}()
+	mustOK(fmt.Errorf("boom"))
 }
