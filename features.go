@@ -1698,17 +1698,12 @@ const survivalMaxMB = 128
 
 func survivalTier(limitMB int) bool { return limitMB <= survivalMaxMB }
 
-// perIPCeil is the per-source connection ceiling before
-// the governor's half-of-total cap and any MAX_CONN_PER_IP
-// override. Since 1979 (delimit) it only binds where a
-// connection cap exists at all: the survival tier, eco
-// mode, or an owner-set max_conn -- above the survival
-// gate auto/balanced/full have no total or per-source cap
-// (a fixed 256 on a 3.2GB panel refused the 257th
-// connection from one NAT / household while the total
-// budget sat nearly empty). Keyed on the raw cap, not the
-// ceil tier (see the tier table note): 1G raw -> 512, 2G
-// raw -> 1024, full doubles.
+// perIPCeil is the automatic per-source connection
+// ceiling on the survival tier (before the governor's
+// half-of-total cap). 1983: above the gate it no longer
+// binds at all -- an owner-set max_conn alone must not
+// surprise with a per-IP cap; MAX_CONN_PER_IP is the
+// explicit knob there. Survival full mode doubles it.
 func perIPCeil(limitMB int, mode string) int {
 	ceil := 256
 	switch {
@@ -1818,7 +1813,8 @@ func hy2StreamCap(mode string, limitMB int) int {
 // connection-window bound; the 1975 both-doubled form
 // doubled it for <5% gain, reverted 1976). Gain vanishes
 // at RTT <=50ms or links <=~350Mbps where 8MiB does not
-// bind. Eco keeps upstream.
+// bind. Modes collapse above the gate (1982), so no
+// eco carve-out remains here.
 //
 // 128MB survival tier (limit <=128, aligned with
 // maxConn): stream 2MiB / connection 5MiB, the aggregate
@@ -1878,7 +1874,7 @@ func hy2WindowMB(mode string, limitMB int) (streamMB, connMB int) {
 // A cap that is non-protective where memory is scarce and
 // binding only where memory is ample is pure人为限制;
 // the bounds that remain above the gate are the
-// per-connection 2049 stream cap, the QUIC windows, fd,
+// QUIC windows, fd,
 // and soft-limit GC. UDP sessions follow streams above
 // the gate (both unlimited there).
 // HY2_AGG_STREAMS overrides streams+per-source+sessions
@@ -2338,48 +2334,21 @@ func readCPUMax(path string) float64 {
 // headroom only needs to cover non-heap memory (stacks,
 // code, loader, buffers).
 //
-//	auto (placeholder default): survival tier (<=160MB)
-//	  unchanged (128MB soft 120MB/GC100, 129-160MB the
-//	  pre-1979 headroom/GC300, <128MB GC50). Above the
-//	  gate 1979 delimit deletes the GC table: GCPercent
-//	  -1, the runtime paces GC from the soft limit alone
-//	  (the static table and the soft limit were two gates
-//	  fighting -- 512-tier GC200 steady RSS hit 91% of
-//	  soft, 2G-tier GC400 used only 49%). Soft headroom
-//	  cap/16 clamped [10,32]MB, i.e. 16MB at a 256MB cap
-//	  and 32MB from 512MB up (256->240, 512->480,
-//	  1G->992, 3222->3190); the 10MB floor only spans
-//	  161-255MB so soft stays monotonic across the
-//	  survival boundary (160->150, 161->151).
-//	eco 省电： the old frugal form, soft 3/4 cap, GC 50,
-//	  unchanged at every tier (self-selected).
-//	balanced 均衡： headroom cap/6 clamped [18,48]MB, GC 75
-//	  (100 from a 1G raw cap, 200 from 2G raw), unchanged;
-//	  soft never above auto (the clamp now binds only
-//	  below ~512MB, where balanced headroom is the
-//	  smaller; at 3222MB balanced soft is 3174MB under
-//	  auto's 3190MB).
-//	full 全速： survival tier unchanged (128MB soft 122MB/
-//	  GC150, 129-160MB pre-1979); above the gate GC -1
-//	  like auto, soft headroom cap/32 clamped [6,24]MB
-//	  with the 256-tier soft still capped at 240MB
-//	  (512->496, 1G->1000, 3222->3198: 16-24MB headroom
-//	  at 256MB+ caps).
+//	Above the survival gate (1982 delimit) every mode
+//	collapses to auto: GCPercent -1 paced by the soft
+//	limit alone, headroom cap/16 clamped [8,32]MB floored
+//	at 122MB for monotonicity across the gate. On the
+//	survival tier (<=128MB) the modes keep their forms:
+//	auto soft 120MB/GC100 (GC50 below 128MB), eco soft
+//	3/4 cap/GC50, balanced headroom cap/6 clamped
+//	[18,48]MB/GC75 clamped to auto, full soft cap-6/
+//	GC150.
 //
-// autoSoftMB is the auto-mode soft limit. It must be
-// monotonic in the cap: a bigger panel never gets a
-// smaller soft limit (asserted 16MB..16G in tests).
-// Survival tier (<=160MB) is the pre-1979 form exactly;
-// above the gate headroom is cap/16 clamped [10,32]MB --
-// 16MB at 256MB, 32MB from 512MB up, the 10MB floor only
-// spanning 161-255MB to keep soft monotonic across the
-// boundary. The old 2G+ 64-128MB reserve is deleted
-// (1979 delimit: soft headroom 16-32MB at 256MB+ caps;
-// non-heap memory does not scale with panel size, and
-// the reserve only shrank the heap ceiling GC paces
-// from). Balanced clamps to this value so the mode
-// ordering eco <= balanced <= auto <= full holds at
-// every panel cap >=128MB.
+// autoSoftMB is the auto-mode soft limit, monotonic in
+// the cap: below 128MB headroom cap/8 clamped [18,32]MB,
+// 128MB exactly 120MB, above the gate headroom cap/16
+// clamped [8,32]MB floored at 122MB (the 128MB full-mode
+// soft) so a bigger panel never gets a smaller limit.
 func autoSoftMB(limitMB int) int {
 	switch {
 	case limitMB < 128:
@@ -2426,17 +2395,11 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 	return softMB, gcPercent
 }
 
-// meminfoLimitMB parses /proc/meminfo content for a usable
-// memory cap. Panel-scale MemTotal (<=1024MB) counts as-is:
-// container view of the allocation or a genuinely small
-// host. Host-scale totals (several GB) may be a dedicated
-// VM (the allocation) or the shared machine behind a
-// panel; trusting them whole could budget gigabytes into
-// a small cgroup, but ignoring them squeezed GB servers
-// with no visible cgroup into the 128MB floor. Compromise:
-// cap the meminfo-derived budget at 1024MB and say so in
-// the console note; cgroup/SERVER_MEMORY/manual caps are
-// never capped and scale to the full GB tier.
+// meminfoLimitMB parses /proc/meminfo MemTotal as the
+// memory cap when no cgroup/manual/panel value exists.
+// 1982 delimit: no 1024MB ceiling -- a GB host budgets at
+// its real size; a shared host misread is covered by the
+// soft limit and the manual-cap escape in the console.
 func meminfoLimitMB(content string) int {
 	for _, line := range strings.Split(content, "\n") {
 		rest, ok := strings.CutPrefix(line, "MemTotal:")
@@ -2490,40 +2453,6 @@ func memNoteWithHigh(note string, limitMB, highMB int, intermediate bool) string
 	return note + " " + warn
 }
 
-// memBudgetWithHigh is memBudgetForMode plus the
-// memory.high intermediate group. When the kernel
-// throttle line sits far below the hard cap (high <
-// limit/2), budgeting to the cap lets the heap goal ride
-// far above high and the kernel reclaims under load;
-// budgeting to high itself was measured worse (2026-12-24
-// three-group A/B, max=1024/high=100, same load: by-max
-// 992MiB/GC150 vs by-high 92MiB/GC100 vs intermediate
-// 512MiB/GC150 -- by-high GC CPU 37.8%, throughput -66%,
-// RSS still 178MB >> high because live heap alone
-// exceeded the soft limit; intermediate matched by-max
-// throughput +0.03% with 2.5% lower RSS peak). So budget
-// on half the cap and cap GC at 150 (the cap now binds
-// only eco/balanced and a survival-half budget; auto/full
-// above the gate run GCPercent -1 paced by the halved
-// soft limit): heap goal stays bounded without
-// strangling GC. Raw caps below 256MB
-// are exempt -- the 128MB survival tier plus 161-255MB
-// panels close to the survival form, where halving an
-// already-small budget would strangle GC for a throttle
-// line the soft limit already sits near -- as is an
-// owner-set manual cap (manual means the owner already
-// stated the real allocation). Kernel
-// throttle events themselves are unverified locally (no
-// cgroup delegation in the test sandbox); this is the
-// GOMEMLIMIT-simulated result.
-func memBudgetWithHigh(limitMB, highMB int, mode string, manual bool) (softMB, gcPercent int) {
-	// 1982 delimit: the memory.high half-cap budget is
-	// deleted -- A/B showed it matched by-max throughput
-	// (+0.03%) for only 2.5% RSS peak saving, another
-	// judgement layer throttling big panels. The
-	// throttle warning (memNoteWithHigh) stays.
-	return memBudgetForMode(limitMB, mode)
-}
 
 // applyMemoryBudget sets the Go memory limit from the real
 // allocation, probing in order: owner-set manual cap
@@ -2568,7 +2497,7 @@ func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 	}
 	highMB := cgroupHighMB()
 	note = memNoteWithHigh(note, limit, highMB, false)
-	softMB, gcPercent := memBudgetWithHigh(limit, highMB, mode, source == "manual")
+	softMB, gcPercent := memBudgetForMode(limit, mode)
 	debug.SetMemoryLimit(int64(softMB) << 20)
 	debug.SetGCPercent(gcPercent)
 	recordConsoleDiag(fmt.Sprintf(

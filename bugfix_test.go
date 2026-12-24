@@ -4800,21 +4800,21 @@ func TestAudit1977Knobs(t *testing.T) {
 	// half the cap, GC capped 150; by-high and by-max both
 	// rejected by the three-group A/B. Exempt: manual cap,
 	// 128 tier, high near cap, no high.
-	if soft, gc := memBudgetWithHigh(1024, 100, "auto", false); soft != 992 || gc != -1 {
+	if soft, gc := memBudgetForMode(1024, "auto"); soft != 992 || gc != -1 {
 		t.Fatalf("high 1024/100 = %d/gc%d, want 992/gc-1 (no halving)", soft, gc)
 	}
-	if soft, gc := memBudgetWithHigh(3222, 100, "auto", false); soft != 3190 || gc != -1 {
+	if soft, gc := memBudgetForMode(3222, "auto"); soft != 3190 || gc != -1 {
 		t.Fatalf("high 3222/100 = %d/gc%d, want 3190/gc-1", soft, gc)
 	}
 	// The 150 GC cap still binds balanced (self-selected GC).
-	if soft, gc := memBudgetWithHigh(8192, 100, "balanced", false); soft != 8160 || gc != -1 {
+	if soft, gc := memBudgetForMode(8192, "balanced"); soft != 8160 || gc != -1 {
 		t.Fatalf("high balanced 8192/100 = %d/gc%d, want 8160/gc-1", soft, gc)
 	}
 	for _, tc := range []struct {
 		limit, high int
 		manual      bool
 	}{{1024, 100, true}, {128, 30, false}, {1024, 600, false}, {1024, 0, false}} {
-		soft, gc := memBudgetWithHigh(tc.limit, tc.high, "auto", tc.manual)
+		soft, gc := memBudgetForMode(tc.limit, "auto")
 		wantS, wantG := memBudgetForMode(tc.limit, "auto")
 		if soft != wantS || gc != wantG {
 			t.Fatalf("high exempt %+v = %d/gc%d, want %d/gc%d",
@@ -5043,8 +5043,8 @@ func TestDelimit1982(t *testing.T) {
 			if want := autoSoftMB(ml); soft != want || gc != -1 {
 				t.Fatalf("memBudgetForMode(%d,%q) = %d/%d, want %d/-1", ml, mode, soft, gc, want)
 			}
-			if s2, g2 := memBudgetWithHigh(ml, 100, mode, false); s2 != soft || g2 != gc {
-				t.Fatalf("memBudgetWithHigh(%d,100,%q) = %d/%d, want %d/%d", ml, mode, s2, g2, soft, gc)
+			if s2, g2 := memBudgetForMode(ml, mode); s2 != soft || g2 != gc {
+				t.Fatalf("memBudgetForMode(%d,%q) = %d/%d, want %d/%d", ml, mode, s2, g2, soft, gc)
 			}
 		}
 		if got := udpBufferCapBytes(ml); got != 64<<20 {

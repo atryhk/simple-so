@@ -56,6 +56,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -116,7 +117,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121982"
+var buildVersion = "2026121983"
 
 // ---------- state ----------
 
@@ -854,23 +855,17 @@ func raiseUDPBuffers(limitMB int) {
 	raiseSysctlFloor("/proc/sys/net/core/wmem_max", capBytes)
 }
 
-// tcpBufferFloorBytes tiers the TCP autotune ceiling floor
-// (tcp_rmem/tcp_wmem max) by memory budget. Per-socket TCP
-// buffers stay kernel-autotuned: a manual SO_RCVBUF/SNDBUF
-// would disable autotuning and, clamped by a stock
-// rmem_max on read-only-/proc panels, cap a stream far
-// below autotune. Raising only the sysctl ceiling lets
-// autotuning grow into high-BDP paths where the panel
-// allows the write, and changes nothing where it does
-// not. The survival form (<=160MB) keeps the stock
-// ceiling; its per-connection send cap is the aggregate
-// stage-one item (tcpSndCapBytes).
-// Values decided 2026-12-24: 256:4MiB 512:8MiB 1G+:16MiB
-// 3222+:32MiB, held in memTierTable's tcpMiB column with
-// two raw gates here: the survival form (<=160MB, so
-// 129-160MB panels included) raises nothing, and the
-// 32MiB step starts at raw 3222MB, so 2049-3221MB (4096
-// tier by ceil) stays at the 16MiB floor.
+// tcpBufferFloorBytes is the TCP autotune ceiling floor
+// (tcp_rmem/tcp_wmem max). Per-socket TCP buffers stay
+// kernel-autotuned: a manual SO_RCVBUF/SNDBUF would disable
+// autotuning and, clamped by a stock rmem_max on
+// read-only-/proc panels, cap a stream far below autotune.
+// Raising only the sysctl ceiling lets autotuning grow
+// into high-BDP paths where the panel allows the write,
+// and changes nothing where it does not. The survival form
+// (<=128MB) keeps the stock ceiling; its per-connection
+// send cap is the aggregate stage-one item
+// (tcpSndCapBytes). 1982 delimit: flat 32MiB above 128MB.
 func tcpBufferFloorBytes(limitMB int) int {
 	if survivalTier(limitMB) {
 		return 0
@@ -4867,6 +4862,17 @@ func (e *engine) startFront() error {
 				continue
 			}
 			backoff = 0
+			// Pin keepalive values (1983): Go's accepted-TCP
+			// defaults already probe, but the idle/interval/
+			// count are version-dependent; idle half-open
+			// front connections (client switched networks)
+			// must recycle in ~150s on every toolchain.
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetKeepAliveConfig(net.KeepAliveConfig{
+					Enable: true, Idle: 15 * time.Second,
+					Interval: 15 * time.Second, Count: 9,
+				})
+			}
 			spawn("front-conn", func() { e.frontConn(conn, cl) })
 		}
 	})
@@ -4966,7 +4972,12 @@ func (e *engine) acquireConnKey(key string) bool {
 		return true
 	}
 	perCap := 0 // 0 = no per-source cap
-	if limit > 0 {
+	// 1983: the automatic per-source ceiling binds only on
+	// the survival tier. An owner who sets max_conn alone
+	// (above the gate) no longer gets a surprise per-IP cap
+	// they never asked for; MAX_CONN_PER_IP remains the
+	// explicit per-source knob at any tier.
+	if limit > 0 && survivalTier(e.memLimit()) {
 		perCap = limit / 2
 		if perCap < 16 {
 			perCap = 16
@@ -6449,6 +6460,66 @@ func (in *wsInbound) Start(stage adapter.StartStage, scope *adapter.Scope) error
 	return nil
 }
 
+// wsPingConn wraps the upgraded tunnel-leg connection:
+// writes are serialised (data frames and ping frames are
+// each single Writes, never interleaved mid-frame) and
+// inbound activity is timestamped for the idle回收 loop.
+type wsPingConn struct {
+	net.Conn
+	mu       sync.Mutex
+	lastRead atomic.Int64
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newWSPingConn(c net.Conn) *wsPingConn {
+	p := &wsPingConn{Conn: c, done: make(chan struct{})}
+	p.lastRead.Store(time.Now().UnixNano())
+	return p
+}
+
+func (p *wsPingConn) Read(b []byte) (int, error) {
+	n, err := p.Conn.Read(b)
+	if n > 0 {
+		p.lastRead.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (p *wsPingConn) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.Conn.Write(b)
+}
+
+func (p *wsPingConn) Close() error {
+	p.once.Do(func() { close(p.done) })
+	return p.Conn.Close()
+}
+
+func (p *wsPingConn) pingLoop() {
+	t := time.NewTicker(60 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-p.done:
+			return
+		case now := <-t.C:
+			if now.UnixNano()-p.lastRead.Load() > int64(180*time.Second) {
+				_ = p.Close()
+				return
+			}
+			_ = p.Conn.SetWriteDeadline(now.Add(10 * time.Second))
+			_, err := p.Write(ws.CompiledPing)
+			_ = p.Conn.SetWriteDeadline(time.Time{})
+			if err != nil {
+				_ = p.Close()
+				return
+			}
+		}
+	}
+}
+
 // serveWS upgrades one mux request and injects it into the
 // protocol inbound. The handler pre-checked the upgrade shape;
 // anything that still fails gets the site 404 and a close.
@@ -6531,7 +6602,8 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, 
 		return
 	}
 	source := M.ParseSocksaddr(r.RemoteAddr).Unwrap()
-	var conn net.Conn = v2raywebsocket.NewConn(wsConn, source, ws.StateServerSide)
+	pingConn := newWSPingConn(wsConn)
+	var conn net.Conn = v2raywebsocket.NewConn(pingConn, source, ws.StateServerSide)
 	if len(earlyData) > 0 {
 		conn = singbufio.NewCachedConn(conn, buf.As(earlyData))
 	}
@@ -6559,6 +6631,13 @@ func (in *wsInbound) serveWS(w http.ResponseWriter, r *http.Request, e *engine, 
 			finish()
 		})
 	_ = conn.SetReadDeadline(time.Time{})
+	// Idle回收 (1983): the tunnel leg is loopback, so TCP
+	// keepalive probes cloudflared, not the client; a client
+	// that switches networks otherwise holds its governor
+	// slot until cloudflared notices. Ping every 60s; any
+	// inbound bytes (pong or data) prove life; 180s of
+	// silence closes the session and frees the slot.
+	spawn("ws-ping", pingConn.pingLoop)
 }
 
 // ---------- HY2 inbound with aggregate budget ----------

@@ -1701,6 +1701,10 @@ func TestRound5BFaviconPerDeployment(t *testing.T) {
 		t.Fatalf("favicon variants = %d/16, want >= 10", len(seen))
 	}
 	// Stable within a deployment.
+	// 1983: BMP payload is fixed-length across seeds.
+	if got := len(saltedEngine("round5b-favicon-0").faviconICO()); got != 1150 {
+		t.Fatalf("favicon len = %d, want fixed 1150", got)
+	}
 	e := saltedEngine("round5b-favicon-stable")
 	if string(e.faviconICO()) != string(e.faviconICO()) {
 		t.Fatal("favicon not stable within a deployment")
