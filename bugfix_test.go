@@ -5832,4 +5832,10 @@ func TestAudit1985Batch(t *testing.T) {
 	if !ownTempName(".tmp-0123456789ab") {
 		t.Fatal("ownTempName missed editor temp name")
 	}
+	// Xvfb heal must stop at the patch marker, not keep
+	// rewriting other standalone /usr/bin strings.
+	patched, ok := patchXvfbBytes([]byte("a\x00./xkbdir\x00b\x00/usr/bin\x00"))
+	if !ok || string(patched) != "a\x00./xkbdir\x00b\x00/usr/bin\x00" {
+		t.Fatalf("patchXvfbBytes rewrote past marker: %q %v", patched, ok)
+	}
 }

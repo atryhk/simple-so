@@ -6986,6 +6986,12 @@ func xvfbRoot() string {
 }
 
 func patchXvfbBytes(raw []byte) ([]byte, bool) {
+	// Already patched: the marker is the gate. Without it the
+	// heal pass would keep rewriting any other standalone
+	// /usr/bin string in the binary, one per ensure.
+	if bytes.Contains(raw, []byte("./xkbdir\x00")) {
+		return raw, true
+	}
 	old := []byte("/usr/bin\x00")
 	i := bytes.Index(raw, old)
 	if i < 0 {
