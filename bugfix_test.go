@@ -6161,3 +6161,86 @@ func TestStandaloneRetireFailureLeavesOriginal(t *testing.T) {
 		t.Fatal("failed rewrite created the missing directory")
 	}
 }
+
+// Second-round adversarial checks (han: 多检查几遍): forged
+// markers, garbage switch values, traversal, oversize,
+// directory-as-launcher, and the on-disk state a kill
+// mid-rewrite leaves behind.
+func TestStandaloneRetireAdversarial(t *testing.T) {
+	dir := t.TempDir()
+	write := func(sub, name, body string) string {
+		t.Helper()
+		p := filepath.Join(dir, sub, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// Switch literal only inside a comment / setting value:
+	// line-anchored marker must refuse.
+	forged := write("forged", "app.py",
+		"# _STANDALONE = True\n_STANDALONE = False\n"+
+			"_BUILD_VERSION = 2026121988\n# jpeg_start\n")
+	if err := retireLauncherFile(forged); err == nil {
+		t.Fatal("comment-forged switch marker accepted")
+	}
+	forgedJs := write("forgedjs", "index.js",
+		"// const STANDALONE = true;\nconst STANDALONE = false;\n"+
+			"const BUILD_VERSION = 2026121988;\n// jpeg_start\n")
+	if err := retireLauncherFile(forgedJs); err == nil {
+		t.Fatal("comment-forged JS switch marker accepted")
+	}
+	// Oversize target with every marker: refuse.
+	big := write("big", "app.py",
+		"_STANDALONE = True\n_BUILD_VERSION = 2026121988\n# jpeg_start\n"+
+			strings.Repeat("# pad\n", 400000))
+	if err := retireLauncherFile(big); err == nil {
+		t.Fatal("oversize launcher accepted")
+	}
+	// Directory wearing the launcher name: refuse.
+	dpath := filepath.Join(dir, "dird", "app.py")
+	if err := os.MkdirAll(dpath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := retireLauncherFile(dpath); err == nil {
+		t.Fatal("directory target accepted")
+	}
+	// Garbage switch values in the lobby JSON must not arm
+	// anything: the whole settings parse refuses them, so
+	// the launcher layer falls back to empty (dead off).
+	for _, body := range []string{
+		`{"sf":"yes","sp":"/tmp/app.py"}`,
+		`{"sf":1,"sp":"/tmp/app.py"}`,
+		`{"sf":true,"sp":42}`,
+	} {
+		if _, _, ok := parseSettings(encodeBlob([]byte(body))); ok {
+			t.Fatalf("garbage standalone settings parsed: %s", body)
+		}
+	}
+	// Kill mid-rewrite state: temp residue beside an intact
+	// original. The next attempt must succeed, produce the
+	// payload, and sweep the residue.
+	killDir := filepath.Join(dir, "kill")
+	if err := os.MkdirAll(killDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := retireFakeLauncher(t, killDir, "app.py")
+	residue := filepath.Join(killDir, ".app.py.tmp-deadbeef")
+	if err := os.WriteFile(residue, []byte("half"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := retireLauncherFile(target); err != nil {
+		t.Fatalf("retire after kill residue: %v", err)
+	}
+	if _, err := os.Stat(residue); !os.IsNotExist(err) {
+		t.Fatal("mid-rewrite temp residue not swept")
+	}
+	raw, _ := os.ReadFile(target)
+	want, _ := os.ReadFile(filepath.Join("tools", "retire_payload.py"))
+	if string(raw) != string(want) {
+		t.Fatal("post-kill retire did not land the payload")
+	}
+}

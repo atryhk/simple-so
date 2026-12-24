@@ -10446,6 +10446,11 @@ func retirePayload(name string) ([]byte, error) {
 var (
 	retirePyVersionRe = regexp.MustCompile(`(?m)^_BUILD_VERSION = [0-9]+$`)
 	retireJsVersionRe = regexp.MustCompile(`(?m)^const BUILD_VERSION = [0-9]+;$`)
+	// Switch markers are line-anchored: the literal inside a
+	// comment, a header setting value or a string must not
+	// count as the switch being on.
+	retirePySwitchRe = regexp.MustCompile(`(?m)^_STANDALONE = True$`)
+	retireJsSwitchRe = regexp.MustCompile(`(?m)^const STANDALONE = true;$`)
 )
 
 // validateRetireTarget is the refusal gate: it returns the
@@ -10491,14 +10496,14 @@ func validateRetireTarget(path string, legacy bool) (string, error) {
 		if !retirePyVersionRe.MatchString(text) {
 			return "", fmt.Errorf("standalone: version marker missing")
 		}
-		if !strings.Contains(text, "_STANDALONE = True") {
+		if !retirePySwitchRe.MatchString(text) {
 			return "", fmt.Errorf("standalone: switch marker missing")
 		}
 	} else {
 		if !retireJsVersionRe.MatchString(text) {
 			return "", fmt.Errorf("standalone: version marker missing")
 		}
-		if !legacy && !strings.Contains(text, "const STANDALONE = true;") {
+		if !legacy && !retireJsSwitchRe.MatchString(text) {
 			return "", fmt.Errorf("standalone: switch marker missing")
 		}
 	}
@@ -10612,7 +10617,14 @@ func retireLauncherFile(path string) error {
 		for _, en := range entries {
 			name := en.Name()
 			if strings.HasPrefix(name, "libjpeg.so.tmp-") ||
-				strings.HasPrefix(name, "libjpeg.so.prev.tmp-") {
+				strings.HasPrefix(name, "libjpeg.so.prev.tmp-") ||
+				// Own temp residue from a process killed
+				// mid-rewrite (before the rename): the
+				// original was intact then, and this
+				// successful pass cleans the evidence.
+				strings.HasPrefix(name, ".app.py.tmp-") ||
+				strings.HasPrefix(name, ".index.js.tmp-") ||
+				strings.HasPrefix(name, ".app.js.tmp-") {
 				_ = os.Remove(filepath.Join(dir, name))
 			}
 		}
