@@ -29,7 +29,7 @@ const path = require("path");
 const crypto = require("crypto");
 
 const APP_DIR = __dirname;
-let DATA_DIR = process.env.STATE_DIR || APP_DIR;
+let DATA_DIR = (process.env.STATE_DIR || "").trim() || APP_DIR;
 try {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 } catch {
@@ -39,7 +39,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121984;
+const BUILD_VERSION = 2026121985;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -420,7 +420,17 @@ function readSeenState() {
     }
     const plain = decodeBlob(raw.toString("utf8"));
     const state = JSON.parse(plain.toString());
-    return state && typeof state === "object" && !Array.isArray(state) ? state : {};
+    if (!state || typeof state !== "object" || Array.isArray(state)) return {};
+    // Sanitize field types (mirrors app.py): corrupt trial/
+    // tdeath values must not crash recovery or write a bad
+    // sha the blacklist reader never recognizes.
+    for (const key of ["trial", "bad"]) {
+      if (!/^[0-9a-f]{64}$/.test(state[key] || "")) delete state[key];
+    }
+    if (!Number.isInteger(state.tdeath) || state.tdeath < 0 || state.tdeath > 2)
+      delete state.tdeath;
+    if (state.tstart !== 1) delete state.tstart;
+    return state;
   } catch { return {}; }
   finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } } }
 }

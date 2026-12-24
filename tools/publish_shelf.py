@@ -73,10 +73,13 @@ def manifest_version(path):
         return None
     if isinstance(value, bool):
         return None
-    if isinstance(value, int) and value > 0:
+    if isinstance(value, int) and 0 < value <= 999999999999:
         return value
-    if isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
-        return int(value.strip())
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.isdigit() and len(text) <= 12:
+            parsed = int(text)
+            return parsed if parsed > 0 else None
     return None
 
 
@@ -90,6 +93,22 @@ def main():
         if not os.path.isfile(os.path.join(src, name)):
             print("missing build output:", name, file=sys.stderr)
             return 1
+    # Local manifest self-consistency: entries must match the
+    # .so files beside it, or a manual run could publish a
+    # shelf whose manifest hashes point at nothing.
+    try:
+        with open(os.path.join(src, "manifest.json")) as fh:
+            entries = json.load(fh).get("files")
+        by_name = {e.get("file"): e for e in entries}
+        for name in FILES[:2]:
+            entry = by_name[name]
+            path = os.path.join(src, name)
+            if entry.get("sha256") != sha256(path) or entry.get("size") != os.path.getsize(path):
+                print("manifest entry mismatch for", name, file=sys.stderr)
+                return 1
+    except Exception as exc:
+        print("local manifest self-check failed:", exc, file=sys.stderr)
+        return 1
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
     helper = ("!f() { echo username=x-access-token; "

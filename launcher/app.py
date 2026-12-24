@@ -157,7 +157,7 @@ _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # launcher unless STATE_DIR says otherwise. Hand the same choice
 # to the codec so both components always agree, even when the
 # panel starts the launcher from a different cwd.
-_DATA_DIR = os.environ.get("STATE_DIR") or _APP_DIR
+_DATA_DIR = (os.environ.get("STATE_DIR") or "").strip() or _APP_DIR
 _DATA_DIR_FALLBACK = False
 try:
     os.makedirs(_DATA_DIR, exist_ok=True)
@@ -497,7 +497,6 @@ def _write_launcher_config():
                 cfg[key] = switch
         elif value != "":
             cfg[key] = value
-    cfg = {k: v for k, v in cfg.items() if v != ""}
     plain = json.dumps(cfg).encode()
     body = _encode_blob(plain)
     suffix = _deployment_suffix()
@@ -539,7 +538,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121984
+_BUILD_VERSION = 2026121985
 
 
 def _parse_version(value):
@@ -554,7 +553,8 @@ def _parse_version(value):
     if isinstance(value, str):
         text = value.strip()
         if text.isascii() and text.isdigit() and len(text) <= 12:
-            return int(text)
+            value = int(text)
+            return value if value > 0 else None
     return None
 
 
@@ -592,7 +592,24 @@ def _read_seen_state():
         with open(_seen_version_path(), "rb") as fh:
             plain = _decode_blob(fh.read(65536))
         state = json.loads(plain)
-        return state if isinstance(state, dict) else {}
+        if not isinstance(state, dict):
+            return {}
+        # Sanitize field types: a hand-edited/corrupt state
+        # with tdeath="x" used to crash recovery with
+        # TypeError, and a non-string trial wrote a bad sha
+        # the blacklist reader never recognizes.
+        for key in ("trial", "bad"):
+            value = state.get(key)
+            if not (isinstance(value, str) and len(value) == 64
+                    and all(c in "0123456789abcdef" for c in value)):
+                state.pop(key, None)
+        tdeath = state.get("tdeath")
+        if not (isinstance(tdeath, int) and not isinstance(tdeath, bool)
+                and 0 <= tdeath <= 2):
+            state.pop("tdeath", None)
+        if state.get("tstart") != 1:
+            state.pop("tstart", None)
+        return state
     except Exception:
         return {}
 

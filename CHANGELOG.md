@@ -1,5 +1,31 @@
 # 更新日志
 
+## 2026121985（2026-12-24）
+
+全仓审计第二轮（main/home、features、launcher/tools/loader/workflows 三席逐段读+引用计数）：真问题修、假的不改、特设不动、退休版逻辑不碰（仅版本行同步，CI 版本门要求）。逐项：改了什么 / 为什么 / 明账 / 未验。
+
+- **隧道探活 jitter 恢复**：改了什么——probeJitter 按比例缩放 rand16 到 0–7 分钟。为什么——此前 uint16 直接转 time.Duration 是纳秒，jitter 最大 65µs，探活恒为 4 分钟节拍器，与注释「避免 metronome」相反。明账——探活间隔恢复随机散布。未验——真机探活时序。
+- **混合换行 head 终止符取最早**：headOnly/joinHeadRest/headerHeadComplete 共用 headEnd。为什么——LF 结尾的 head 后 body 里出现 CRLFCRLF 时，旧逻辑把 body 当 head 扫描/截断。明账——常规 CRLF 客户端零变化。未验——无，回归覆盖。
+- **freePort 回退有界**：argo 端口冲突时重试上限 16 次，仍撞面板端口则选相邻端口让 bind 暴露真错误。为什么——旧逻辑 freePort 恒回 18080 且面板正好 18080 时在 gMu 内忙等死循环。未验——无。
+- **fixedRetryWaitLocked 用传入 now**：此前参数是死的、内部重取真实时间，假时钟测不到。行为不变。
+- **notes 外部损坏自愈**：publish 内容未变时读回文件 decode 比对，不再只 stat 存在。为什么——notes 被外部截断/改坏但仍存在时旧逻辑永久跳过重写。明账——publish 非热路径，多一次读文件。未验——无。
+- **死判断清理（main/home）**：supervise 不可达 5 分钟钳制、loadState 同目录扫两遍、damaged 死分支、publishableHost 重复 ToLower、chat_id 重复 TrimSpace、statusPayload 容量硬编码 32 改房间表求和。行为零变化（loadState 候选集改为单次扫描快照，更一致）。
+- **Xvfb 部分安装自愈**：每次 ensure 检查 Xvfb 本体 patch 标记，缺失就地补打。为什么——装到一半崩溃留下未打补丁本体，三文件完整性门放行、永不重装，有头每次死在键盘激活。未验——真机有头。
+- **smokeBrowser 输出封顶**：CombinedOutput 改 32KB tailBuffer。为什么——刷屏二进制 15 秒内可吃数百 MB，错误信息还整段进状态行。明账——缺库行在尾部保留，诊断不受影响。未验——真机浏览器。
+- **deb 硬链接与绝对 symlink 不再静默丢**：extractDebLibs 的 TypeLink 按 basename 建链（同自环防护）；extractDebTree 的 TypeLink 链到树内目标、绝对 symlink 改写为树内相对路径。为什么——soname 是硬链接/绝对链接时旧逻辑静默缺文件，smoke 循环重装同包仍缺。未验——真机浏览器/Xvfb 安装。
+- **TCP_SND_CAP_KIB 显式设置全档生效**：env 检查移到生存门之前并加 1GiB 上限防溢出。为什么——129MB+ 时该旋钮是死的，与「owner-set 逃生口显式设置仍绑定」自述口径冲突；未设时 129MB+ 仍不限、128 档原样。未验——无，回归覆盖。
+- **monitor 高频轮询基线**：仅间隔 >200ms 或首次才刷新速率基线。为什么——多标签连刷时基线每 call 推进，CPU/网速冻结旧值。未验——无。
+- **cleanup 不误删用户 .tmp 文件**：ownTempName 的 .tmp- 分支限定 12 位 hex（编辑器临时名形态）。为什么——用户上传 .tmp-abc 一小时后被 housekeeping 删。未验——无，回归覆盖。
+- **applySettings 守护开关转换不再被隧道变更跳过**：guard 转换抽成闭包，tunnelChanged 分支 return 前先跑。为什么——同一次保存同改隧道+守护开关时旧 probe 计数不重置、关守护后已注册隧道不立即公布。明账——守护关语义本身是特设，未动。未验——真机同改保存。
+- **launcher STATE_DIR trim**：Python/Node 两版先 strip 再用并写回 env。为什么——STATE_DIR 带空白时 launcher 建字面空格目录、codec 却 trim 后读另一目录，settings/floor/state 分叉。明账——正常版 app.py/app.js 逻辑改动，要拿到需覆盖启动文件；不覆盖重启照样拉 1985 本体。未验——真机带空白 STATE_DIR。
+- **launcher seen-state 类型清洗**：trial/bad 只认 64 位 hex、tdeath 只认 0..2 整数、tstart 只认 1，两版一致。为什么——损坏状态 tdeath="x" 崩 Python 启动器、非字符串 trial 写出黑名单不认的 bad。未验——无，语法已验。
+- **launcher 死代码**：删 app.py 恒等 cfg 过滤；parse_version("0") 与 parse_version(0) 统一返回 None。
+- **publish_shelf 防线**：manifest 版本限 1..12 位（超长数字串此前 int() 抛错不在 try 内）；发布前校验 manifest entries 的 sha256/size 与本地 .so 一致，手动跑不再能把自洽性坏掉的货架推绿。
+- **CI 版本门 fail-closed**：两 workflow 的 version.txt 先验 1–12 位纯数字再拼 grep 正则/做数值比较，launcher-sync 的远程 manifest 版本同样验。为什么——version.txt 写成 .* 时版本同步检查恒过、单调门比较报错走 false 照样 publish。
+- **SIGILL gate 加固**：临时文件改 mktemp+trap 清理（可预测路径 symlink 截断风险）；EVEX 首字节 0x62（AVX-512）与 VEX 一并判 fail，补第二道防线盲区。
+- **审计未报/假问题**：生产函数全有引用、无整函数死代码；masquerade 头、守护关假活、墓碑、404 pad、控制台 404 登录核过为特设/实测成立，不改。记账未修：首装无旧备份坏包 probation 漏洞（大账，涉及 update-guard 语义另批）、JS 版日志前缀/UA 与 Python 漂移、loader jpeg_stop 未启动触发 init 与 disarm 相对路径、build.sh arm64 C 侧 ISA 地板、cronJobs 损坏 JSON 静默清零、deb closure 只取第一备选、filteredLibDir 建链失败空目录、downloadBrowser 顶层 "." 换整 cache、installPkgs 出错后继续下载、资产缓存 key 身份、serveJoin 宽容 JSON、plain 404 重复渲染、diag 整表截断。
+- **未验总账**：本地无 Go 工具链，靠 CI 带 tag vet/test 双绿；真机五节点、128MB/arm64、探活时序、有头浏览器、STATE_DIR 空白待真机。正常版启动器逻辑改了（STATE_DIR trim、seen 清洗），覆盖 app.py/app.js 拿修复；退休版仅版本行，逻辑未碰。
+
 ## 2026121984（2026-12-24）
 
 全仓审计批（main/home/features/launcher/tools/loader/测试三席逐段读+引用计数）：真问题修、假的不改、特设不动。逐项：改了什么 / 为什么 / 明账 / 未验。

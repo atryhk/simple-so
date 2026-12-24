@@ -341,6 +341,10 @@ func (g *gameState) snapshot(now time.Time, names []string) ([]roomJSON, int) {
 
 func (e *engine) statusPayload() map[string]any {
 	rooms, online := e.gameState().snapshot(time.Now(), e.roomDisplayNames())
+	capacity := 0
+	for _, r := range gameRooms {
+		capacity += r.Capacity
+	}
 	return map[string]any{
 		"game": e.variantPick("gamename", []string{
 			"arena", "arcade", "shooter", "racer", "puzzle",
@@ -349,7 +353,7 @@ func (e *engine) statusPayload() map[string]any {
 			"1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7",
 		}),
 		"uptime_s": e.uptimeSec() / 60 * 60, "players_online": online,
-		"capacity": 32, "rooms": rooms,
+		"capacity": capacity, "rooms": rooms,
 	}
 }
 

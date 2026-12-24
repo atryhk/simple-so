@@ -117,7 +117,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121984"
+var buildVersion = "2026121985"
 
 // ---------- state ----------
 
@@ -1708,7 +1708,7 @@ func loadState(sni string) (*state, error) {
 	// the .prev backup) loses to the backup. Damaged
 	// candidates are preserved as .bad-* evidence.
 	sources := listVariantFiles("cache", "dat")
-	for _, s := range listVariantFiles("cache", "dat") {
+	for _, s := range sources {
 		sources = append(sources, s+".prev")
 	}
 	sources = append(sources, filepath.Join(stateDir(), stateFileName))
@@ -1745,9 +1745,6 @@ func loadState(sni string) (*state, error) {
 		}
 	}
 	for _, cand := range damaged {
-		if cand == srcPath {
-			continue
-		}
 		stateUnreadable = true
 		if bad := preserveBadFile(cand); bad != "" {
 			logf("site: saved data unreadable, kept a backup copy")
@@ -2240,9 +2237,6 @@ func (e *engine) supervise(name string, fn func()) {
 		wait := 5 * time.Second
 		if quick > 1 {
 			wait = 5 * time.Second << uint(quick-1)
-		}
-		if wait > 5*time.Minute {
-			wait = 5 * time.Minute
 		}
 		select {
 		case <-e.quit:
@@ -2793,7 +2787,7 @@ func publishableHost(h string) bool {
 	if ip := net.ParseIP(h); ip != nil {
 		return isPublicIP(ip)
 	}
-	lower := strings.ToLower(h)
+	lower := h // cleanHostCandidate already lowercases
 	if !strings.Contains(lower, ".") {
 		return false
 	}
@@ -3151,8 +3145,19 @@ func startEngine() error {
 	argo := argoCfg
 	if argo == port || !portFree(argo) {
 		argo = freePort()
-		for argo == port {
+		for tries := 0; argo == port && tries < 16; tries++ {
 			argo = freePort()
+		}
+		if argo == port {
+			// freePort's fixed fallback collides with the panel
+			// port and the ephemeral listen keeps failing (fd
+			// exhaustion): pick a distinct neighbour and let
+			// the origin bind surface the real error instead
+			// of busy-looping under gMu.
+			argo = port + 1
+			if argo > 65535 {
+				argo = port - 1
+			}
 		}
 		defer logf("site: local port adjusted")
 	}
@@ -4450,7 +4455,7 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 				if chatID == "-" {
 					next.ChatID = ""
 				} else if chatID != "" {
-					next.ChatID, next.TGCleared = strings.TrimSpace(chatID), false
+					next.ChatID, next.TGCleared = chatID, false
 				}
 			}
 		}
@@ -5302,7 +5307,23 @@ func (c *hostPeekConn) peek() {
 }
 
 func headerHeadComplete(b []byte) bool {
-	return bytes.Contains(b, []byte("\r\n\r\n")) || bytes.Contains(b, []byte("\n\n"))
+	_, ok := headEnd(b)
+	return ok
+}
+
+// headEnd returns the offset just past the earliest head
+// terminator. Mixed-ending heads (LF head, CRLFCRLF later in
+// the body) must end at the first terminator, not swallow
+// body bytes into the head.
+func headEnd(b []byte) (int, bool) {
+	i, j := bytes.Index(b, []byte("\r\n\r\n")), bytes.Index(b, []byte("\n\n"))
+	switch {
+	case i >= 0 && (j < 0 || i <= j):
+		return i + 4, true
+	case j >= 0:
+		return j + 2, true
+	}
+	return 0, false
 }
 
 // joinHeadRest rejoins rewritten head lines with CRLF and
@@ -5310,10 +5331,8 @@ func headerHeadComplete(b []byte) bool {
 // pipelined request) verbatim.
 func joinHeadRest(lines []string, head []byte) []byte {
 	rest := ""
-	if i := strings.Index(string(head), "\r\n\r\n"); i >= 0 {
-		rest = string(head[i+4:])
-	} else if i := strings.Index(string(head), "\n\n"); i >= 0 {
-		rest = string(head[i+2:])
+	if end, ok := headEnd(head); ok {
+		rest = string(head[end:])
 	}
 	return []byte(strings.Join(lines, "\r\n") + "\r\n" + rest)
 }
@@ -5459,11 +5478,8 @@ func requestTargetPath(target string) string {
 // syntax -- scanning them for control bytes misjudged every
 // binary upload that arrived in one segment as malformed.
 func headOnly(head []byte) []byte {
-	if i := bytes.Index(head, []byte("\r\n\r\n")); i >= 0 {
-		return head[:i+4]
-	}
-	if i := bytes.Index(head, []byte("\n\n")); i >= 0 {
-		return head[:i+2]
+	if end, ok := headEnd(head); ok {
+		return head[:end]
 	}
 	return head
 }
@@ -6055,7 +6071,7 @@ func probeJitter() time.Duration {
 	if err != nil {
 		return 0
 	}
-	return time.Duration(n) % (7 * time.Minute)
+	return time.Duration(int64(n) * int64(7*time.Minute) / 65536)
 }
 
 // rand16 reads 2 crypto-random bytes as a uint16. Probe and
@@ -7569,7 +7585,7 @@ func (e *engine) fixedRetryWaitLocked(now time.Time) time.Duration {
 		}
 		return nextFixedRetry(0)
 	}
-	return time.Until(e.fixedRetryAt)
+	return e.fixedRetryAt.Sub(now)
 }
 
 func (e *engine) runTunnel() (manualRestart, everRegistered bool) {
@@ -8458,7 +8474,12 @@ func (e *engine) publishNodes() {
 		contentHash := sha256.Sum256([]byte(b.String()))
 		identical := e.lastPublishOK && contentHash == e.lastPublishHash
 		if identical {
-			if _, err := os.Stat(path); err != nil {
+			// External truncation/corruption of the notes file
+			// must heal: existence alone used to skip the
+			// rewrite forever until node content changed.
+			raw, err := os.ReadFile(path)
+			plain, derr := decodeBlob(raw)
+			if err != nil || derr != nil || string(plain) != b.String() {
 				identical = false
 			}
 		}
