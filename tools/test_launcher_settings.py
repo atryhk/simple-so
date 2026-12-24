@@ -149,13 +149,13 @@ def main():
     node = shutil.which("node")
     assert node, "node is required for the launcher settings test"
     with tempfile.TemporaryDirectory() as td:
-        shutil.copy(ROOT / "launcher" / "app.js", td)
+        shutil.copy(ROOT / "launcher" / "index.js", td)
         env = clean_env({"STATE_DIR": td, "SITE_ASSET_REFRESH": "0",
                          "SITE_DOMAIN_NAME": "js.example",
                          "LINK_KEY": "legacykey",
                          "FRONT_DOMAIN": "entry.example",
                          "PUBLIC_HOST": "9.9.9.9"})
-        proc = subprocess.run([node, "app.js"], cwd=td, env=env,
+        proc = subprocess.run([node, "index.js"], cwd=td, env=env,
                               capture_output=True, text=True, timeout=30)
         assert proc.returncode == 1, proc  # no codec library present
         files = list(pathlib.Path(td).glob("lobby-*.dat"))

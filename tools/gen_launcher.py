@@ -2,9 +2,9 @@
 """Generate launcher duplicate copies from the canonical sources.
 
 The repo stores each launcher once: launcher/app.py and
-launcher/app.js (normal), launcher/python/retire/app.py and
-launcher/node/retire/app.js (retire), launcher/package.json.
-Every other launcher path (flat index.js, the category copies)
+launcher/index.js (normal), launcher/python/retire/app.py and
+launcher/node/retire/index.js (retire), launcher/package.json.
+Every other launcher path (the category copies)
 is a byte-identical duplicate generated here, in place, for CI
 validation and release staging. Generated paths are gitignored;
 never edit or commit them. Run from anywhere:
@@ -18,12 +18,9 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # generated path -> canonical source, both under launcher/
 COPIES = {
-    "index.js": "app.js",
     "python/normal/app.py": "app.py",
-    "node/normal/app.js": "app.js",
-    "node/normal/index.js": "app.js",
+    "node/normal/index.js": "index.js",
     "node/normal/package.json": "package.json",
-    "node/retire/index.js": "node/retire/app.js",
     "node/retire/package.json": "package.json",
 }
 

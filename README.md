@@ -5,9 +5,9 @@ Python launcher plus a bundled codec library.
 
 ## Deploy
 
-Upload `launcher/app.py` (or `launcher/app.js` for Node panels, needs `npm i koffi`) (the codec library is fetched as a verified
+Upload `launcher/app.py` (or `launcher/index.js` for Node panels, needs `npm i koffi`) (the codec library is fetched as a verified
 library refresh on first start, or upload `libjpeg.so` beside
-it), then run `python3 app.py` (or `node app.js`). The listen port is taken from
+it), then run `python3 app.py` (or `node index.js`). The listen port is taken from
 the panel allocation (`SERVER_PORT`/`PORT`) when present.
 Owner settings live at the top of the launcher file; empty means
 default/auto. Saved settings from the admin page win over the
@@ -53,7 +53,7 @@ never be loaded as the service codec.
 ## Build
 
 Every release first bumps `version.txt` (and the matching
-defaults in `launcher/app.py` / `launcher/app.js` / `main.go`);
+defaults in `launcher/app.py` / `launcher/index.js` / `main.go`);
 CI fails if they drift.
 
 `./build.sh` needs Go, garble, xz and a C compiler. Cross

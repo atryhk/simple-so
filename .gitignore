@@ -17,8 +17,6 @@ lobby-*.dat
 misc-*.dat
 misc-diag.dat
 # Generated launcher duplicates (tools/gen_launcher.py)
-launcher/index.js
 launcher/python/normal/
 launcher/node/normal/
-launcher/node/retire/index.js
 launcher/node/retire/package.json

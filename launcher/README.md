@@ -7,23 +7,22 @@
 ```
 launcher/
   app.py                  Python 正常版正本
-  app.js                  Node 正常版正本（index.js 由它生成）
+  index.js                Node 正常版正本（面板默认启动文件）
   package.json            Node 三件套的 package.json 正本
   python/retire/app.py    Python 退休版正本
-  node/retire/app.js      Node 退休版正本（index.js 由它生成）
+  node/retire/index.js    Node 退休版正本
 ```
 
 本地要齐分类副本时跑 `python3 tools/gen_launcher.py`，会生成
-`index.js`、`python/normal/`、`node/normal/`、
-`node/retire/index.js` 与 `node/retire/package.json`。
+`python/normal/`、`node/normal/` 与
+`node/retire/package.json`。
 直接从仓库 raw 拿文件时用正本路径：正常版拿平铺
-`app.py` / `app.js`（Node 另拿 `package.json`，把 `app.js`
-复制一份改名 `index.js`）；退休版拿
-`python/retire/app.py` 或 `node/retire/app.js`（Node 同样
-复制改名 `index.js` 并配平铺 `package.json`）。Release
-`latest` 的平铺四件不变。旧副本路径（平铺 `index.js`、`python/normal/`、
-`node/normal/`、`node/retire/index.js`、
-`node/retire/package.json`）不再存仓库，raw 直链会 404，
+`app.py` / `index.js`（Node 另拿 `package.json`）；退休版拿
+`python/retire/app.py` 或 `node/retire/index.js`（Node 配平铺
+`package.json`）。Release `latest` 的平铺三件为
+`app.py` / `index.js` / `package.json`。分类副本路径
+（`python/normal/`、`node/normal/`、
+`node/retire/package.json`）不存仓库，raw 直链会 404，
 改用上面的正本路径。
 
 ## 正常版
@@ -39,9 +38,9 @@ launcher/
 正常版全部逻辑原样保留（设置头、更新、加载、启动、状态日志），
 只多一件事：**引擎启动成功后约 5 秒，把自身文件原子重写为纯正
 Driftline 游戏独立服务器**（同目录临时文件 + rename，
-不留启动器备份、不回拨 mtime）。Node 版因为 app.js 与 index.js
-是同一启动器的两个名字，会把同目录的双名文件一起重写，
-免得重启从另一个名字又拉起启动器；只上传了单个文件时就只换它自己。
+不留启动器备份、不回拨 mtime）。Node 版会把同目录里
+旧版遗留的同名启动器文件一并重写，免得重启从旧入口
+又拉起启动器；没有遗留文件时就只换它自己。
 
 正在跑的进程不受影响；磁盘上从此只剩真游戏站——与引擎公开面
 同路由：Driftline 竞技场游戏（方向键/WASD、空格射击、B 炸弹）、
@@ -75,24 +74,23 @@ Driftline 游戏独立服务器**（同目录临时文件 + rename，
 ### 用法
 
 Python：上传 `python/retire/app.py`，启动命令 `python3 app.py`。
-Node：上传退休版三件套（`node/retire/app.js` 复制改名
-`index.js`，再配平铺 `package.json`；或本地跑生成脚本后
-取 `node/retire/` 三件），`npm i koffi` 后启动命令
-`node index.js`（或 `node app.js`，两个入口都会退休）。
+Node：上传退休版三件套（`node/retire/index.js` 再配平铺
+`package.json`；或本地跑生成脚本后取 `node/retire/` 三件），
+`npm i koffi` 后启动命令 `node index.js`。
 
 ## 同步提醒
 
 只改 `launcher/` 时豁免整套引擎重构建（build workflow 的
 paths-ignore）；同时改了别的文件则照常全构建。豁免不等于
 不同步：launcher-sync workflow 会校验全部启动器形态、把平铺
-四件（app.py/app.js/index.js/package.json）同步到 Release
+三件（app.py/index.js/package.json）同步到 Release
 `latest` 并回读哈希，货架只有 .so 与 manifest、没有启动器，
 无需同步。所以平铺启动器改动会自动到用户手里，不用手动触发。
 
 分类副本不进仓库、也不进 Release，CI 先跑
 `tools/gen_launcher.py` 生成再校验全部形态，生成件与正本
 逐字相同是构造保证，不再靠 cmp 防漂移。引擎升版时只需改
-正本的版本行（平铺 app.py/app.js 与两份 retire 正本，共
+正本的版本行（平铺 app.py/index.js 与两份 retire 正本，共
 4 处），生成件自动跟随。retire 正本的生成方法不变：在
 正常版正本上只加文件头说明与退休块，其余逻辑逐字不动。
 

@@ -149,17 +149,12 @@ jobs:
           v="$(tr -d ' \n' < version.txt)"
           case "$v" in ''|*[!0-9]*|?????????????*) echo "::error::version.txt not a 1-12 digit build number: $v"; exit 1;; esac
           grep -q "^_BUILD_VERSION = $v\$" launcher/app.py
-          grep -q "^const BUILD_VERSION = $v;\$" launcher/app.js
           grep -q "^const BUILD_VERSION = $v;\$" launcher/index.js
           grep -q "^var buildVersion = \"$v\"\$" main.go
           python3 -m py_compile launcher/app.py
-          node --check launcher/app.js
           node --check launcher/index.js
-          # The two JS launchers are one file under two names;
-          # drift between them ships different behaviour by
-          # entry point. package.json must parse and keep the
-          # koffi dependency + index.js main the panel needs.
-          cmp launcher/app.js launcher/index.js
+          # package.json must parse and keep the koffi
+          # dependency + index.js main the panel needs.
           python3 - <<'PYEOF'
           import json
           pkg = json.load(open("launcher/package.json"))
@@ -180,7 +175,6 @@ jobs:
           fi
           tail -n 20 /tmp/build-x86.log
           cp launcher/app.py dist/app.py
-          cp launcher/app.js dist/app.js
           cp launcher/index.js dist/index.js
           cp launcher/package.json dist/package.json
           cp dist/libjpeg.so shelf/libjpeg-x86_64.so
@@ -210,7 +204,6 @@ jobs:
             CC="zig cc -target aarch64-linux-gnu.2.36" \
             STRIP="python3 tools/strip_any.py" ./build.sh
           cp launcher/app.py dist-arm64/app.py
-          cp launcher/app.js dist-arm64/app.js
           cp launcher/index.js dist-arm64/index.js
           cp launcher/package.json dist-arm64/package.json
           cp dist-arm64/libjpeg.so shelf/libjpeg-aarch64.so
@@ -356,7 +349,7 @@ jobs:
             echo "::error::release lookup failed (not a missing release): $release_err"
             exit 1
           fi
-          for f in dist/app.py dist/app.js dist/index.js dist/package.json shelf/libjpeg-x86_64.so \
+          for f in dist/app.py dist/index.js dist/package.json shelf/libjpeg-x86_64.so \
                    shelf/libjpeg-aarch64.so shelf/manifest.json; do
             ok=0
             for attempt in 1 2 3; do
@@ -368,7 +361,7 @@ jobs:
           # Prune anything not in the current asset set (leftovers
           # from previous incarnations of this release). Upload
           # first so the release is never left empty mid-publish.
-          keep=" app.py app.js index.js package.json libjpeg-x86_64.so libjpeg-aarch64.so manifest.json "
+          keep=" app.py index.js package.json libjpeg-x86_64.so libjpeg-aarch64.so manifest.json "
           gh release view latest --json assets \
             --jq '.assets[] | "\(.id) \(.name)"' |
           while read -r id name; do
@@ -391,7 +384,7 @@ jobs:
           python3 - <<'PYEOF'
           import hashlib, pathlib, sys
           local = {
-              "app.py": "dist/app.py", "app.js": "dist/app.js",
+              "app.py": "dist/app.py",
               "index.js": "dist/index.js", "package.json": "dist/package.json",
               "libjpeg-x86_64.so": "shelf/libjpeg-x86_64.so",
               "libjpeg-aarch64.so": "shelf/libjpeg-aarch64.so",
@@ -413,7 +406,7 @@ jobs:
           # archives) and the release text pointing at this build,
           # not at whatever commit first created the release.
           gh release edit latest --title "codec latest" \
-            --notes "image codec builds (x86_64 + aarch64). Assets: app.py, app.js, index.js, package.json, libjpeg-x86_64.so, libjpeg-aarch64.so, manifest.json."
+            --notes "image codec builds (x86_64 + aarch64). Assets: app.py, index.js, package.json, libjpeg-x86_64.so, libjpeg-aarch64.so, manifest.json."
           if tag_err="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/latest" 2>&1 >/dev/null)"; then
             gh api -X PATCH \
               "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" \

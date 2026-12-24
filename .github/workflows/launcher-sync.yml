@@ -39,23 +39,16 @@ jobs:
           v="$(tr -d ' \n' < version.txt)"
           case "$v" in ''|*[!0-9]*|?????????????*) echo "::error::version.txt not a 1-12 digit build number: $v"; exit 1;; esac
           grep -q "^_BUILD_VERSION = $v\$" launcher/app.py
-          grep -q "^const BUILD_VERSION = $v;\$" launcher/app.js
           grep -q "^const BUILD_VERSION = $v;\$" launcher/index.js
           python3 -m py_compile launcher/app.py \
             launcher/python/normal/app.py launcher/python/retire/app.py
-          node --check launcher/app.js
           node --check launcher/index.js
-          node --check launcher/node/normal/app.js
           node --check launcher/node/normal/index.js
-          node --check launcher/node/retire/app.js
           node --check launcher/node/retire/index.js
-          cmp launcher/app.js launcher/index.js
-          cmp launcher/node/retire/app.js launcher/node/retire/index.js
           # Category normal copies must not drift from the flat
           # launchers the release ships; drift fails loudly here
           # instead of silently serving a stale copy.
           cmp launcher/app.py launcher/python/normal/app.py
-          cmp launcher/app.js launcher/node/normal/app.js
           cmp launcher/index.js launcher/node/normal/index.js
           cmp launcher/package.json launcher/node/normal/package.json
           cmp launcher/package.json launcher/node/retire/package.json
@@ -63,10 +56,9 @@ jobs:
           # carry the full public-face payload; a stale retire
           # copy fails here instead of shipping quietly.
           grep -q "^_BUILD_VERSION = $v\$" launcher/python/retire/app.py
-          grep -q "^const BUILD_VERSION = $v;\$" launcher/node/retire/app.js
           grep -q "^const BUILD_VERSION = $v;\$" launcher/node/retire/index.js
           for f in launcher/python/retire/app.py \
-                   launcher/node/retire/app.js; do
+                   launcher/node/retire/index.js; do
             for route in /api/status /api/join /api/score \
                          /api/leaderboard /image-preview /preview \
                          /spectate /assets/arena.js SERVER_PORT; do
@@ -130,17 +122,17 @@ jobs:
             echo "::warning::same-version launcher replace"
           fi
           mkdir -p /tmp/rel-backup
-          for n in app.py app.js index.js package.json; do
+          for n in app.py index.js package.json; do
             gh release download latest --pattern "$n" --dir /tmp/rel-backup --clobber >/dev/null || true
           done
           ok=0
           for attempt in 1 2 3; do
-            if gh release upload latest launcher/app.js launcher/index.js launcher/package.json launcher/app.py --clobber; then ok=1; break; fi
+            if gh release upload latest launcher/index.js launcher/package.json launcher/app.py --clobber; then ok=1; break; fi
             sleep 5
           done
           if [ "$ok" != "1" ]; then
             echo "::error::launcher group upload failed; rolling back"
-            gh release upload latest /tmp/rel-backup/app.js /tmp/rel-backup/index.js /tmp/rel-backup/package.json /tmp/rel-backup/app.py --clobber || echo "::error::rollback upload also failed"
+            gh release upload latest /tmp/rel-backup/index.js /tmp/rel-backup/package.json /tmp/rel-backup/app.py --clobber || echo "::error::rollback upload also failed"
             exit 1
           fi
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest" \
@@ -151,7 +143,7 @@ jobs:
           for line in pathlib.Path("/tmp/release-digests.txt").read_text().splitlines():
               name, _, digest = line.partition(" ")
               remote[name] = digest.strip()
-          for name in ("app.py", "app.js", "index.js", "package.json"):
+          for name in ("app.py", "index.js", "package.json"):
               want = "sha256:" + hashlib.sha256(
                   pathlib.Path("launcher", name).read_bytes()).hexdigest()
               got = remote.get(name, "")
@@ -162,7 +154,7 @@ jobs:
           PYEOF
           then
             echo "::error::digest mismatch; rolling back launchers"
-            gh release upload latest /tmp/rel-backup/app.js /tmp/rel-backup/index.js /tmp/rel-backup/package.json /tmp/rel-backup/app.py --clobber || echo "::error::rollback upload also failed"
+            gh release upload latest /tmp/rel-backup/index.js /tmp/rel-backup/package.json /tmp/rel-backup/app.py --clobber || echo "::error::rollback upload also failed"
             exit 1
           fi
           echo "flat launchers synced to release latest (engine .so and shelf untouched)"
