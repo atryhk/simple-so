@@ -362,7 +362,10 @@ jobs:
           # from previous incarnations of this release). Upload
           # first so the release is never left empty mid-publish.
           keep=" app.py index.js package.json libjpeg-x86_64.so libjpeg-aarch64.so manifest.json "
-          gh release view latest --json assets \
+          # Numeric asset ids from the REST API: the GraphQL
+          # node ids gh release view prints are not accepted by
+          # the delete-asset endpoint (404).
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest" \
             --jq '.assets[] | "\(.id) \(.name)"' |
           while read -r id name; do
             case "$keep" in

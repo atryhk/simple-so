@@ -5,6 +5,7 @@
 Node 启动器正名批（han 裁定：Node 面板默认启动文件就是 index.js，不再用旧名）。逐项：改了什么 / 为什么 / 明账 / 未验。
 
 - **Node 启动器改名 index.js**：改了什么——正常版正本 `launcher/index.js`、退休版正本 `launcher/node/retire/index.js`，旧名文件从仓库与 Release 资产中移除；`tools/gen_launcher.py` 不再生成双名副本，只生成分类副本；build 与 launcher-sync 两 workflow 的校验、打包、上传、哈希回读、资产保留清单全部改为三件（app.py/index.js/package.json）；工具测试与 README/launcher README 同步。为什么——编程机 Node 蛋默认启动文件是 index.js，旧名传上去还要改面板启动文件名，不改直接 MODULE_NOT_FOUND；此前靠 CI 生成一份 index.js 副本绕开，正本与入口名不一致容易叫错、拿错。明账——引擎逻辑零改动，只升版本行；已部署的旧名启动器不受影响、照常拉新版引擎，新部署直接传 index.js 加 package.json；退休版仍会把同目录旧版遗留的启动器文件一并重写，防旧入口复活。未验——真机 Node 面板默认入口直起、退休版真机重写。
+- **Release 旧资产清理修复**：改了什么——prune 步骤改用 REST API 的数字资产 id，旧写法拿 `gh release view` 的 GraphQL 节点 id 去调删除接口必 404。为什么——此前资产集没变过、prune 从未真删过东西，潜伏至今；本批移除旧名资产首次触发，1987 首跑在 Release 步红、货架同步被跳过。明账——上传本身已成功，修复后同版重跑补齐清理、哈希回读与货架同步。未验——无，CI 重跑验证。
 - **未验总账**：真机五节点、128MB/arm64、Node 面板 index.js 默认入口、退休版真机全程待真机；本批靠 CI 带 tag vet/test 与 launcher 逻辑测试。
 
 ## 2026121986（2026-12-24）
