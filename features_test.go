@@ -48,9 +48,36 @@ func writeAr(deb *bytes.Buffer, name string, data []byte) {
 	}
 }
 
+// buildDeb assembles a synthetic .deb: ar wrapping a gzipped
+// tar of entries (bodies[i] for regular entries; Size is set
+// from the body), with an optional debian-binary member.
+// Byte-identical to the hand-rolled fixtures it replaced.
+func buildDeb(binary bool, entries []tar.Header, bodies []string) []byte {
+	var tarBuf bytes.Buffer
+	gz := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gz)
+	for i, h := range entries {
+		if h.Typeflag == 0 || h.Typeflag == tar.TypeReg {
+			h.Size = int64(len(bodies[i]))
+			_ = tw.WriteHeader(&h)
+			_, _ = tw.Write([]byte(bodies[i]))
+		} else {
+			_ = tw.WriteHeader(&h)
+		}
+	}
+	_ = tw.Close()
+	_ = gz.Close()
+	var deb bytes.Buffer
+	deb.WriteString("!<arch>\n")
+	if binary {
+		writeAr(&deb, "debian-binary", []byte("2.0\n"))
+	}
+	writeAr(&deb, "data.tar.gz", tarBuf.Bytes())
+	return deb.Bytes()
+}
+
 func TestConsoleAuthAndSave(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	t.Setenv("ADMIN_PASS", "")
 	t.Setenv("ADMIN_PASSWORD", "")
 	e := testEngine()
@@ -60,22 +87,18 @@ func TestConsoleAuthAndSave(t *testing.T) {
 	e.tunnelRestart = make(chan uint64, 1)
 	h := e.handler()
 	get := func(path string, cookie *http.Cookie) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("GET", path, nil)
-		if cookie != nil {
-			req.AddCookie(cookie)
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+		return serveReq(h, "GET", path, nil, func(r *http.Request) {
+			if cookie != nil {
+				r.AddCookie(cookie)
+			}
+		})
 	}
 	login := func(pw string) *httptest.ResponseRecorder {
 		form := url.Values{"password": {pw}}
-		req := httptest.NewRequest("POST", consoleBase+"/login", strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.RemoteAddr = "198.51.100.23:40000"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+		return serveReq(h, "POST", consoleBase+"/login", strings.NewReader(form.Encode()), func(r *http.Request) {
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r.RemoteAddr = "198.51.100.23:40000"
+		})
 	}
 	// Unknown paths, legacy secret path, direct login page,
 	// console subpaths and the console base itself are one
@@ -111,12 +134,7 @@ func TestConsoleAuthAndSave(t *testing.T) {
 	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != consoleBase {
 		t.Fatalf("default login -> %d loc=%q", rec.Code, rec.Header().Get("Location"))
 	}
-	var cookie *http.Cookie
-	for _, c := range rec.Result().Cookies() {
-		if c.Name == "site_session" {
-			cookie = c
-		}
-	}
+	cookie := cookieOf(rec, "site_session")
 	if cookie == nil || cookie.MaxAge <= 0 || cookie.Path != consoleBase {
 		t.Fatal("session cookie with MaxAge and console Path required")
 	}
@@ -126,11 +144,7 @@ func TestConsoleAuthAndSave(t *testing.T) {
 	// Save hot-applies publish fields and persists.
 	save := func(body map[string]string, ck *http.Cookie) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(body)
-		req := httptest.NewRequest("POST", consoleBase+"/api/save", bytes.NewReader(raw))
-		req.AddCookie(ck)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+		return serveReq(h, "POST", consoleBase+"/api/save", bytes.NewReader(raw), func(r *http.Request) { r.AddCookie(ck) })
 	}
 	rec = save(map[string]string{"prefix": "HK", "preferred": "cdn.example.com"}, cookie)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "已保存") {
@@ -155,12 +169,7 @@ func TestConsoleAuthAndSave(t *testing.T) {
 	// Change password: other sessions kicked, current kept, old
 	// (default) password dead, new one works; "-" clears back.
 	other := login(adminDefaultPassword)
-	var otherCookie *http.Cookie
-	for _, c := range other.Result().Cookies() {
-		if c.Name == "site_session" {
-			otherCookie = c
-		}
-	}
+	otherCookie := cookieOf(other, "site_session")
 	if rec := save(map[string]string{"console_pass": "new-pass-123"}, cookie); !strings.Contains(rec.Body.String(), "已保存") {
 		t.Fatalf("change password save: %s", rec.Body)
 	}
@@ -229,10 +238,7 @@ func TestImagePreview(t *testing.T) {
 	fw, _ := mw.CreateFormFile("image", "x.jpg")
 	_, _ = fw.Write(buf.Bytes())
 	_ = mw.Close()
-	req := httptest.NewRequest("POST", "/preview", &form)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	rec := httptest.NewRecorder()
-	e.handler().ServeHTTP(rec, req)
+	rec := previewPost(e.handler(), &form, mw.FormDataContentType())
 	if rec.Code != 200 || rec.Header().Get("Content-Type") != "image/jpeg" {
 		t.Fatalf("preview -> %d %s", rec.Code, rec.Header().Get("Content-Type"))
 	}
@@ -242,8 +248,7 @@ func TestImagePreview(t *testing.T) {
 	}
 	// Homepage is the Driftline game site with the image tool
 	// kept as a station feature.
-	rec = httptest.NewRecorder()
-	e.handler().ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	rec = serveReq(e.handler(), "GET", "/", nil)
 	body := rec.Body.String()
 	for _, want := range []string{"Driftline", `id="game"`, "Image Preview", `action="/preview"`, "Lobby", "Top pilots"} {
 		if !strings.Contains(body, want) {
@@ -302,10 +307,7 @@ func TestPreferredListMulti(t *testing.T) {
 }
 
 func TestHY2Pin(t *testing.T) {
-	cert, _, err := selfSigned("www.iij.ad.jp")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cert, _ := must2(selfSigned("www.iij.ad.jp"))
 	pin := certFingerprint(cert)
 	if len(pin) != 95 || strings.Count(pin, ":") != 31 {
 		t.Fatalf("pin shape wrong: %q", pin)
@@ -543,14 +545,9 @@ func TestArgoLinksPreferredPort(t *testing.T) {
 	if len(links) != 3 {
 		t.Fatalf("links = %v", links)
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(links[0], "vmess://"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := must(base64.StdEncoding.DecodeString(strings.TrimPrefix(links[0], "vmess://")))
 	var vm map[string]any
-	if err := json.Unmarshal(raw, &vm); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(raw, &vm))
 	if vm["add"] != "2606:4700::6810:1" || vm["port"] != "8443" ||
 		vm["host"] != "tun.example.com" || vm["sni"] != "tun.example.com" {
 		t.Errorf("vmess front = %v", vm)
@@ -572,19 +569,10 @@ func TestArgoLinksPreferredPort(t *testing.T) {
 // 1978: no built-in default -- unfilled ships no bandwidth
 // (default BBR pair); only explicit sides ship.
 func TestHY2LinkBandwidth(t *testing.T) {
-	hy2 := func(e *engine) string {
-		for _, l := range e.nodes() {
-			if strings.HasPrefix(l, "hysteria2://") {
-				return l
-			}
-		}
-		t.Fatal("no hysteria2 link")
-		return ""
-	}
 	e := testEngine()
 	// Default (unfilled): no bandwidth params at all -- the
 	// BBR pair, nothing for an importer to declare back.
-	got := hy2(e)
+	got := hy2Link(t, e)
 	if strings.Contains(got, "mbps") || strings.Contains(got, "&up=") || strings.Contains(got, "&down=") {
 		t.Fatalf("default must ship no bandwidth params: %s", got)
 	}
@@ -593,7 +581,7 @@ func TestHY2LinkBandwidth(t *testing.T) {
 	}
 	// Explicit single side ships alone, same-direction.
 	e.saved.HY2Up, e.saved.HY2Down = "50", "0"
-	got = hy2(e)
+	got = hy2Link(t, e)
 	if !strings.Contains(got, "&upmbps=50") || !strings.Contains(got, "&up=50") ||
 		strings.Contains(got, "downmbps") || strings.Contains(got, "&down=") {
 		t.Fatalf("explicit single side must ship alone: %s", got)
@@ -602,7 +590,7 @@ func TestHY2LinkBandwidth(t *testing.T) {
 	// nothing valid underneath it resolves unset (no params),
 	// it does not resurrect a built-in 50/100.
 	e.saved.HY2Up = "junk"
-	if got := hy2(e); strings.Contains(got, "mbps") || strings.Contains(got, "&up=") ||
+	if got := hy2Link(t, e); strings.Contains(got, "mbps") || strings.Contains(got, "&up=") ||
 		strings.Contains(got, "&down=") {
 		t.Fatalf("invalid value must fall through to unset: %s", got)
 	}
@@ -612,20 +600,11 @@ func TestHY2LinkBandwidth(t *testing.T) {
 // max down 100, and the server inbound must cross exactly
 // once (server up = client down, server down = client up).
 func TestHY2BandwidthSavedAndInbound(t *testing.T) {
-	hy2link := func(e *engine) string {
-		for _, l := range e.nodes() {
-			if strings.HasPrefix(l, "hysteria2://") {
-				return l
-			}
-		}
-		t.Fatal("no hysteria2 link")
-		return ""
-	}
 
 	// Saved 150/100: link same-direction, inbound crossed.
 	e := testEngine()
 	e.saved.HY2Up, e.saved.HY2Down = "150", "100"
-	if got := hy2link(e); !strings.Contains(got, "&upmbps=150") || !strings.Contains(got, "&downmbps=100") ||
+	if got := hy2Link(t, e); !strings.Contains(got, "&upmbps=150") || !strings.Contains(got, "&downmbps=100") ||
 		!strings.Contains(got, "&up=150") || !strings.Contains(got, "&down=100") {
 		t.Fatalf("saved 150/100 must ship up150/down100 both spellings: %s", got)
 	}
@@ -647,7 +626,7 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 	// Single side off: no 0 written, other side still set.
 	e = testEngine()
 	e.saved.HY2Up, e.saved.HY2Down = "0", "100"
-	if got := hy2link(e); strings.Contains(got, "upmbps") || strings.Contains(got, "&up=") ||
+	if got := hy2Link(t, e); strings.Contains(got, "upmbps") || strings.Contains(got, "&up=") ||
 		!strings.Contains(got, "&downmbps=100") || !strings.Contains(got, "&down=100") {
 		t.Fatalf("up off must ship down only: %s", got)
 	}
@@ -660,7 +639,7 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 	// Both off: no mbps in link, ignore_client_bandwidth on.
 	e = testEngine()
 	e.saved.HY2Up, e.saved.HY2Down = "0", "0"
-	if got := hy2link(e); strings.Contains(got, "mbps") || strings.Contains(got, "&up=") || strings.Contains(got, "&down=") {
+	if got := hy2Link(t, e); strings.Contains(got, "mbps") || strings.Contains(got, "&up=") || strings.Contains(got, "&down=") {
 		t.Fatalf("both off must ship no bandwidth params: %s", got)
 	}
 	if in := hy2InboundCfg(t, e); in["ignore_client_bandwidth"] != true {
@@ -675,7 +654,7 @@ func TestHY2BandwidthSavedAndInbound(t *testing.T) {
 	t.Setenv("HY2_UP_MBPS", "150")
 	t.Setenv("HY2_DOWN_MBPS", "100")
 	e = testEngine()
-	if got := hy2link(e); !strings.Contains(got, "&upmbps=150") || !strings.Contains(got, "&downmbps=100") ||
+	if got := hy2Link(t, e); !strings.Contains(got, "&upmbps=150") || !strings.Contains(got, "&downmbps=100") ||
 		!strings.Contains(got, "&up=150") || !strings.Contains(got, "&down=100") {
 		t.Fatalf("env 150/100 must ship up150/down100 both spellings: %s", got)
 	}
@@ -790,10 +769,7 @@ func TestClashEndpointFormat(t *testing.T) {
 	e := testEngine()
 	h := e.handler()
 	get := func(path string) (int, string, string) {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.RemoteAddr = "127.0.0.1:12345"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := serveReq(h, http.MethodGet, path, nil, func(r *http.Request) { r.RemoteAddr = "127.0.0.1:12345" })
 		return rec.Code, rec.Header().Get("Content-Type"), rec.Body.String()
 	}
 	code, ct, body := get("/zhkarc?format=clash")
@@ -867,9 +843,8 @@ func TestBrowserGateAndURL(t *testing.T) {
 		t.Fatal("empty dir must find nothing")
 	}
 	p := filepath.Join(dir, "chromium")
-	if err := os.WriteFile(p, []byte("x"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, p, []byte("x"))
+	_ = os.Chmod(p, 0o755)
 	if findBrowserIn([]string{dir}) != p {
 		t.Fatal("workdir chromium must be found")
 	}
@@ -976,26 +951,14 @@ func TestUnzipBrowserRejectsUnsafeAndDuplicatePaths(t *testing.T) {
 	makeZip := func(t *testing.T, names ...string) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "test.zip")
-		f, err := os.Create(path)
-		if err != nil {
-			t.Fatal(err)
-		}
+		f := must(os.Create(path))
 		zw := zip.NewWriter(f)
 		for _, name := range names {
-			w, err := zw.Create(name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := w.Write([]byte("x")); err != nil {
-				t.Fatal(err)
-			}
+			w := must(zw.Create(name))
+			must(w.Write([]byte("x")))
 		}
-		if err := zw.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.Close(); err != nil {
-			t.Fatal(err)
-		}
+		mustOK(zw.Close())
+		mustOK(f.Close())
 		return path
 	}
 	for _, tc := range []struct {
@@ -1020,26 +983,14 @@ func TestUnzipBrowserRejectsUnsafeAndDuplicatePaths(t *testing.T) {
 	}
 	t.Run("special-entry", func(t *testing.T) {
 		archivePath := filepath.Join(t.TempDir(), "special.zip")
-		archive, err := os.Create(archivePath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		archive := must(os.Create(archivePath))
 		zw := zip.NewWriter(archive)
 		h := &zip.FileHeader{Name: "browser/link"}
 		h.SetMode(os.ModeSymlink | 0o777)
-		w, err := zw.CreateHeader(h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := w.Write([]byte("../../outside")); err != nil {
-			t.Fatal(err)
-		}
-		if err := zw.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := archive.Close(); err != nil {
-			t.Fatal(err)
-		}
+		w := must(zw.CreateHeader(h))
+		must(w.Write([]byte("../../outside")))
+		mustOK(zw.Close())
+		mustOK(archive.Close())
 		if err := unzipBrowser(archivePath, t.TempDir()); err == nil {
 			t.Fatal("special archive entry accepted")
 		}
@@ -1069,25 +1020,13 @@ func TestBrowserLibFill(t *testing.T) {
 		t.Fatalf("closure wrong: %v", got)
 	}
 	// Synthetic .deb: ar wrapping data.tar.gz with a lib + symlink.
-	var tarBuf bytes.Buffer
-	gz := gzip.NewWriter(&tarBuf)
-	tw := tar.NewWriter(gz)
-	body := []byte("ELF-fake")
-	_ = tw.WriteHeader(&tar.Header{Name: "./usr/lib/x86_64-linux-gnu/libnspr4.so.0", Mode: 0o644, Size: int64(len(body))})
-	_, _ = tw.Write(body)
-	_ = tw.WriteHeader(&tar.Header{Name: "./usr/lib/x86_64-linux-gnu/libnspr4.so", Typeflag: tar.TypeSymlink, Linkname: "libnspr4.so.0"})
-	_ = tw.WriteHeader(&tar.Header{Name: "./usr/share/doc/readme", Mode: 0o644, Size: 1})
-	_, _ = tw.Write([]byte("x"))
-	_ = tw.Close()
-	_ = gz.Close()
-	var deb bytes.Buffer
-	deb.WriteString("!<arch>\n")
-	writeAr(&deb, "debian-binary", []byte("2.0\n"))
-	writeAr(&deb, "data.tar.gz", tarBuf.Bytes())
+	deb := buildDeb(true, []tar.Header{
+		{Name: "./usr/lib/x86_64-linux-gnu/libnspr4.so.0", Mode: 0o644},
+		{Name: "./usr/lib/x86_64-linux-gnu/libnspr4.so", Typeflag: tar.TypeSymlink, Linkname: "libnspr4.so.0"},
+		{Name: "./usr/share/doc/readme", Mode: 0o644},
+	}, []string{"ELF-fake", "", "x"})
 	libDir, fontDir := t.TempDir(), t.TempDir()
-	if err := extractDebLibs(deb.Bytes(), libDir, fontDir); err != nil {
-		t.Fatalf("extractDebLibs: %v", err)
-	}
+	mustOK(extractDebLibs(deb, libDir, fontDir))
 	if b, err := os.ReadFile(filepath.Join(libDir, "libnspr4.so.0")); err != nil || string(b) != "ELF-fake" {
 		t.Fatalf("lib not extracted: %v %q", err, b)
 	}
@@ -1100,26 +1039,14 @@ func TestBrowserLibFill(t *testing.T) {
 	// 1947 headful: deb tree extraction (Xvfb/xkb data) keeps
 	// paths, drops docs, refuses traversal; Xvfb xkbcomp path
 	// relocation is same-length.
-	var tar2 bytes.Buffer
-	gz2 := gzip.NewWriter(&tar2)
-	tw2 := tar.NewWriter(gz2)
 	xv := []byte("bin:/usr/bin\x00:end")
-	_ = tw2.WriteHeader(&tar.Header{Name: "./usr/bin/Xvfb", Mode: 0o755, Size: int64(len(xv))})
-	_, _ = tw2.Write(xv)
-	_ = tw2.WriteHeader(&tar.Header{Name: "./usr/share/X11/xkb/rules/evdev", Mode: 0o644, Size: 2})
-	_, _ = tw2.Write([]byte("ok"))
-	_ = tw2.WriteHeader(&tar.Header{Name: "./usr/share/doc/xvfb/readme", Mode: 0o644, Size: 1})
-	_, _ = tw2.Write([]byte("x"))
-	_ = tw2.Close()
-	_ = gz2.Close()
-	var deb2 bytes.Buffer
-	deb2.WriteString("!<arch>\n")
-	writeAr(&deb2, "debian-binary", []byte("2.0\n"))
-	writeAr(&deb2, "data.tar.gz", tar2.Bytes())
+	deb2 := buildDeb(true, []tar.Header{
+		{Name: "./usr/bin/Xvfb", Mode: 0o755},
+		{Name: "./usr/share/X11/xkb/rules/evdev", Mode: 0o644},
+		{Name: "./usr/share/doc/xvfb/readme", Mode: 0o644},
+	}, []string{string(xv), "ok", "x"})
 	xroot := t.TempDir()
-	if err := extractDebTree(deb2.Bytes(), xroot); err != nil {
-		t.Fatalf("extractDebTree: %v", err)
-	}
+	mustOK(extractDebTree(deb2, xroot))
 	if b, err := os.ReadFile(filepath.Join(xroot, "usr/share/X11/xkb/rules/evdev")); err != nil || string(b) != "ok" {
 		t.Fatalf("xkb data not extracted: %v %q", err, b)
 	}
@@ -1140,20 +1067,11 @@ func uploadRequest(t *testing.T, files map[string]string) *http.Request {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	for name, content := range files {
-		w, err := mw.CreateFormFile("file", name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := w.Write([]byte(content)); err != nil {
-			t.Fatal(err)
-		}
+		w := must(mw.CreateFormFile("file", name))
+		must(w.Write([]byte(content)))
 	}
-	if err := mw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	r := httptest.NewRequest(http.MethodPost, "/x", &buf)
-	r.Header.Set("Content-Type", mw.FormDataContentType())
-	return r
+	mustOK(mw.Close())
+	return mkReq(http.MethodPost, "/x", &buf, func(r *http.Request) { r.Header.Set("Content-Type", mw.FormDataContentType()) })
 }
 
 func TestConsoleUpload(t *testing.T) {
@@ -1167,26 +1085,18 @@ func TestConsoleUpload(t *testing.T) {
 		t.Fatalf("content %q", raw)
 	}
 	// Traversal name is reduced to its base name inside dir.
-	if _, _, err := consoleUpload(uploadRequest(t, map[string]string{"../../evil.txt": "x"}), dir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "evil.txt")); err != nil {
-		t.Fatal("evil.txt must land inside dir as base name")
-	}
+	must2(consoleUpload(uploadRequest(t, map[string]string{"../../evil.txt": "x"}), dir))
+	must(os.Stat(filepath.Join(dir, "evil.txt")))
 	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "evil.txt")); !os.IsNotExist(err) {
 		t.Fatal("upload escaped the target directory")
 	}
 	// Uploading over a symlink replaces the link, not target.
 	outside := filepath.Join(t.TempDir(), "victim.txt")
-	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, outside, []byte("keep"))
 	if err := os.Symlink(outside, filepath.Join(dir, "link.txt")); err != nil {
 		t.Skip("symlink unsupported")
 	}
-	if _, _, err := consoleUpload(uploadRequest(t, map[string]string{"link.txt": "new"}), dir); err != nil {
-		t.Fatal(err)
-	}
+	must2(consoleUpload(uploadRequest(t, map[string]string{"link.txt": "new"}), dir))
 	if raw, _ := os.ReadFile(outside); string(raw) != "keep" {
 		t.Fatal("symlink target was overwritten")
 	}
@@ -1298,30 +1208,17 @@ func TestParseProcNet1949(t *testing.T) {
 // files (dropping .chk silently killed HTTPS: SSL handshake
 // failed net_error -3), certs land in ../certs.
 func TestExtractDebChkCert1950(t *testing.T) {
-	var tarBuf bytes.Buffer
-	gz := gzip.NewWriter(&tarBuf)
-	tw := tar.NewWriter(gz)
-	for name, body := range map[string]string{
-		"./usr/lib/x86_64-linux-gnu/nss/libsoftokn3.so":  "so",
-		"./usr/lib/x86_64-linux-gnu/nss/libsoftokn3.chk": "chk",
-		"./usr/share/ca-certificates/mozilla/Root.crt":   "cert",
-	} {
-		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body))})
-		_, _ = tw.Write([]byte(body))
-	}
-	_ = tw.Close()
-	_ = gz.Close()
-	var deb bytes.Buffer
-	deb.WriteString("!<arch>\n")
-	writeAr(&deb, "data.tar.gz", tarBuf.Bytes())
+	deb := buildDeb(false, []tar.Header{
+		{Name: "./usr/lib/x86_64-linux-gnu/nss/libsoftokn3.so", Mode: 0o644},
+		{Name: "./usr/lib/x86_64-linux-gnu/nss/libsoftokn3.chk", Mode: 0o644},
+		{Name: "./usr/share/ca-certificates/mozilla/Root.crt", Mode: 0o644},
+	}, []string{"so", "chk", "cert"})
 	base := t.TempDir()
 	libDir := filepath.Join(base, "libs")
 	fontDir := filepath.Join(base, "fonts")
 	_ = os.MkdirAll(libDir, 0o755)
 	_ = os.MkdirAll(fontDir, 0o755)
-	if err := extractDebLibs(deb.Bytes(), libDir, fontDir); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(extractDebLibs(deb, libDir, fontDir))
 	if b, err := os.ReadFile(filepath.Join(libDir, "libsoftokn3.chk")); err != nil || string(b) != "chk" {
 		t.Fatalf("chk dropped: %v %q", err, b)
 	}
@@ -1389,40 +1286,6 @@ func TestXkbcompWrapper1951(t *testing.T) {
 // died in NSS init (FATAL nss_error=-8023, king 1954) while
 // local runs were masked by the system copy.
 func TestExtractDebFreeblSelfLoop1955(t *testing.T) {
-	build := func(entries []tar.Header, bodies []string) []byte {
-		var tarBuf bytes.Buffer
-		gz := gzip.NewWriter(&tarBuf)
-		tw := tar.NewWriter(gz)
-		for i, h := range entries {
-			hdr := h
-			if hdr.Typeflag == tar.TypeReg {
-				hdr.Size = int64(len(bodies[i]))
-			}
-			_ = tw.WriteHeader(&hdr)
-			if hdr.Typeflag == tar.TypeReg {
-				_, _ = tw.Write([]byte(bodies[i]))
-			}
-		}
-		_ = tw.Close()
-		_ = gz.Close()
-		var deb bytes.Buffer
-		deb.WriteString("!<arch>\n")
-		data := tarBuf.Bytes()
-		hdr := "data.tar.gz"
-		for len(hdr) < 16 {
-			hdr += " "
-		}
-		size := fmt.Sprint(len(data))
-		for len(size) < 10 {
-			size += " "
-		}
-		deb.WriteString(hdr + "0           0     0     100644  " + size + "`\n")
-		deb.Write(data)
-		if len(data)%2 == 1 {
-			deb.WriteByte('\n')
-		}
-		return deb.Bytes()
-	}
 	arch := "./usr/lib/x86_64-linux-gnu/"
 	nss := arch + "nss/"
 	cases := [][]tar.Header{
@@ -1451,10 +1314,8 @@ func TestExtractDebFreeblSelfLoop1955(t *testing.T) {
 		if ci == 1 {
 			bodies = []string{"", "real-so", "", "real-chk"}
 		}
-		deb := build(entries, bodies)
-		if err := extractDebLibs(deb, libDir, fontDir); err != nil {
-			t.Fatalf("case %d: %v", ci, err)
-		}
+		deb := buildDeb(false, entries, bodies)
+		mustOK(extractDebLibs(deb, libDir, fontDir))
 		for name, want := range map[string]string{
 			"libfreebl3.so": "real-so", "libfreebl3.chk": "real-chk",
 		} {
@@ -1618,40 +1479,13 @@ func TestBrowserStream1962(t *testing.T) {
 }
 
 func TestExtractDebTreeEscape1963(t *testing.T) {
-	mkDeb := func(entries []struct {
-		name, link, body string
-		typ              byte
-	}) []byte {
-		var tarBuf bytes.Buffer
-		gz := gzip.NewWriter(&tarBuf)
-		tw := tar.NewWriter(gz)
-		for _, en := range entries {
-			h := &tar.Header{Name: en.name, Mode: 0o644, Typeflag: en.typ, Linkname: en.link}
-			if en.typ == tar.TypeReg {
-				h.Size = int64(len(en.body))
-			}
-			_ = tw.WriteHeader(h)
-			if en.body != "" {
-				_, _ = tw.Write([]byte(en.body))
-			}
-		}
-		_ = tw.Close()
-		_ = gz.Close()
-		var deb bytes.Buffer
-		deb.WriteString("!<arch>\n")
-		writeAr(&deb, "data.tar.gz", tarBuf.Bytes())
-		return deb.Bytes()
-	}
 	dest := t.TempDir()
 	outside := t.TempDir()
 	// Escaping relative symlink + write through it.
-	deb := mkDeb([]struct {
-		name, link, body string
-		typ              byte
-	}{
-		{"./usr/bin/evil", "../../../" + filepath.Base(outside), "", tar.TypeSymlink},
-		{"./usr/bin/evil/pwn", "", "x", tar.TypeReg},
-	})
+	deb := buildDeb(false, []tar.Header{
+		{Name: "./usr/bin/evil", Mode: 0o644, Typeflag: tar.TypeSymlink, Linkname: "../../../" + filepath.Base(outside)},
+		{Name: "./usr/bin/evil/pwn", Mode: 0o644, Typeflag: tar.TypeReg},
+	}, []string{"", "x"})
 	_ = extractDebTree(deb, dest)
 	if _, err := os.Stat(filepath.Join(outside, "pwn")); !os.IsNotExist(err) {
 		t.Fatal("extractDebTree wrote outside dest via symlink")
@@ -1660,10 +1494,9 @@ func TestExtractDebTreeEscape1963(t *testing.T) {
 	dest2 := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(dest2, "usr", "bin"), 0o755)
 	_ = os.Symlink(outside, filepath.Join(dest2, "usr", "bin", "pre"))
-	deb2 := mkDeb([]struct {
-		name, link, body string
-		typ              byte
-	}{{"./usr/bin/pre/pwn2", "", "x", tar.TypeReg}})
+	deb2 := buildDeb(false, []tar.Header{
+		{Name: "./usr/bin/pre/pwn2", Mode: 0o644, Typeflag: tar.TypeReg},
+	}, []string{"x"})
 	if err := extractDebTree(deb2, dest2); err == nil {
 		t.Fatal("pre-planted symlink escape accepted")
 	}
@@ -1672,16 +1505,11 @@ func TestExtractDebTreeEscape1963(t *testing.T) {
 	}
 	// In-tree relative symlink still works.
 	dest3 := t.TempDir()
-	deb3 := mkDeb([]struct {
-		name, link, body string
-		typ              byte
-	}{
-		{"./usr/lib/libx.so.0", "", "ELF", tar.TypeReg},
-		{"./usr/bin/x", "../lib/libx.so.0", "", tar.TypeSymlink},
-	})
-	if err := extractDebTree(deb3, dest3); err != nil {
-		t.Fatalf("in-tree symlink deb: %v", err)
-	}
+	deb3 := buildDeb(false, []tar.Header{
+		{Name: "./usr/lib/libx.so.0", Mode: 0o644, Typeflag: tar.TypeReg},
+		{Name: "./usr/bin/x", Mode: 0o644, Typeflag: tar.TypeSymlink, Linkname: "../lib/libx.so.0"},
+	}, []string{"ELF", ""})
+	mustOK(extractDebTree(deb3, dest3))
 	if target, err := os.Readlink(filepath.Join(dest3, "usr", "bin", "x")); err != nil || target != "../lib/libx.so.0" {
 		t.Fatalf("in-tree symlink wrong: %v %q", err, target)
 	}
@@ -1766,27 +1594,17 @@ func TestConsoleFileListCapsAndSortsLargeDirectory(t *testing.T) {
 	dir := t.TempDir()
 	for i := 599; i >= 0; i-- {
 		name := fmt.Sprintf("item-%04d", i)
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		mustWrite(t, filepath.Join(dir, name), []byte("x"))
 	}
-	got, err := consoleFileList(dir, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := json.Marshal(got)
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := must(consoleFileList(dir, ""))
+	raw := must(json.Marshal(got))
 	var decoded struct {
 		Items []struct {
 			Name string `json:"name"`
 		} `json:"items"`
 		Truncated bool `json:"truncated"`
 	}
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(raw, &decoded))
 	if len(decoded.Items) != 500 || !decoded.Truncated {
 		t.Fatalf("directory page items=%d truncated=%v, want 500/true", len(decoded.Items), decoded.Truncated)
 	}
@@ -1804,10 +1622,7 @@ func TestWSDialVerifiesLoopbackAndHandshake(t *testing.T) {
 	}
 
 	t.Run("valid", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
+		ln := must(net.Listen("tcp", "127.0.0.1:0"))
 		defer ln.Close()
 		serverErr := make(chan error, 1)
 		go func() {
@@ -1836,10 +1651,7 @@ func TestWSDialVerifiesLoopbackAndHandshake(t *testing.T) {
 				_, _ = io.Copy(io.Discard, rd)
 			}
 		}()
-		c, err := wsDial("ws://" + ln.Addr().String() + "/devtools/page/1")
-		if err != nil {
-			t.Fatal(err)
-		}
+		c := must(wsDial("ws://" + ln.Addr().String() + "/devtools/page/1"))
 		if err := <-serverErr; err != nil {
 			_ = c.conn.Close()
 			t.Fatal(err)
@@ -1853,10 +1665,7 @@ func TestWSDialVerifiesLoopbackAndHandshake(t *testing.T) {
 	})
 
 	t.Run("bad-accept", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
+		ln := must(net.Listen("tcp", "127.0.0.1:0"))
 		defer ln.Close()
 		serverErr := make(chan error, 1)
 		go func() {
@@ -1876,9 +1685,7 @@ func TestWSDialVerifiesLoopbackAndHandshake(t *testing.T) {
 			_ = c.conn.Close()
 			t.Fatal("invalid websocket accept value accepted")
 		}
-		if err := <-serverErr; err != nil {
-			t.Fatal(err)
-		}
+		mustOK(<-serverErr)
 	})
 }
 
@@ -1891,9 +1698,7 @@ func TestDebIndexProvidesReplacement(t *testing.T) {
 		fmt.Fprintf(&b, "Package: p%d\nVersion: 1\nFilename: pool/p%d.deb\nProvides: v%d\n\n", i, i, i)
 	}
 	start := time.Now()
-	if err := parseDebIndex(strings.NewReader(b.String()), idx); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(parseDebIndex(strings.NewReader(b.String()), idx))
 	if time.Since(start) > 5*time.Second {
 		t.Fatalf("parseDebIndex too slow: %v", time.Since(start))
 	}
@@ -1919,12 +1724,12 @@ func TestBrowserCmdlineExactBoundary(t *testing.T) {
 
 func TestNormalizeBrowserURLBoundary(t *testing.T) {
 	cases := map[string]string{
-		"localhost.evil.com":     "https://localhost.evil.com",
-		"127.0.0.1.evil.com":     "https://127.0.0.1.evil.com",
-		"localhost:8080/x":       "http://localhost:8080/x",
-		"127.0.0.1:8080":         "http://127.0.0.1:8080",
-		"192.168.1.5/admin":      "http://192.168.1.5/admin",
-		"example.com":            "https://example.com",
+		"localhost.evil.com": "https://localhost.evil.com",
+		"127.0.0.1.evil.com": "https://127.0.0.1.evil.com",
+		"localhost:8080/x":   "http://localhost:8080/x",
+		"127.0.0.1:8080":     "http://127.0.0.1:8080",
+		"192.168.1.5/admin":  "http://192.168.1.5/admin",
+		"example.com":        "https://example.com",
 	}
 	for in, want := range cases {
 		if got := normalizeBrowserURL(in); got != want {
@@ -1936,45 +1741,30 @@ func TestNormalizeBrowserURLBoundary(t *testing.T) {
 func TestCleanupSkipsProfileBak(t *testing.T) {
 	dir := t.TempDir()
 	bak := filepath.Join(dir, browserProfileDir+".bak")
-	if err := os.MkdirAll(bak, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(os.MkdirAll(bak, 0o755))
 	old := filepath.Join(bak, "chrome.log")
-	if err := os.WriteFile(old, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, old, []byte("x"))
 	past := time.Now().Add(-30 * 24 * time.Hour)
 	_ = os.Chtimes(old, past, past)
 	cleanupOldFiles(dir, time.Now())
-	if _, err := os.Stat(old); err != nil {
-		t.Fatal("cache-profile.bak contents cleaned")
-	}
+	must(os.Stat(old))
 }
 
 func TestResolveConsoleDeleteSymlink(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	outside := filepath.Join(t.TempDir(), "target.txt")
-	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, outside, []byte("keep"))
 	for name, target := range map[string]string{
 		"ext-link": outside, "broken-link": filepath.Join(dir, "nope"),
 	} {
-		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
-			t.Fatal(err)
-		}
+		mustOK(os.Symlink(target, filepath.Join(dir, name)))
 		full, rel, err := resolveConsoleDeletePath(name)
 		if err != nil || rel != name {
 			t.Fatalf("delete resolve %s: %v %q", name, err, rel)
 		}
-		if err := os.Remove(full); err != nil {
-			t.Fatal(err)
-		}
+		mustOK(os.Remove(full))
 	}
-	if _, err := os.Stat(outside); err != nil {
-		t.Fatal("symlink target deleted")
-	}
+	must(os.Stat(outside))
 }
 
 func TestConsoleJS1969Guards(t *testing.T) {
@@ -2043,9 +1833,7 @@ func TestTGChunkResumeAndGetUpdatesOffset(t *testing.T) {
 	if err := e2.tgSend(long); err == nil {
 		t.Fatal("first tgSend should fail on chunk 2")
 	}
-	if err := e2.tgSend(long); err != nil {
-		t.Fatalf("resume tgSend: %v", err)
-	}
+	mustOK(e2.tgSend(long))
 	first := 0
 	for _, text := range sent {
 		if strings.Contains(text, "FIRST") {

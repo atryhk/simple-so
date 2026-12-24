@@ -34,6 +34,7 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -200,11 +201,18 @@ func legacySettingsNames(base string) []string {
 // load before the state (and its variant salt), so the suffix
 // cannot be salt-derived here; scan-sharing is what keeps the
 // settings/launcher/misc names on one suffix.
-func deploymentSuffix() string {
-	for _, base := range []string{launcherBase, "launcher", settingsBase, "settings", "cache"} {
+func suffixFromBases(bases []string) string {
+	for _, base := range bases {
 		if _, suffix, found := findVariantFile(base, "dat"); found {
 			return suffix
 		}
+	}
+	return ""
+}
+
+func deploymentSuffix() string {
+	if suffix := suffixFromBases([]string{launcherBase, "launcher", settingsBase, "settings", "cache"}); suffix != "" {
+		return suffix
 	}
 	return randomHex(3)
 }
@@ -227,17 +235,10 @@ func encodeForSuffix(suffix, base string, plain []byte) []byte {
 // (They no longer sit under a live variant name, so discovery
 // never picks them again.)
 func removeVariantDuplicates(base, keepPath string) {
-	entries, err := os.ReadDir(stateDir())
-	if err != nil {
-		return
-	}
-	for _, en := range entries {
-		m := variantFileRe.FindStringSubmatch(en.Name())
-		if m == nil || m[1] != base || m[3] != "dat" {
-			continue
-		}
-		if p := filepath.Join(stateDir(), en.Name()); p != keepPath {
-			preserveBadFile(p)
+	cands, _ := scanVariantFiles(base, "dat")
+	for _, c := range cands {
+		if c.path != keepPath {
+			preserveBadFile(c.path)
 		}
 	}
 }
@@ -261,6 +262,14 @@ func sweepOldVariantBase(base string) {
 			preserveBadFile(path)
 		}
 	}
+}
+
+// cleanupSettingsCopies sets legacy, previous-base and
+// other-suffix copies aside once the current file is known good.
+func cleanupSettingsCopies(base, keepPath string) {
+	removeLegacySettings(base)
+	sweepOldVariantBase(base)
+	removeVariantDuplicates(base, keepPath)
 }
 
 func removeLegacySettings(base string) {
@@ -290,33 +299,36 @@ func settingsMAC(s settings) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
-func decodeSettings(path string, raw []byte) (settings, []byte, bool) {
+// parseSettings is the pure acceptance test shared by
+// decodeSettings (preserve/log on failure) and
+// settingsDecodable (backup rotation gate).
+func parseSettings(raw []byte) (settings, []byte, bool) {
 	var s settings
 	plain, derr := decodeBlob(raw)
-	macBad := derr == nil && json.Unmarshal(plain, &s) == nil &&
-		s.MAC != "" && !hmac.Equal([]byte(settingsMAC(s)), []byte(s.MAC))
-	if derr != nil || json.Unmarshal(plain, &s) != nil || macBad {
-		if bad := preserveBadFile(path); bad != "" {
-			logf("%s: saved settings unreadable, kept a backup copy", currentLogPrefix())
-		} else {
-			logf("%s: saved settings unreadable and could not be backed up", currentLogPrefix())
-		}
+	if derr != nil || json.Unmarshal(plain, &s) != nil {
+		return settings{}, nil, false
+	}
+	if s.MAC != "" && !hmac.Equal([]byte(settingsMAC(s)), []byte(s.MAC)) {
 		return settings{}, nil, false
 	}
 	return s, plain, true
 }
 
-// settingsDecodable is the pure (no preserve/log side
-// effects) form of decodeSettings' acceptance test, for
-// deciding whether the current file is worth rotating into
-// the .prev backup slot.
-func settingsDecodable(raw []byte) bool {
-	var s settings
-	plain, derr := decodeBlob(raw)
-	if derr != nil || json.Unmarshal(plain, &s) != nil {
-		return false
+func decodeSettings(path string, raw []byte) (settings, []byte, bool) {
+	if s, plain, ok := parseSettings(raw); ok {
+		return s, plain, true
 	}
-	return s.MAC == "" || hmac.Equal([]byte(settingsMAC(s)), []byte(s.MAC))
+	if bad := preserveBadFile(path); bad != "" {
+		logf("%s: saved settings unreadable, kept a backup copy", currentLogPrefix())
+	} else {
+		logf("%s: saved settings unreadable and could not be backed up", currentLogPrefix())
+	}
+	return settings{}, nil, false
+}
+
+func settingsDecodable(raw []byte) bool {
+	_, _, ok := parseSettings(raw)
+	return ok
 }
 
 // rotateSettingsBackup copies the current settings file to
@@ -423,15 +435,11 @@ func loadSettingsFile(name string) settings {
 			if err := writeFileAtomic(mainPath, raw); err != nil {
 				logf("%s: saved settings backup restore could not be written", currentLogPrefix())
 			}
-			removeLegacySettings(base)
-			sweepOldVariantBase(base)
-			removeVariantDuplicates(base, mainPath)
+			cleanupSettingsCopies(base, mainPath)
 			return s
 		}
 		if !cand.legacy {
-			removeLegacySettings(base)
-			sweepOldVariantBase(base)
-			removeVariantDuplicates(base, cand.path)
+			cleanupSettingsCopies(base, cand.path)
 			return s
 		}
 		// Migrate forward onto the deployment suffix. The
@@ -443,9 +451,7 @@ func loadSettingsFile(name string) settings {
 		}
 		dest := variantFilePath(base, "dat", suffix)
 		if writeFileAtomic(dest, encodeForSuffix(suffix, base, plain)) == nil {
-			removeLegacySettings(base)
-			sweepOldVariantBase(base)
-			removeVariantDuplicates(base, dest)
+			cleanupSettingsCopies(base, dest)
 		}
 		return s
 	}
@@ -516,9 +522,7 @@ func savePrefs(s settings) error {
 	if _, err := os.Stat(path + ".prev"); os.IsNotExist(err) {
 		_ = writeFileAtomic(path+".prev", enc)
 	}
-	removeLegacySettings(settingsBase)
-	sweepOldVariantBase(settingsBase)
-	removeVariantDuplicates(settingsBase, path)
+	cleanupSettingsCopies(settingsBase, path)
 	return nil
 }
 
@@ -876,13 +880,7 @@ func effectiveFrom(saved, launcher settings) effectiveConfig {
 	if !validFP(fp) {
 		fp = "chrome"
 	}
-	fronts := []frontEntry{{strings.Join([]string{"www.", "wto", ".org"}, ""), 443}}
-	if parsed, bad := parsePreferredList(get("preferred")); bad == 0 && len(parsed) > 0 {
-		if len(parsed) > maxPreferredFronts {
-			parsed = parsed[:maxPreferredFronts]
-		}
-		fronts = parsed
-	}
+	fronts := frontsFromValue(get("preferred"))
 	dns := get("dns")
 	return effectiveConfig{
 		SNI: sni, DNS: dns, DNSSystem: strings.EqualFold(dns, "system"),
@@ -1001,24 +999,11 @@ func editDistanceLE2(a, b string) bool {
 			if a[i-1] == b[j-1] {
 				cost = 0
 			}
-			cur[j] = min3(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
 		}
 		prev = cur
 	}
 	return prev[lb] <= 2
-}
-
-func min3(a, b, c int) int {
-	if a < b {
-		if a < c {
-			return a
-		}
-		return c
-	}
-	if b < c {
-		return b
-	}
-	return c
 }
 
 // envNearMissDiag names unknown env keys that look like typos
@@ -1331,7 +1316,13 @@ func normalizePreferredList(raw string) string {
 // falls back to the default rather than publishing dead
 // links; console saves reject invalid values up front.
 func (e *engine) preferredFronts() []frontEntry {
-	if fronts, bad := parsePreferredList(e.cfg("preferred")); bad == 0 && len(fronts) > 0 {
+	return frontsFromValue(e.cfg("preferred"))
+}
+
+// frontsFromValue parses a preferred list, falling back to
+// the standing front on 443 for empty/invalid values.
+func frontsFromValue(v string) []frontEntry {
+	if fronts, bad := parsePreferredList(v); bad == 0 && len(fronts) > 0 {
 		if len(fronts) > maxPreferredFronts {
 			fronts = fronts[:maxPreferredFronts]
 		}
@@ -1401,19 +1392,6 @@ func (e *engine) tunnelProbeSource() string {
 		return "env"
 	}
 	return "default"
-}
-
-func tunnelProbeEffective(v *bool, launcher *bool) bool {
-	if v != nil {
-		return *v
-	}
-	if launcher != nil {
-		return *launcher
-	}
-	if b, ok := envBoolDiag("ARGO_PROBE"); ok {
-		return b
-	}
-	return false
 }
 
 // tunnelGuardMode is the one-line mode statement for logs and
@@ -2482,16 +2460,7 @@ func readCPUMax(path string) float64 {
 //	  with the 256-tier soft still capped at 240MB
 //	  (512->496, 1G->1000, 3222->3198: 16-24MB headroom
 //	  at 256MB+ caps).
-func clampHeadroom(h, lo, hi int) int {
-	if h < lo {
-		return lo
-	}
-	if h > hi {
-		return hi
-	}
-	return h
-}
-
+//
 // autoSoftMB is the auto-mode soft limit. It must be
 // monotonic in the cap: a bigger panel never gets a
 // smaller soft limit (asserted 16MB..16G in tests).
@@ -2509,13 +2478,13 @@ func clampHeadroom(h, lo, hi int) int {
 func autoSoftMB(limitMB int) int {
 	switch {
 	case limitMB < 128:
-		return limitMB - clampHeadroom(limitMB/8, 18, 32)
+		return limitMB - min(max(limitMB/8, 18), 32)
 	case limitMB == 128:
 		return 120
 	case limitMB <= survivalMaxMB:
-		return limitMB - clampHeadroom(limitMB/16, 8, 32)
+		return limitMB - min(max(limitMB/16, 8), 32)
 	default:
-		return limitMB - clampHeadroom(limitMB/16, 10, 32)
+		return limitMB - min(max(limitMB/16, 10), 32)
 	}
 }
 
@@ -2524,7 +2493,7 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 	case "eco":
 		softMB, gcPercent = limitMB*3/4, 50
 	case "balanced":
-		softMB, gcPercent = limitMB-clampHeadroom(limitMB/6, 18, 48), 75
+		softMB, gcPercent = limitMB-min(max(limitMB/6, 18), 48), 75
 		// Never above auto: clamping to auto soft keeps
 		// balanced the smaller-footprint mode via its
 		// lower GC target and preserves the mode ordering
@@ -2545,7 +2514,7 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 		if limitMB <= 128 {
 			softMB = limitMB - 6
 		} else {
-			softMB = limitMB - clampHeadroom(limitMB/32, 6, 24)
+			softMB = limitMB - min(max(limitMB/32, 6), 24)
 		}
 		if memTierMB(limitMB) == 256 && softMB > 240 {
 			softMB = 240
@@ -2849,10 +2818,7 @@ func (e *engine) rotateEndpoints(endpoints []string) []string {
 	if off == 0 {
 		return endpoints
 	}
-	out := make([]string, 0, len(endpoints))
-	out = append(out, endpoints[off:]...)
-	out = append(out, endpoints[:off]...)
-	return out
+	return slices.Concat(endpoints[off:], endpoints[:off])
 }
 
 func (e *engine) fetchCountry(client *http.Client, endpoints []string) string {
@@ -2965,17 +2931,6 @@ func (e *engine) waitCountryDelay(d time.Duration) bool {
 	case <-time.After(d):
 		return true
 	}
-}
-
-// settleCountry records the outcome once for the bounded wait:
-// success caches the code, failure just releases the gate. A
-// late success after a failure settle still lands and
-// republishes. Publishing happens outside the lock.
-func (e *engine) settleCountry(cc string) {
-	e.mu.Lock()
-	gen := e.countryGen
-	e.mu.Unlock()
-	e.settleCountryGen(cc, gen)
 }
 
 // settleCountryGen records a result for one re-arm
@@ -3294,7 +3249,6 @@ func tgAPIBase() string {
 // ones (network, 429, 5xx) retry with backoff, honouring the
 // API's retry_after when given.
 type tgError struct {
-	status     int
 	permanent  bool
 	retryAfter time.Duration
 	msg        string
@@ -3455,8 +3409,7 @@ func (e *engine) tgSendOne(token, chat, text string) error {
 	if resp.StatusCode == 200 {
 		return nil
 	}
-	te := &tgError{status: resp.StatusCode,
-		msg: fmt.Sprintf("status %d", resp.StatusCode)}
+	te := &tgError{msg: fmt.Sprintf("status %d", resp.StatusCode)}
 	switch resp.StatusCode {
 	case 400, 401, 403, 404:
 		te.permanent = true
@@ -3722,15 +3675,16 @@ func tgReadyText(s publishSnapshot, links []string) string {
 		title = s.prefix + " · " + title
 	}
 	b.WriteString(html.EscapeString(title))
-	fmt.Fprintf(&b, "\n直连入口\n<pre>http://%s</pre>",
-		html.EscapeString(hostPort(s.nodeHost, s.publishPort)+s.subPath))
-	if s.tunnelOn && s.tunnelHost != "" {
-		fmt.Fprintf(&b, "\n隧道入口\n<pre>https://%s</pre>", html.EscapeString(s.tunnelHost+s.subPath))
+	entry := func(label, url string) {
+		fmt.Fprintf(&b, "\n%s\n<pre>%s</pre>", label, html.EscapeString(url))
 	}
-	fmt.Fprintf(&b, "\n控制台（直连）\n<pre>http://%s</pre>",
-		html.EscapeString(hostPort(s.nodeHost, s.publishPort)+consoleBase))
+	entry("直连入口", "http://"+hostPort(s.nodeHost, s.publishPort)+s.subPath)
 	if s.tunnelOn && s.tunnelHost != "" {
-		fmt.Fprintf(&b, "\n控制台（隧道）\n<pre>https://%s</pre>", html.EscapeString(s.tunnelHost+consoleBase))
+		entry("隧道入口", "https://"+s.tunnelHost+s.subPath)
+	}
+	entry("控制台（直连）", "http://"+hostPort(s.nodeHost, s.publishPort)+consoleBase)
+	if s.tunnelOn && s.tunnelHost != "" {
+		entry("控制台（隧道）", "https://"+s.tunnelHost+consoleBase)
 	}
 	b.WriteString("\n订阅\n<pre>" + html.EscapeString(subscriptionFrom(links)) + "</pre>")
 	return b.String()
@@ -4595,14 +4549,13 @@ func runShell(cmd, cwd string, timeout time.Duration, sem chan struct{}) map[str
 	c.Dir = dir
 	c.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"HOME=" + consoleFileRoot(), "TERM=xterm", "LANG=C.UTF-8", "COLUMNS=100"}
-	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	procGroup(c)
 	c.Cancel = func() error {
 		if c.Process != nil {
 			return syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
 		}
 		return nil
 	}
-	c.WaitDelay = 2 * time.Second
 	out := &cappedBuffer{cap: 64 << 10}
 	c.Stdout, c.Stderr = out, out
 	err := c.Run()
@@ -4809,6 +4762,30 @@ func (e *engine) runClaimedCronJob(j cronJob, manual bool) {
 // (editor/upload ".tmp-<hex>", atomic-write "<file>.tmp-<pid>-
 // <hex>", browser download), so housekeeping never deletes a
 // user file that merely contains ".tmp-".
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func allLowerHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func ownTempName(name string) bool {
 	if name == ".tmp-browser-dl.zip" {
 		return true
@@ -4819,50 +4796,14 @@ func ownTempName(name string) bool {
 	if strings.HasPrefix(name, ".tmp-browser-dl-") && strings.HasSuffix(name, ".zip") {
 		mid := name[len(".tmp-browser-dl-") : len(name)-len(".zip")]
 		pid, hex, ok := strings.Cut(mid, "-")
-		if ok && pid != "" && len(hex) == 12 {
-			digits := true
-			for _, c := range pid {
-				if c < '0' || c > '9' {
-					digits = false
-				}
-			}
-			hexOK := true
-			for _, c := range hex {
-				if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-					hexOK = false
-				}
-			}
-			if digits && hexOK {
-				return true
-			}
-		}
-		return false
-	}
-	isHex := func(s string) bool {
-		if s == "" {
-			return false
-		}
-		for _, c := range s {
-			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-				return false
-			}
-		}
-		return true
+		return ok && allDigits(pid) && len(hex) == 12 && allLowerHex(hex)
 	}
 	if strings.HasPrefix(name, ".tmp-") {
-		return isHex(name[len(".tmp-"):])
+		return allLowerHex(name[len(".tmp-"):])
 	}
 	if i := strings.LastIndex(name, ".tmp-"); i > 0 {
 		pid, hex, ok := strings.Cut(name[i+len(".tmp-"):], "-")
-		if !ok || pid == "" {
-			return false
-		}
-		for _, c := range pid {
-			if c < '0' || c > '9' {
-				return false
-			}
-		}
-		return isHex(hex)
+		return ok && allDigits(pid) && allLowerHex(hex)
 	}
 	return false
 }
@@ -4876,21 +4817,11 @@ func ownBrowserTempDir(name string) bool {
 	if name == ".tmp-browser-new" {
 		return true
 	}
-	if rest, ok := strings.CutPrefix(name, ".tmp-browser-new-"); ok && rest != "" {
-		for _, c := range rest {
-			if c < '0' || c > '9' {
-				return false
-			}
-		}
-		return true
+	if rest, ok := strings.CutPrefix(name, ".tmp-browser-new-"); ok {
+		return allDigits(rest)
 	}
-	if rest, ok := strings.CutPrefix(name, ".tmp-browser-old-"); ok && len(rest) == 12 {
-		for _, c := range rest {
-			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-				return false
-			}
-		}
-		return true
+	if rest, ok := strings.CutPrefix(name, ".tmp-browser-old-"); ok {
+		return len(rest) == 12 && allLowerHex(rest)
 	}
 	return false
 }
@@ -5719,57 +5650,56 @@ func (m *browserMgr) setFrameLocked(data string) {
 // push, don't poll -- the old 120-700ms client timer capped
 // fps no matter how fast Chrome rendered). Returns the newest
 // frame snapshot; changed=false on timeout.
-func waitFrame(seq uint64, timeout time.Duration) (frame string, newSeq uint64, at time.Time, href string, changed bool) {
+type frameSnapshot struct {
+	frame string
+	jpeg  []byte
+	seq   uint64
+	at    time.Time
+	href  string
+}
+
+// waitFrameSnapshot waits for a frame newer than seq whose
+// payload (base64 frame or JPEG bytes) is present.
+func waitFrameSnapshot(seq uint64, timeout time.Duration, jpeg bool) (frameSnapshot, bool) {
 	deadline := time.Now().Add(timeout)
 	for {
 		browserState.mu.Lock()
-		frame, newSeq, at, href = browserState.frame, browserState.frameSeq,
-			browserState.frameAt, browserState.lastURL
+		snap := frameSnapshot{frame: browserState.frame, jpeg: browserState.frameJPEG,
+			seq: browserState.frameSeq, at: browserState.frameAt, href: browserState.lastURL}
 		if browserState.frameCh == nil {
 			browserState.frameCh = make(chan struct{})
 		}
 		ch := browserState.frameCh
 		browserState.mu.Unlock()
-		if newSeq != seq && frame != "" {
-			return frame, newSeq, at, href, true
+		ready := snap.frame != ""
+		if jpeg {
+			ready = len(snap.jpeg) > 0
+		}
+		if snap.seq != seq && ready {
+			return snap, true
 		}
 		left := time.Until(deadline)
 		if left <= 0 {
-			return frame, newSeq, at, href, false
+			return snap, false
 		}
 		select {
 		case <-ch:
 		case <-time.After(left):
-			return frame, newSeq, at, href, false
+			return snap, false
 		}
 	}
+}
+
+func waitFrame(seq uint64, timeout time.Duration) (frame string, newSeq uint64, at time.Time, href string, changed bool) {
+	snap, changed := waitFrameSnapshot(seq, timeout, false)
+	return snap.frame, snap.seq, snap.at, snap.href, changed
 }
 
 // waitFrameJPEG is waitFrame for the binary stream: newest
 // decoded JPEG newer than seq, changed=false on timeout.
 func waitFrameJPEG(seq uint64, timeout time.Duration) (jpeg []byte, newSeq uint64, changed bool) {
-	deadline := time.Now().Add(timeout)
-	for {
-		browserState.mu.Lock()
-		jpeg, newSeq = browserState.frameJPEG, browserState.frameSeq
-		if browserState.frameCh == nil {
-			browserState.frameCh = make(chan struct{})
-		}
-		ch := browserState.frameCh
-		browserState.mu.Unlock()
-		if newSeq != seq && len(jpeg) > 0 {
-			return jpeg, newSeq, true
-		}
-		left := time.Until(deadline)
-		if left <= 0 {
-			return jpeg, newSeq, false
-		}
-		select {
-		case <-ch:
-		case <-time.After(left):
-			return jpeg, newSeq, false
-		}
-	}
+	snap, changed := waitFrameSnapshot(seq, timeout, true)
+	return snap.jpeg, snap.seq, changed
 }
 
 func (m *browserMgr) frameSeqSnapshot() uint64 {
@@ -5791,8 +5721,8 @@ func findBrowserIn(dirs []string) string {
 	return ""
 }
 
-func downloadedBrowserPath() string {
-	matches, _ := filepath.Glob(filepath.Join(consoleFileRoot(), browserDlDir, "*", "chrome-headless-shell"))
+func downloadedPath(name string) string {
+	matches, _ := filepath.Glob(filepath.Join(consoleFileRoot(), browserDlDir, "*", name))
 	for _, m := range matches {
 		if info, err := os.Stat(m); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 			return m
@@ -5801,30 +5731,13 @@ func downloadedBrowserPath() string {
 	return ""
 }
 
-func downloadedChromePath() string {
-	matches, _ := filepath.Glob(filepath.Join(consoleFileRoot(), browserDlDir, "*", "chrome"))
-	for _, m := range matches {
-		if info, err := os.Stat(m); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return m
-		}
-	}
-	return ""
-}
+func downloadedBrowserPath() string { return downloadedPath("chrome-headless-shell") }
+func downloadedChromePath() string  { return downloadedPath("chrome") }
 
 func systemBrowserBinary() string {
 	dirs := []string{consoleFileRoot(), filepath.Join(consoleFileRoot(), "browser")}
 	dirs = append(dirs, filepath.SplitList("/usr/local/bin:/usr/bin:/bin:/opt/google/chrome")...)
 	return findBrowserIn(dirs)
-}
-
-func findBrowserBinary() string {
-	if p := systemBrowserBinary(); p != "" {
-		return p
-	}
-	if p := downloadedBrowserPath(); p != "" {
-		return p
-	}
-	return downloadedChromePath()
 }
 
 // browserBinaryFor picks a binary that can actually serve the
@@ -5991,11 +5904,8 @@ func unzipBrowser(zipPath, dest string) error {
 			_ = rc.Close()
 			return err
 		}
-		copied, copyErr := io.Copy(out, io.LimitReader(rc, expected+1))
+		copied, copyErr := copyTarEntry(out, rc, expected, browserZipMaxBytes)
 		_ = rc.Close()
-		if copyErr == nil && copied != expected {
-			copyErr = fmt.Errorf("压缩包文件大小不匹配: %s", clean)
-		}
 		if closeErr := out.Close(); copyErr == nil {
 			copyErr = closeErr
 		}
@@ -6109,6 +6019,23 @@ var errBrowserStopped = errors.New("已停止")
 // finishBusy releases the busy slot. A non-empty msg replaces
 // the progress line (error text / started); empty keeps the
 // last setDl message (install's ready line).
+// spawnBusy runs fn in a goroutine holding the busy slot;
+// fn returns the finish message. A panic still releases the
+// slot with panicMsg instead of wedging it forever.
+func spawnBusy(name, panicMsg string, fn func() string) {
+	spawn(name, func() {
+		done := false
+		defer func() {
+			if !done {
+				browserState.finishBusy(panicMsg)
+			}
+		}()
+		msg := fn()
+		done = true
+		browserState.finishBusy(msg)
+	})
+}
+
 func (m *browserMgr) finishBusy(msg string) {
 	m.mu.Lock()
 	m.dlBusy, m.starting, m.dlPct = false, false, 0
@@ -6456,14 +6383,27 @@ type debIndex struct {
 // cloned so the map never pins the whole index text (the
 // old Split(string(data)) form kept 6 full indexes alive
 // through substrings -- a 512MB-panel OOM risk).
+// providesNames extracts the virtual package names from a
+// Provides field (version qualifiers dropped).
+func providesNames(provides string) []string {
+	var out []string
+	for _, p := range strings.Split(provides, ",") {
+		if fields := strings.Fields(strings.TrimSpace(p)); len(fields) > 0 {
+			out = append(out, fields[0])
+		}
+	}
+	return out
+}
+
 func parseDebIndex(rd io.Reader, idx *debIndex) error {
 	sc := bufio.NewScanner(rd)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	var name, filename, depends, provides, sha, version string
+	reset := func() { name, filename, depends, provides, sha, version = "", "", "", "", "", "" }
 	flush := func() {
 		if name != "" && filename != "" {
 			if old, ok := idx.pkgs[name]; ok && debVersionCmp(version, old.version) < 0 {
-				name, filename, depends, provides, sha, version = "", "", "", "", "", ""
+				reset()
 				return
 			}
 			// Only a same-name replacement can orphan Provides
@@ -6471,24 +6411,20 @@ func parseDebIndex(rd io.Reader, idx *debIndex) error {
 			// package was O(pkgs x provides) (20k packages =
 			// 14.7s). Drop just the old copy's provides.
 			if old, ok := idx.pkgs[name]; ok {
-				for _, p := range strings.Split(old.provides, ",") {
-					fields := strings.Fields(strings.TrimSpace(p))
-					if len(fields) > 0 && idx.prov[fields[0]] == name {
-						delete(idx.prov, fields[0])
+				for _, p := range providesNames(old.provides) {
+					if idx.prov[p] == name {
+						delete(idx.prov, p)
 					}
 				}
 			}
 			idx.pkgs[name] = debPkg{filename: filename, depends: depends, provides: provides, sha256: sha, version: version}
-			for _, p := range strings.Split(provides, ",") {
-				fields := strings.Fields(strings.TrimSpace(p))
-				if len(fields) > 0 {
-					if _, dup := idx.prov[fields[0]]; !dup {
-						idx.prov[fields[0]] = name
-					}
+			for _, p := range providesNames(provides) {
+				if _, dup := idx.prov[p]; !dup {
+					idx.prov[p] = name
 				}
 			}
 		}
-		name, filename, depends, provides, sha, version = "", "", "", "", "", ""
+		reset()
 	}
 	for sc.Scan() {
 		line := sc.Text()
@@ -6531,8 +6467,8 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 func fetchDebIndex(client *http.Client) (*debIndex, error) {
-	arch := map[string]string{"amd64": "amd64", "arm64": "arm64"}[runtime.GOARCH]
-	if arch == "" {
+	arch := runtime.GOARCH
+	if arch != "amd64" && arch != "arm64" {
 		return nil, fmt.Errorf("架构 %s 没有可用的依赖库源", runtime.GOARCH)
 	}
 	base := "https://archive.ubuntu.com/ubuntu/"
@@ -6686,6 +6622,27 @@ func copyTarEntry(dst io.Writer, src io.Reader, expected, maxBytes int64) (int64
 	return n, nil
 }
 
+// writeExtracted writes one archive entry to target with an
+// exact-size check; a failed entry leaves no partial file.
+func writeExtracted(target string, mode os.FileMode, src io.Reader, size, maxBytes int64, excl bool) error {
+	flag := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if excl {
+		flag |= os.O_EXCL
+	}
+	out, err := os.OpenFile(target, flag, mode)
+	if err != nil {
+		return err
+	}
+	_, err = copyTarEntry(out, src, size, maxBytes)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(target)
+	}
+	return err
+}
+
 func extractDebLibs(deb []byte, libDir, fontDir string) error {
 	tr, closer, err := debTarReader(deb)
 	if err != nil {
@@ -6752,16 +6709,7 @@ func extractDebLibs(deb []byte, libDir, fontDir string) error {
 			_ = os.Symlink(filepath.Base(h.Linkname), target)
 		case tar.TypeReg, tar.TypeRegA:
 			_ = os.Remove(target)
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-			if err != nil {
-				return err
-			}
-			_, err = copyTarEntry(out, tr, h.Size, 128<<20)
-			if cerr := out.Close(); err == nil {
-				err = cerr
-			}
-			if err != nil {
-				_ = os.Remove(target)
+			if err := writeExtracted(target, 0o644, tr, h.Size, 128<<20, false); err != nil {
 				return err
 			}
 		}
@@ -6876,16 +6824,7 @@ func extractDebTree(deb []byte, dest string) error {
 			if mode == 0 {
 				mode = 0o644
 			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_EXCL, mode)
-			if err != nil {
-				return err
-			}
-			_, err = copyTarEntry(out, tr, h.Size, 256<<20)
-			if cerr := out.Close(); err == nil {
-				err = cerr
-			}
-			if err != nil {
-				_ = os.Remove(target)
+			if err := writeExtracted(target, mode, tr, h.Size, 256<<20, true); err != nil {
 				return err
 			}
 		}
@@ -6969,48 +6908,14 @@ func (idx *debIndex) installPkgs(client *http.Client, names []string) error {
 				mu.Unlock()
 				return
 			}
-			p := idx.pkgs[name]
-			var raw []byte
-			var err error
-			var status int
-			for attempt := 0; attempt < 5; attempt++ {
-				var resp *http.Response
-				resp, err = client.Get(idx.base + p.filename)
-				if err != nil {
-					continue
-				}
-				status = resp.StatusCode
-				raw, err = io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-				resp.Body.Close()
-				if err == nil && status == 200 {
-					break
-				}
-				time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
-			}
-			if err != nil && status == 0 {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = fmt.Errorf("下载 %s 失败: %v", name, err)
-				}
-				mu.Unlock()
-				return
-			}
+			raw, err := idx.fetchDeb(client, name)
 			mu.Lock()
 			defer mu.Unlock()
 			if firstErr != nil {
 				return
 			}
-			if err != nil || status != 200 {
-				firstErr = fmt.Errorf("下载 %s 失败（源返回 %d）", name, status)
-				return
-			}
-			if p.sha256 == "" {
-				firstErr = fmt.Errorf("%s 索引缺哈希，已拒绝", name)
-				return
-			}
-			sum := sha256.Sum256(raw)
-			if hex.EncodeToString(sum[:]) != p.sha256 {
-				firstErr = fmt.Errorf("%s 哈希对不上，已拒绝", name)
+			if err != nil {
+				firstErr = err
 				return
 			}
 			if err := extractDebLibs(raw, libDir, fontDir); err != nil {
@@ -7036,6 +6941,14 @@ func (idx *debIndex) installPkgs(client *http.Client, names []string) error {
 	return nil
 }
 
+// procGroup puts cmd in its own process group and bounds the
+// pipe wait, so a grandchild inheriting stdout/stderr cannot
+// hold Wait past the deadline. Wait ownership stays caller's.
+func procGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 2 * time.Second
+}
+
 func smokeBrowser(bin, root string, args ...string) (string, error) {
 	if len(args) == 0 {
 		args = []string{"--version"}
@@ -7047,7 +6960,7 @@ func smokeBrowser(bin, root string, args ...string) (string, error) {
 	// A grandchild inheriting the output pipe used to hold
 	// CombinedOutput past the context deadline forever:
 	// kill the whole group and bound the pipe wait.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	procGroup(cmd)
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -7055,7 +6968,6 @@ func smokeBrowser(bin, root string, args ...string) (string, error) {
 		}
 		return nil
 	}
-	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
@@ -7202,7 +7114,7 @@ func ensureLibs(bin, root string, client *http.Client, seeds []string, smokeArgs
 		}
 		pkg := sonamePkg[soname]
 		if pkg == "" {
-			guess := strings.TrimSuffix(strings.Split(soname, ".so")[0], "")
+			guess := strings.Split(soname, ".so")[0]
 			pkg = "lib" + strings.TrimPrefix(guess, "lib")
 		}
 		if tried[pkg] {
@@ -7428,11 +7340,9 @@ func downloadBrowser(kind string) error {
 			existing = ""
 		}
 	}
-	if existing != "" {
-		if browserStopRequested() {
-			return errBrowserStopped
-		}
-		ver, err := ensureBrowserLibs(existing, root, client)
+	// ready runs the lib/Xvfb fill loops and marks 100%.
+	ready := func(bin, prefix, suffix string) error {
+		ver, err := ensureBrowserLibs(bin, root, client)
 		if err != nil {
 			return err
 		}
@@ -7441,8 +7351,14 @@ func downloadBrowser(kind string) error {
 				return err
 			}
 		}
-		browserState.setDl(100, label+"已就绪（"+ver+"），点启动浏览器")
+		browserState.setDl(100, prefix+"（"+ver+"）"+suffix)
 		return nil
+	}
+	if existing != "" {
+		if browserStopRequested() {
+			return errBrowserStopped
+		}
+		return ready(existing, label+"已就绪", "，点启动浏览器")
 	}
 	browserState.setDl(1, "查询官方最新稳定版…")
 	resp, err := client.Get("https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json")
@@ -7573,17 +7489,8 @@ func downloadBrowser(kind string) error {
 	}
 	// Smoke it; missing system libs get auto-filled in a loop
 	// (check -> install closure -> re-check) until it runs.
-	ver, err := ensureBrowserLibs(bin, root, client)
-	if err != nil {
-		return err
-	}
-	if kind == "headful" {
-		if _, _, _, err := ensureXvfb(client); err != nil {
-			return err
-		}
-	}
-	browserState.setDl(100, label+" "+version+" 已就绪（"+ver+"），选"+map[string]string{"headful": "有头", "headless": "无头"}[kind]+"点启动浏览器")
-	return nil
+	return ready(bin, label+" "+version+" 已就绪",
+		"，选"+map[string]string{"headful": "有头", "headless": "无头"}[kind]+"点启动浏览器")
 }
 
 // browserGate is the memory floor king set: headless from
@@ -8036,8 +7943,7 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		// from another goroutine while we read the message.
 		xlog := &tailBuffer{}
 		xc.Stderr = xlog
-		xc.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		xc.WaitDelay = 2 * time.Second
+		procGroup(xc)
 		if err := xc.Start(); err != nil {
 			return fmt.Errorf("Xvfb 启动失败: %v", err)
 		}
@@ -8087,34 +7993,33 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		"--disable-backgrounding-occluded-windows",
 		"--disable-renderer-backgrounding",
 		fmt.Sprintf("--window-size=%d,%d", browserW, browserH),
-		// Start blank, prove the picture path, THEN navigate
-		// home: a slow/failed first HTTPS load (SSL -3) must
-		// not kill an otherwise healthy browser.
-		"about:blank",
 	}
+	// about:blank is appended last below: start blank, prove
+	// the picture path, THEN navigate home -- a slow/failed
+	// first HTTPS load (SSL -3) must not kill a healthy browser.
 	if perf {
 		// Full performance (king 1957): GPU rasterization on
 		// SwiftShader, threaded animation/scrolling, checker
 		// imaging -- none of the suppressors below. The rung
 		// is screenshot-proven; failure falls to compat.
-		args = append(args[:len(args)-1],
+		args = append(args,
 			"--enable-gpu-rasterization", "--enable-zero-copy",
 			"--ignore-gpu-blocklist", "--enable-features=CanvasOopRasterization",
 			"--num-raster-threads=4",
 			// 1962: no vsync/BeginFrame cap on the screencast
 			// (Xvfb/headless fake vsync throttles damage frames).
 			"--disable-frame-rate-limit", "--disable-gpu-vsync",
-			args[len(args)-1])
+		)
 	} else {
 		// Compat: force compositor stages so captureScreenshot
 		// gets a real frame, not a black surface (1949).
-		args = append(args[:len(args)-1],
+		args = append(args,
 			"--disable-gpu",
 			"--run-all-compositor-stages-before-draw",
 			"--disable-threaded-animation", "--disable-threaded-scrolling",
-			"--disable-checker-imaging", args[len(args)-1])
+			"--disable-checker-imaging")
 	}
-	args = append(args[:len(args)-1], append(append([]string{}, extraArgs...), args[len(args)-1])...)
+	args = append(args, extraArgs...)
 	if mode == "headless" {
 		args = append([]string{"--headless=new"}, args...)
 	} else {
@@ -8122,8 +8027,9 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		// no mesa dri drivers at their compiled path; pin
 		// ANGLE to the bundled SwiftShader so the surface
 		// actually draws instead of staying black.
-		args = append(args[:len(args)-1], "--use-angle=swiftshader", args[len(args)-1])
+		args = append(args, "--use-angle=swiftshader")
 	}
+	args = append(args, "about:blank")
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = root
 	cmd.Env = env
@@ -8139,8 +8045,7 @@ func (e *engine) browserStartOnce(mode string, force bool, extraArgs []string, f
 		fmt.Fprintf(f, "mode=%s filtered=%v %s\n", mode, filtered, pidInfo())
 		cmd.Stderr = io.MultiWriter(logTail, &cappedWriter{w: f, left: 256 << 10})
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = 2 * time.Second
+	procGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		if logFile != nil {
 			_ = logFile.Close()
@@ -8352,10 +8257,18 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 		browserState.mu.Lock()
 		lastURL := browserState.lastURL
 		browserState.mu.Unlock()
+		sysBin, headlessBin, chromeBin := systemBrowserBinary(), downloadedBrowserPath(), downloadedChromePath()
+		bin := sysBin
+		if bin == "" {
+			bin = headlessBin
+		}
+		if bin == "" {
+			bin = chromeBin
+		}
 		return map[string]any{"running": running, "mode": mode, "url": lastURL,
 			"saved_mode": savedMode, "script": script,
-			"binary": findBrowserBinary(), "headless_binary": downloadedBrowserPath(),
-			"chrome_binary": downloadedChromePath(), "system_binary": systemBrowserBinary(),
+			"binary": bin, "headless_binary": headlessBin,
+			"chrome_binary": chromeBin, "system_binary": sysBin,
 			"mem_limit_mb": e.memLimit(),
 			"dl_busy":      dlBusy, "dl_pct": dlPct, "dl_msg": dlMsg,
 			"dl_installed_mb": dirSizeMB(filepath.Join(consoleFileRoot(), browserDlDir))}
@@ -8374,17 +8287,9 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 			return
 		}
 		mode, force := body.Mode, body.Force
-		spawn("browser-start", func() {
-			done := false
-			defer func() {
-				if !done { // panic: never leave the slot wedged
-					browserState.finishBusy("浏览器启动中断，请重试")
-				}
-			}()
+		spawnBusy("browser-start", "浏览器启动中断，请重试", func() string {
 			if err := e.browserStart(mode, force); err != nil {
-				done = true
-				browserState.finishBusy(err.Error())
-				return
+				return err.Error()
 			}
 			// Remember the chosen mode (never auto-started on
 			// boot), only after a successful start. Merge the
@@ -8394,14 +8299,13 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 				next.BrowserMode = map[bool]string{true: "headful", false: "headless"}[mode == "headful"]
 				return nil
 			})
-			done = true
 			browserState.mu.Lock()
 			note := browserState.dlMsg
 			browserState.mu.Unlock()
 			if !strings.Contains(note, "已启动") {
 				note = "浏览器已启动"
 			}
-			browserState.finishBusy(note)
+			return note
 		})
 		_ = enc.Encode(status())
 		return
@@ -8432,19 +8336,11 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 			_ = enc.Encode(map[string]string{"error": "浏览器运行中，先停止再下载/补库（补库会覆盖运行中的共享库）"})
 			return
 		}
-		spawn("browser-install", func() {
-			done := false
-			defer func() {
-				if !done {
-					browserState.finishBusy("下载中断，请重试")
-				}
-			}()
-			msg := ""
+		spawnBusy("browser-install", "下载中断，请重试", func() string {
 			if err := downloadBrowser(kind); err != nil {
-				msg = err.Error()
+				return err.Error()
 			}
-			done = true
-			browserState.finishBusy(msg)
+			return ""
 		})
 		_ = enc.Encode(status())
 		return
@@ -8463,11 +8359,9 @@ func (e *engine) serveConsoleBrowser(w http.ResponseWriter, r *http.Request, enc
 	case "stop":
 		browserState.mu.Lock()
 		browserState.stopReq = true
-		wasStarting := browserState.starting
 		browserState.stopLocked()
 		browserState.dlMsg = "浏览器已停止"
 		browserState.mu.Unlock()
-		_ = wasStarting
 		_ = enc.Encode(status())
 		return
 	case "wipe":
@@ -9814,8 +9708,8 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 	e.mu.Lock()
 	launcherProbe := e.launcher.TunnelProbe
 	e.mu.Unlock()
-	wasOn := tunnelProbeEffective(old.TunnelProbe, launcherProbe)
-	nowOn := tunnelProbeEffective(next.TunnelProbe, launcherProbe)
+	wasOn := e.cfgBool(old.TunnelProbe, launcherProbe, []string{"ARGO_PROBE"}, false)
+	nowOn := e.cfgBool(next.TunnelProbe, launcherProbe, []string{"ARGO_PROBE"}, false)
 	if wasOn != nowOn {
 		e.mu.Lock()
 		e.tunnelGuardGen++
@@ -10001,18 +9895,8 @@ func (e *engine) rebuildCore() error {
 }
 
 func (e *engine) earlyDataOnLocked() bool {
-	// caller may or may not hold mu; read fields directly
-	s, l := e.saved.EarlyData, e.launcher.EarlyData
-	if s != nil {
-		return *s
-	}
-	if l != nil {
-		return *l
-	}
-	if v, ok := envBoolDiag("EARLY_DATA"); ok {
-		return v
-	}
-	return true // default on, paired with node ed= below
+	// caller may or may not hold mu; cfgBool reads no engine fields
+	return e.cfgBool(e.saved.EarlyData, e.launcher.EarlyData, []string{"EARLY_DATA"}, true)
 }
 
 func (e *engine) argoPortCfg() int {
@@ -10333,12 +10217,7 @@ var (
 // library on disk is temporarily a plain placeholder (whose size
 // differs from the real build).
 func existingDeploymentSuffix() string {
-	for _, base := range []string{launcherBase, "launcher", settingsBase, "settings", "misc", "cache"} {
-		if _, suffix, found := findVariantFile(base, "dat"); found {
-			return suffix
-		}
-	}
-	return ""
+	return suffixFromBases([]string{launcherBase, "launcher", settingsBase, "settings", "misc", "cache"})
 }
 
 // setLogVariant picks this deployment's log prefix/wording pool

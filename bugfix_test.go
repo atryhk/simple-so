@@ -65,12 +65,8 @@ import (
 func mkFile(t *testing.T, root, rel, content string) {
 	t.Helper()
 	p := filepath.Join(root, rel)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(os.MkdirAll(filepath.Dir(p), 0o755))
+	mustWrite(t, p, []byte(content))
 }
 
 // closeFront closes e's front listener if it is up; tests
@@ -91,9 +87,7 @@ func hy2InboundCfg(t *testing.T, e *engine) map[string]any {
 	var cfg struct {
 		Inbounds []map[string]any `json:"inbounds"`
 	}
-	if err := json.Unmarshal(e.buildBoxConfig(), &cfg); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(e.buildBoxConfig(), &cfg))
 	for _, in := range cfg.Inbounds {
 		if in["tag"] == "hy2" {
 			return in
@@ -184,12 +178,12 @@ func TestLoginAttemptReservation(t *testing.T) {
 // client, and only as a valid IP.
 func TestClientAddrKeyTrust(t *testing.T) {
 	mk := func(remote, cf string) string {
-		r := httptest.NewRequest("POST", "/api/score", nil)
-		r.RemoteAddr = remote
-		if cf != "" {
-			r.Header.Set("Cf-Connecting-Ip", cf)
-		}
-		return clientAddrKey(r)
+		return clientAddrKey(mkReq("POST", "/api/score", nil, func(r *http.Request) {
+			r.RemoteAddr = remote
+			if cf != "" {
+				r.Header.Set("Cf-Connecting-Ip", cf)
+			}
+		}))
 	}
 	if got := mk("203.0.113.9:1234", "198.51.100.1"); got != "203.0.113.9" {
 		t.Fatalf("forged header trusted: %q", got)
@@ -200,12 +194,10 @@ func TestClientAddrKeyTrust(t *testing.T) {
 	if got := mk("127.0.0.1:1234", "not-an-ip"); got != "127.0.0.1" {
 		t.Fatalf("invalid header used as key: %q", got)
 	}
-	if got := loginKey(func() *http.Request {
-		r := httptest.NewRequest("POST", "/login", nil)
+	if got := loginKey(mkReq("POST", "/login", nil, func(r *http.Request) {
 		r.RemoteAddr = "127.0.0.1:1234"
 		r.Header.Set("Cf-Connecting-Ip", "garbage-value")
-		return r
-	}()); got != "peer:127.0.0.1" {
+	})); got != "peer:127.0.0.1" {
 		t.Fatalf("login key from invalid header: %q", got)
 	}
 }
@@ -244,10 +236,7 @@ func TestStateFieldValidation(t *testing.T) {
 	if validShortID("xyz") || validShortID("abc") || !validShortID("abcd1234") {
 		t.Fatal("short id validation wrong")
 	}
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := must(ecdh.X25519().GenerateKey(rand.Reader))
 	privB64 := base64.RawURLEncoding.EncodeToString(priv.Bytes())
 	pubB64 := base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
 	if !validKeyPair(privB64, pubB64) {
@@ -259,9 +248,7 @@ func TestStateFieldValidation(t *testing.T) {
 	}
 	var st state
 	raw := []byte(`{"uuid":"123e4567-e89b-12d3-a456-426614174000","ws_paths":["/a","/b","/c"],"egress_at":123}`)
-	if err := json.Unmarshal(raw, &st); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(raw, &st))
 	if st.WSPaths != [3]string{"/a", "/b", "/c"} || st.EgressAt != 123 {
 		t.Fatalf("long-key state misread: %+v", st)
 	}
@@ -285,16 +272,10 @@ func TestSanitizeScoreNameFormatChars(t *testing.T) {
 // (dummy strings are now repaired on load, by design).
 func fillValidIdentity(t *testing.T, st *state) {
 	t.Helper()
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := must(ecdh.X25519().GenerateKey(rand.Reader))
 	st.PrivateKey = base64.RawURLEncoding.EncodeToString(priv.Bytes())
 	st.PublicKey = base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
-	cert, key, err := selfSigned("www.microsoft.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cert, key := must2(selfSigned("www.microsoft.com"))
 	st.CertPEM, st.KeyPEM = cert, key
 }
 
@@ -320,8 +301,7 @@ func TestPublishableHost(t *testing.T) {
 // subscription endpoint 503s with zero publishable nodes, and
 // tunnel nodes alone publish while the direct host is pending.
 func TestPublishGateAndSub503(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	e := testEngine()
 	e.nodeHost, e.tunnelUp, e.tunnelHost = "", false, ""
 	if n := len(e.nodes()); n != 0 {
@@ -329,8 +309,7 @@ func TestPublishGateAndSub503(t *testing.T) {
 	}
 	h := e.handler()
 	for _, path := range []string{"/zhkarc", "/zhkarc/" + testToken} {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		rec := serveReq(h, "GET", path, nil)
 		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
 			t.Fatalf("%s unready -> %d, want 503 + Retry-After", path, rec.Code)
 		}
@@ -348,8 +327,7 @@ func TestPublishGateAndSub503(t *testing.T) {
 	if len(links) != 3 {
 		t.Fatalf("tunnel-only nodes = %d, want 3", len(links))
 	}
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "/zhkarc", nil))
+	rec := serveReq(h, "GET", "/zhkarc", nil)
 	raw, _ := base64.StdEncoding.DecodeString(rec.Body.String())
 	if rec.Code != 200 || strings.Contains(string(raw), "127.0.0.1") {
 		t.Fatalf("tunnel-only subscription -> %d", rec.Code)
@@ -363,11 +341,21 @@ func TestPublishGateAndSub503(t *testing.T) {
 
 func mustRead(t *testing.T, path string) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := must(os.ReadFile(path))
 	return raw
+}
+
+func mustWrite(t *testing.T, path string, data []byte) {
+	t.Helper()
+	mustOK(os.WriteFile(path, data, 0o600))
+}
+
+// testStateDir points STATE_DIR at a fresh temp dir and returns it.
+func testStateDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("STATE_DIR", dir)
+	return dir
 }
 
 // TG capture harness: explicit fake credentials + local API base.
@@ -416,14 +404,9 @@ func (c *tgCapture) text(i int) string {
 
 func (c *tgCapture) waitCount(t *testing.T, want int) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if c.count() >= want {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if !waitUntil(5*time.Second, 10*time.Millisecond, func() bool { return c.count() >= want }) {
+		t.Fatalf("TG count = %d, want %d", c.count(), want)
 	}
-	t.Fatalf("TG count = %d, want %d", c.count(), want)
 }
 
 func tgEngine() *engine {
@@ -437,8 +420,7 @@ func tgEngine() *engine {
 // host both delayed. No notice may fire until both land, then
 // exactly one five-node notice with no loopback.
 func TestTGWaitsForTunnelAndPublicHost(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	cap := newTGCapture(t)
 	e := tgEngine()
 	e.nodeHost, e.tunnelUp, e.tunnelHost, e.tunnelDomain = "", false, "", ""
@@ -502,12 +484,9 @@ func (e *engine) resolveCountryPublish() { e.publishNodes() }
 // notice. Fingerprint change inside the debounce window is
 // delayed and merged, never dropped.
 func TestTGDirectOnlyAndDebounceMerge(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	cap := newTGCapture(t)
-	oldWindow := tgDebounceWindow
-	tgDebounceWindow = 300 * time.Millisecond
-	defer func() { tgDebounceWindow = oldWindow }()
+	defer swap(&tgDebounceWindow, 300*time.Millisecond)()
 
 	e := tgEngine()
 	off := false
@@ -550,13 +529,10 @@ func TestTGDirectOnlyAndDebounceMerge(t *testing.T) {
 
 // Send failure: no bookkeeping, automatic retry, one success.
 func TestTGSendFailureRetries(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	cap := newTGCapture(t)
 	cap.failN = 2
-	oldBase := tgRetryBase
-	tgRetryBase = 50 * time.Millisecond
-	defer func() { tgRetryBase = oldBase }()
+	defer swap(&tgRetryBase, 50*time.Millisecond)()
 
 	e := tgEngine() // ready: public host + tunnel up
 	e.publishNodes()
@@ -575,7 +551,7 @@ func TestTGSendFailureRetries(t *testing.T) {
 
 // Force test send respects the ready gate.
 func TestTGForceRespectsGate(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	cap := newTGCapture(t)
 	e := tgEngine()
 	e.nodeHost, e.tunnelUp, e.tunnelHost = "", false, ""
@@ -595,7 +571,7 @@ func TestTGForceRespectsGate(t *testing.T) {
 // Egress loop: fails, retries, lands; a manual host set meanwhile
 // is never overwritten by a late probe result.
 func TestEgressRetryAndManualWins(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	var mu sync.Mutex
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -611,11 +587,9 @@ func TestEgressRetryAndManualWins(t *testing.T) {
 	}))
 	defer srv.Close()
 	t.Setenv("IP_LOOKUP_ENDPOINTS", srv.URL)
-	oldBackoffs, oldRecheck, oldDelay := egressBackoffs, egressRecheck, egressDelayUnit
-	egressBackoffs = []time.Duration{10 * time.Millisecond}
-	egressRecheck = 0
-	egressDelayUnit = 0
-	defer func() { egressBackoffs, egressRecheck, egressDelayUnit = oldBackoffs, oldRecheck, oldDelay }()
+	defer swap(&egressBackoffs, []time.Duration{10 * time.Millisecond})()
+	defer swap(&egressRecheck, 0)()
+	defer swap(&egressDelayUnit, 0)()
 
 	e := tgEngine()
 	e.nodeHost, e.tunnelUp, e.tunnelHost = "", false, ""
@@ -624,18 +598,14 @@ func TestEgressRetryAndManualWins(t *testing.T) {
 	egressDone := make(chan struct{})
 	go func() { defer close(egressDone); e.resolveEgress(0) }()
 	defer func() { close(e.quit); <-egressDone }()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	var host, source string
+	if !waitUntil(5*time.Second, 10*time.Millisecond, func() bool {
 		e.mu.Lock()
-		host, source := e.nodeHost, e.hostSource
+		host, source = e.nodeHost, e.hostSource
 		e.mu.Unlock()
-		if host == "203.0.113.55" && source == "egress" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("egress never landed: host=%q source=%q", host, source)
-		}
-		time.Sleep(10 * time.Millisecond)
+		return host == "203.0.113.55" && source == "egress"
+	}) {
+		t.Fatalf("egress never landed: host=%q source=%q", host, source)
 	}
 	mu.Lock()
 	if calls < 3 {
@@ -657,7 +627,7 @@ func TestEgressRetryAndManualWins(t *testing.T) {
 // Registered-before-banner still publishes tunnel nodes once the
 // hostname lands.
 func TestRegisteredBeforeBanner(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	e.tunnelUp, e.tunnelHost, e.tunnelDomain = false, "", ""
 	e.handleTunnelLogLine("INF Registered tunnel connection connIndex=0")
@@ -695,30 +665,20 @@ func TestConsolePasswordLayers(t *testing.T) {
 		t.Fatalf("env layer: %q %q", pw, src)
 	}
 	// Env override: console change is refused, not silently saved.
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	e.tunnelRestart = make(chan uint64, 1)
 	h := e.handler()
 	form := url.Values{"password": {"env-pw"}}
-	req := httptest.NewRequest("POST", consoleBase+"/login", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.RemoteAddr = "198.51.100.24:40000"
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	var cookie *http.Cookie
-	for _, c := range rec.Result().Cookies() {
-		if c.Name == "site_session" {
-			cookie = c
-		}
-	}
+	rec := serveReq(h, "POST", consoleBase+"/login", strings.NewReader(form.Encode()), func(r *http.Request) {
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.RemoteAddr = "198.51.100.24:40000"
+	})
+	cookie := cookieOf(rec, "site_session")
 	if cookie == nil {
 		t.Fatal("env password login failed")
 	}
 	body, _ := json.Marshal(map[string]string{"console_pass": "another-pass"})
-	req = httptest.NewRequest("POST", consoleBase+"/api/save", strings.NewReader(string(body)))
-	req.AddCookie(cookie)
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = serveReq(h, "POST", consoleBase+"/api/save", strings.NewReader(string(body)), func(r *http.Request) { r.AddCookie(cookie) })
 	if !strings.Contains(rec.Body.String(), "环境变量") {
 		t.Fatalf("env-override change must be refused: %s", rec.Body)
 	}
@@ -728,21 +688,20 @@ func TestConsolePasswordLayers(t *testing.T) {
 // for the right password, until the lock expires; a forged CDN
 // header from a direct peer does not move the bucket.
 func TestLoginThrottle(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	t.Setenv("ADMIN_PASS", "")
 	t.Setenv("ADMIN_PASSWORD", "")
 	e := testEngine()
 	h := e.handler()
 	login := func(pw, remote string, hdr map[string]string) int {
 		form := url.Values{"password": {pw}}
-		req := httptest.NewRequest("POST", consoleBase+"/login", strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.RemoteAddr = remote
-		for k, v := range hdr {
-			req.Header.Set(k, v)
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := serveReq(h, "POST", consoleBase+"/login", strings.NewReader(form.Encode()), func(r *http.Request) {
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r.RemoteAddr = remote
+			for k, v := range hdr {
+				r.Header.Set(k, v)
+			}
+		})
 		return rec.Code
 	}
 	peer := "198.51.100.99:40000"
@@ -777,8 +736,7 @@ func TestLoginThrottle(t *testing.T) {
 // fields) loads with the same UUID/keys/token, nodes unchanged,
 // and a fresh state mints no console path/password.
 func TestUpgradeKeepsIdentity(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	t.Setenv("UUID", "")
 	old := &state{
 		UUID: testUUID, ShortID: "abcd1234",
@@ -786,13 +744,8 @@ func TestUpgradeKeepsIdentity(t *testing.T) {
 	}
 	fillValidIdentity(t, old)
 	raw, _ := json.Marshal(old)
-	if err := os.WriteFile(filepath.Join(dir, stateFileName), encodeBlob(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st, err := loadState("www.microsoft.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(dir, stateFileName), encodeBlob(raw))
+	st := must(loadState("www.microsoft.com"))
 	if st.UUID != testUUID || st.PrivateKey != old.PrivateKey || st.PublicKey != old.PublicKey ||
 		st.ShortID != "abcd1234" || st.SubToken != testToken ||
 		st.ConsolePath != "/c-legacy" || st.ConsolePass != "legacy-pw" {
@@ -819,12 +772,8 @@ func TestUpgradeKeepsIdentity(t *testing.T) {
 		t.Fatalf("reload changed identity: %v", err)
 	}
 	// Fresh install: no console path/password minted.
-	dir2 := t.TempDir()
-	t.Setenv("STATE_DIR", dir2)
-	fresh, err := loadState("www.microsoft.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testStateDir(t)
+	fresh := must(loadState("www.microsoft.com"))
 	if fresh.ConsolePath != "" || fresh.ConsolePass != "" {
 		t.Fatalf("fresh state minted legacy console fields: %+v", fresh)
 	}
@@ -836,7 +785,7 @@ func TestUpgradeKeepsIdentity(t *testing.T) {
 // Console state shows pending honestly and names the reason a
 // hand-filled private host is not published.
 func TestConsoleStatePending(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	e.nodeHost, e.tunnelUp, e.tunnelHost = "", false, ""
 	e.saved = settings{NodeHost: "192.168.1.5"}
@@ -900,13 +849,9 @@ func shrinkCountrySeams(t *testing.T) {
 // Country lands after a delay: TG holds, then exactly one notice
 // carrying the region prefix; subscription names match.
 func TestCountryDelayedTGWaitsAndPrefixes(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	shrinkCountrySeams(t)
-	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(300 * time.Millisecond)
-		_, _ = w.Write([]byte(`{"country":"HK"}`))
-	}))
+	src := bodyServer(`{"country":"HK"}`, 300*time.Millisecond)
 	defer src.Close()
 	t.Setenv("COUNTRY_LOOKUP_ENDPOINTS", src.URL)
 	cap := newTGCapture(t)
@@ -945,13 +890,10 @@ func TestCountryDelayedTGWaitsAndPrefixes(t *testing.T) {
 // prefix (never hangs, never invents one); a late success then
 // updates names and sends one debounce-merged follow-up.
 func TestCountryFailureBoundedThenLateSuccess(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	shrinkCountrySeams(t)
 	countryLateRetry = 200 * time.Millisecond
-	oldWindow := tgDebounceWindow
-	tgDebounceWindow = 100 * time.Millisecond
-	defer func() { tgDebounceWindow = oldWindow }()
+	defer swap(&tgDebounceWindow, 100*time.Millisecond)()
 	var ok atomic.Bool
 	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !ok.Load() {
@@ -990,12 +932,9 @@ func TestCountryFailureBoundedThenLateSuccess(t *testing.T) {
 
 // Subscription fetch holds (bounded) for the country result.
 func TestSubscriptionWaitsForCountry(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	shrinkCountrySeams(t)
-	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(300 * time.Millisecond)
-		_, _ = w.Write([]byte("SG"))
-	}))
+	src := bodyServer("SG", 300*time.Millisecond)
 	defer src.Close()
 	t.Setenv("COUNTRY_LOOKUP_ENDPOINTS", src.URL)
 	e := testEngine()
@@ -1012,14 +951,11 @@ func TestSubscriptionWaitsForCountry(t *testing.T) {
 
 // A hanging source cannot hang the subscription: handler cap wins.
 func TestSubscriptionCountryWaitCapped(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	shrinkCountrySeams(t)
 	countrySubWaitCap = 300 * time.Millisecond
 	countryAttemptWait = 200 * time.Millisecond
-	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(2 * time.Second)
-		_, _ = w.Write([]byte("SG"))
-	}))
+	src := bodyServer("SG", 2*time.Second)
 	defer src.Close()
 	t.Setenv("COUNTRY_LOOKUP_ENDPOINTS", src.URL)
 	e := testEngine()
@@ -1068,15 +1004,11 @@ func TestManualPrefixPriorityAndClear(t *testing.T) {
 // from an ordinary dead end on an ordinary site.
 
 func Test404ByteIdenticalEverywhere(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	h := e.handler()
 	get := func(method, path string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, path, nil)
-		req.RemoteAddr = "198.51.100.1:1000"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+		return serveReq(h, method, path, nil, func(r *http.Request) { r.RemoteAddr = "198.51.100.1:1000" })
 	}
 	want := get("GET", "/definitely-not-here")
 	if want.Code != 404 {
@@ -1155,7 +1087,7 @@ func TestClassifyFront(t *testing.T) {
 }
 
 func TestFrontConnSplitTraceAndGarbage(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	// Fake direct inbound: records whatever the front door
 	// injects in-process (no loopback listener exists anymore).
 	forwarded := make(chan []byte, 4)
@@ -1164,21 +1096,14 @@ func TestFrontConnSplitTraceAndGarbage(t *testing.T) {
 	defer wsInbounds.Delete("reality")
 	e := testEngine()
 	e.port = freePort()
-	if err := e.startFront(); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(e.startFront())
 	defer closeFront(e)
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port))
 	roundTrip := func(chunks ...string) string {
-		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
+		c := must(net.DialTimeout("tcp", addr, 2*time.Second))
 		defer c.Close()
 		for _, ch := range chunks {
-			if _, err := io.WriteString(c, ch); err != nil {
-				t.Fatal(err)
-			}
+			must(io.WriteString(c, ch))
 			time.Sleep(60 * time.Millisecond) // force separate segments
 		}
 		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
@@ -1206,14 +1131,9 @@ func TestFrontConnSplitTraceAndGarbage(t *testing.T) {
 	default:
 	}
 	// A TLS record still goes to the TLS inbound untouched.
-	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := must(net.DialTimeout("tcp", addr, 2*time.Second))
 	hello := []byte{0x16, 0x03, 0x01, 0x00, 0x2a, 0x01, 0x00}
-	if _, err := c.Write(hello); err != nil {
-		t.Fatal(err)
-	}
+	must(c.Write(hello))
 	_ = c.Close()
 	select {
 	case b := <-forwarded:
@@ -1252,8 +1172,7 @@ func TestAssetTagAndFaviconPerDeployment(t *testing.T) {
 }
 
 func TestLegacyBrandedFilesMigrate(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	// Identity under the previous branded name.
 	st := &state{
 		UUID: testUUID, PrivateKey: "priv", PublicKey: "pub",
@@ -1262,9 +1181,7 @@ func TestLegacyBrandedFilesMigrate(t *testing.T) {
 		WSPaths:  [3]string{"/ws-aaaa1111", "/ws-bbbb2222", "/ws-cccc3333"},
 	}
 	raw, _ := json.Marshal(st)
-	if err := os.WriteFile(filepath.Join(dir, prevStateFileName), encodeBlob(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(dir, prevStateFileName), encodeBlob(raw))
 	got, err := loadState("www.microsoft.com")
 	if err != nil || got.UUID != testUUID {
 		t.Fatalf("loadState = %+v, %v", got, err)
@@ -1277,9 +1194,7 @@ func TestLegacyBrandedFilesMigrate(t *testing.T) {
 	}
 	// Settings under the previous branded name.
 	sraw, _ := json.Marshal(settings{ConsolePass: "pw123456"})
-	if err := os.WriteFile(filepath.Join(dir, prevPrefsFileName), encodeBlob(sraw), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(dir, prevPrefsFileName), encodeBlob(sraw))
 	if s := loadSettingsFile(prefsFileName); s.ConsolePass != "pw123456" {
 		t.Fatalf("settings not migrated: %+v", s)
 	}
@@ -1287,10 +1202,8 @@ func TestLegacyBrandedFilesMigrate(t *testing.T) {
 		t.Fatal("branded settings file left behind")
 	}
 	// Leaderboard under the previous branded name.
-	if err := os.WriteFile(filepath.Join(dir, prevScoresFile),
-		[]byte(`[{"name":"ace","score":42,"at":1}]`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(os.WriteFile(filepath.Join(dir, prevScoresFile),
+		[]byte(`[{"name":"ace","score":42,"at":1}]`), 0o644))
 	e := testEngine()
 	if top := e.gameState().topScores(5); len(top) != 1 || top[0].Name != "ace" {
 		t.Fatalf("scores not migrated: %+v", top)
@@ -1304,15 +1217,12 @@ func TestLegacyBrandedFilesMigrate(t *testing.T) {
 }
 
 func TestLegacyGameCookieMigrates(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	h := e.handler()
 	id := "0123456789abcdef0123456789abcdef"
-	req := httptest.NewRequest("GET", "/", nil)
-	req.AddCookie(&http.Cookie{Name: legacyGameCookie, Value: id})
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	c := gameCookieOf(rec)
+	rec := serveReq(h, "GET", "/", nil, func(r *http.Request) { r.AddCookie(&http.Cookie{Name: legacyGameCookie, Value: id}) })
+	c := cookieOf(rec, gameCookieName)
 	if c == nil || c.Value == id {
 		t.Fatalf("stranger legacy cookie must not be echoed back: %+v", c)
 	}
@@ -1320,10 +1230,7 @@ func TestLegacyGameCookieMigrates(t *testing.T) {
 
 func TestPreviewErrorSiteStyle(t *testing.T) {
 	e := testEngine()
-	req := httptest.NewRequest("POST", "/preview", strings.NewReader("not multipart"))
-	req.Header.Set("Content-Type", "text/plain")
-	rec := httptest.NewRecorder()
-	e.servePreview(rec, req)
+	rec := previewPost(http.HandlerFunc(e.servePreview), strings.NewReader("not multipart"), "text/plain")
 	if rec.Code != 400 {
 		t.Fatalf("preview bad upload -> %d", rec.Code)
 	}
@@ -1343,7 +1250,7 @@ func TestPreviewErrorSiteStyle(t *testing.T) {
 // 1914: a late Registered line from a superseded connector
 // round must not resurrect withdrawn tunnel nodes.
 func TestTunnelEpochDropsStaleLines(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	e.tunnelUp, e.tunnelHost = false, ""
 	e.mu.Lock()
@@ -1382,16 +1289,15 @@ func TestLoginPrefixAndEscalation(t *testing.T) {
 	// 20 failures spread across rotating /64 addresses lock
 	// the prefix even though no single address hit 5.
 	for i := 0; i < 20; i++ {
-		r := httptest.NewRequest("POST", "/login", nil)
-		r.RemoteAddr = "[2001:db8:1::" + strconv.Itoa(i+1) + "]:1234"
-		specs := loginSpecs(r)
+		specs := loginSpecs(mkReq("POST", "/login", nil, func(r *http.Request) {
+			r.RemoteAddr = "[2001:db8:1::" + strconv.Itoa(i+1) + "]:1234"
+		}))
 		if !beginLoginSpecs(specs) {
 			t.Fatalf("attempt %d refused early", i)
 		}
 		finishLoginSpecs(specs, false)
 	}
-	r := httptest.NewRequest("POST", "/login", nil)
-	r.RemoteAddr = "[2001:db8:1::99]:1234"
+	r := mkReq("POST", "/login", nil, func(r *http.Request) { r.RemoteAddr = "[2001:db8:1::99]:1234" })
 	if beginLoginSpecs(loginSpecs(r)) {
 		t.Fatal("rotated address got a fresh budget past prefix lock")
 	}
@@ -1420,9 +1326,10 @@ func TestLoginPrefixAndEscalation(t *testing.T) {
 // 1914: forwarded-proto is only trusted from loopback, and
 // every 404 carries the same cache header face.
 func TestSecureRequestAnd404Face(t *testing.T) {
-	r := httptest.NewRequest("GET", "/", nil)
-	r.RemoteAddr = "203.0.113.9:1234"
-	r.Header.Set("X-Forwarded-Proto", "https")
+	r := mkReq("GET", "/", nil, func(r *http.Request) {
+		r.RemoteAddr = "203.0.113.9:1234"
+		r.Header.Set("X-Forwarded-Proto", "https")
+	})
 	if secureRequest(r) {
 		t.Fatal("forged forwarded-proto trusted from direct peer")
 	}
@@ -1442,13 +1349,10 @@ func TestSecureRequestAnd404Face(t *testing.T) {
 // 1914: identical publish content does not rewrite the notes
 // file; a real change does.
 func TestPublishDedupe(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	e.publishNodes()
-	st1, err := os.Stat(e.notesPath())
-	if err != nil {
-		t.Fatal(err)
-	}
+	st1 := must(os.Stat(e.notesPath()))
 	time.Sleep(20 * time.Millisecond)
 	e.publishNodes()
 	st2, _ := os.Stat(e.notesPath())
@@ -1494,13 +1398,12 @@ func TestWSUpgradeShapeStrict(t *testing.T) {
 	// Handler face: malformed upgrade on a real WS path is the
 	// plain 404, never a library error page.
 	e := testEngine()
-	req := httptest.NewRequest("GET", e.wsPath(1), nil)
-	req.Header.Set("Upgrade", "websocket")
-	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set("Sec-WebSocket-Key", "x")
-	req.Header.Set("Sec-WebSocket-Version", "13")
-	rec := httptest.NewRecorder()
-	e.handler().ServeHTTP(rec, req)
+	rec := serveReq(e.handler(), "GET", e.wsPath(1), nil, func(r *http.Request) {
+		r.Header.Set("Upgrade", "websocket")
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Sec-WebSocket-Key", "x")
+		r.Header.Set("Sec-WebSocket-Version", "13")
+	})
 	if rec.Code != 404 {
 		t.Fatalf("malformed upgrade -> %d, want 404", rec.Code)
 	}
@@ -1511,9 +1414,7 @@ func TestEarlyDataOversizeRefused(t *testing.T) {
 	e := testEngine()
 	in := &wsInbound{tag: "vless-ws", path: e.wsPath(1)}
 	big := strings.Repeat("A", 4000)
-	req := httptest.NewRequest("GET", e.wsPath(1)+big, nil)
-	rec := httptest.NewRecorder()
-	in.serveWS(rec, req, e)
+	rec := serveReq(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { in.serveWS(w, r, e) }), "GET", e.wsPath(1)+big, nil)
 	if rec.Code != 404 {
 		t.Fatalf("oversize early data -> %d, want 404", rec.Code)
 	}
@@ -1565,10 +1466,7 @@ func TestEffectiveSnapshot(t *testing.T) {
 func TestPeekIncompleteHead(t *testing.T) {
 	e := testEngine()
 	pair := func() (net.Conn, net.Conn) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
+		ln := must(net.Listen("tcp", "127.0.0.1:0"))
 		defer ln.Close()
 		type res struct {
 			c   net.Conn
@@ -1576,10 +1474,7 @@ func TestPeekIncompleteHead(t *testing.T) {
 		}
 		ch := make(chan res, 1)
 		go func() { c, err := ln.Accept(); ch <- res{c, err} }()
-		cli, err := net.Dial("tcp", ln.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
+		cli := must(net.Dial("tcp", ln.Addr().String()))
 		r := <-ch
 		if r.err != nil {
 			t.Fatal(r.err)
@@ -1640,13 +1535,9 @@ func TestDiagLineCapture(t *testing.T) {
 			t.Errorf("isDiagLine(%q) = true, want false", line)
 		}
 	}
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	recordDiagLine("fatal error: boom 123e4567-e89b-12d3-a456-426614174000")
-	raw, err := os.ReadFile(filepath.Join(dir, "misc-diag.dat"))
-	if err != nil {
-		t.Fatalf("diag file: %v", err)
-	}
+	raw := must(os.ReadFile(filepath.Join(dir, "misc-diag.dat")))
 	if !strings.Contains(string(raw), "fatal error: boom") {
 		t.Errorf("diag file missing line: %s", raw)
 	}
@@ -1717,10 +1608,7 @@ func TestGuardedRecoversPanic(t *testing.T) {
 		})
 		close(done)
 	}()
-	deadline := time.Now().Add(8 * time.Second)
-	for calls.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(50 * time.Millisecond)
-	}
+	waitUntil(8*time.Second, 50*time.Millisecond, func() bool { return calls.Load() >= 2 })
 	close(e.quit)
 	select {
 	case <-done:
@@ -1746,12 +1634,10 @@ func TestReadBoundedLineFlood(t *testing.T) {
 }
 
 func TestTunnelPublishRequiresVerify(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
-	old := tunnelProbeFn
+	testStateDir(t)
 	probeOK := atomic.Bool{}
-	tunnelProbeFn = func(string, string) bool { return probeOK.Load() }
+	defer swap(&tunnelProbeFn, func(string, string) bool { return probeOK.Load() })()
 	e := testEngine()
-	defer func() { tunnelProbeFn = old }()
 	on := true
 	e.saved.TunnelProbe = &on // strict guard explicitly on
 	e.tunnelUp, e.tunnelVerified, e.tunnelHost, e.tunnelDomain = false, false, "", ""
@@ -1770,16 +1656,11 @@ func TestTunnelPublishRequiresVerify(t *testing.T) {
 	// returns, wait for its single-flight key to clear,
 	// then drive verify directly (attempt 0 needs no quit).
 	close(e.quit)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	waitUntil(5*time.Second, 10*time.Millisecond, func() bool {
 		e.mu.Lock()
-		key := e.tunnelVerifyKey
-		e.mu.Unlock()
-		if key == "" || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		defer e.mu.Unlock()
+		return e.tunnelVerifyKey == ""
+	})
 	// Data plane answers: verify publishes the trio.
 	probeOK.Store(true)
 	e.mu.Lock()
@@ -1873,33 +1754,22 @@ func TestCfgInvalidFallsThrough(t *testing.T) {
 }
 
 func TestStateMACGenBackupRecovery(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	t.Setenv("UUID", "")
-	st1, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st1 := must(loadState("example.com"))
 	if st1.Gen <= 0 {
 		t.Fatal("fresh state must carry a generation")
 	}
 	path := variantPath(t, dir, "cache", "dat")
-	if _, err := os.Stat(path + ".prev"); err != nil {
-		t.Fatalf("known-good backup missing: %v", err)
-	}
+	must(os.Stat(path + ".prev"))
 	// Corrupt the main file: MAC/decode failure recovers the
 	// same identity from .prev, damaged bytes preserved.
 	raw, _ := os.ReadFile(path)
 	for i := range raw {
 		raw[i] ^= 0xff
 	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st2, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, raw)
+	st2 := must(loadState("example.com"))
 	if st2.UUID != st1.UUID || st2.PrivateKey != st1.PrivateKey {
 		t.Fatal("corrupt main did not recover identity from backup")
 	}
@@ -1917,40 +1787,27 @@ func TestStateMACGenBackupRecovery(t *testing.T) {
 	_ = json.Unmarshal(raw, &m)
 	m["a"] = "33333333-4444-4555-8666-777777777777"
 	raw, _ = json.Marshal(m)
-	if err := os.WriteFile(path, encodeBlob(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st3, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, encodeBlob(raw))
+	st3 := must(loadState("example.com"))
 	if st3.UUID != st1.UUID {
 		t.Fatalf("MAC-tampered identity accepted: %s", st3.UUID)
 	}
 }
 
 func TestSettingsMACRejectsTamper(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
-	if err := savePrefs(settings{ConsolePass: "secret-123"}); err != nil {
-		t.Fatal(err)
-	}
+	dir := testStateDir(t)
+	mustOK(savePrefs(settings{ConsolePass: "secret-123"}))
 	if got := loadSettingsFile(prefsFileName); got.ConsolePass != "secret-123" {
 		t.Fatalf("saved prefs did not round-trip: %+v", got)
 	}
 	path := variantPath(t, dir, settingsBase, "dat")
 	raw, _ := os.ReadFile(path)
-	plain, err := decodeBlob(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	plain := must(decodeBlob(raw))
 	var m map[string]any
 	_ = json.Unmarshal(plain, &m)
 	m["k"] = "attacker-pass"
 	plain, _ = json.Marshal(m)
-	if err := os.WriteFile(path, encodeBlob(plain), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, encodeBlob(plain))
 	// Tampered main is rejected; the standing .prev backup
 	// (seeded on save) restores the real password instead of
 	// silently resetting to defaults.
@@ -2014,10 +1871,9 @@ func TestTGChunksAndPermanent(t *testing.T) {
 	// Permanent vs transient classification.
 	status := atomic.Int32{}
 	status.Store(400)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := bodyServer(`{"parameters":{"retry_after":17}}`, 0, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(int(status.Load()))
-		_, _ = w.Write([]byte(`{"parameters":{"retry_after":17}}`))
-	}))
+	})
 	defer srv.Close()
 	t.Setenv("TG_API_BASE", srv.URL)
 	e := testEngine()
@@ -2110,8 +1966,7 @@ func TestSubPathDotSegment(t *testing.T) {
 }
 
 func TestSaveBusyRefusesAndApplyStatus(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	t.Setenv("ADMIN_PASS", "")
 	t.Setenv("ADMIN_PASSWORD", "")
 	e := testEngine()
@@ -2120,11 +1975,7 @@ func TestSaveBusyRefusesAndApplyStatus(t *testing.T) {
 	cookie := &http.Cookie{Name: sessionCookieName, Value: newSession()}
 	save := func(body map[string]string) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(body)
-		req := httptest.NewRequest("POST", consoleBase+"/api/save", strings.NewReader(string(raw)))
-		req.AddCookie(cookie)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+		return serveReq(h, "POST", consoleBase+"/api/save", strings.NewReader(string(raw)), func(r *http.Request) { r.AddCookie(cookie) })
 	}
 	// Lifecycle busy (apply/rebuild running): save refuses fast
 	// and persists nothing, instead of queueing past a client
@@ -2143,14 +1994,11 @@ func TestSaveBusyRefusesAndApplyStatus(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "apply_seq") {
 		t.Fatalf("save must carry apply_seq: %s", rec.Body)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if st := e.consoleState(); st["apply_status"] == "ok" {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	if !waitUntil(5*time.Second, 20*time.Millisecond, func() bool {
+		return e.consoleState()["apply_status"] == "ok"
+	}) {
+		t.Fatalf("apply status never ok: %v", e.consoleState()["apply_status"])
 	}
-	t.Fatalf("apply status never ok: %v", e.consoleState()["apply_status"])
 }
 
 // ---------- 2026121926 batch ----------
@@ -2188,9 +2036,7 @@ func TestBoxConfigInboundsOpenNoTCPListener(t *testing.T) {
 	var cfg struct {
 		Inbounds []map[string]any `json:"inbounds"`
 	}
-	if err := json.Unmarshal(e.buildBoxConfig(), &cfg); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(e.buildBoxConfig(), &cfg))
 	seen := map[string]bool{}
 	for _, in := range cfg.Inbounds {
 		tag, _ := in["tag"].(string)
@@ -2218,7 +2064,7 @@ func TestBoxConfigInboundsOpenNoTCPListener(t *testing.T) {
 // Front-door TLS injection preserves the real client source and
 // returns the governor slot exactly once on close.
 func TestFrontInjectSourceAndSlotRelease(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	forwarded := make(chan []byte, 4)
 	sources := make(chan string, 4)
 	fake := &fakeInjectable{forwarded: forwarded, sources: sources}
@@ -2227,18 +2073,11 @@ func TestFrontInjectSourceAndSlotRelease(t *testing.T) {
 	e := testEngine()
 	e.port = freePort()
 	e.connGov = newConnGovernor()
-	if err := e.startFront(); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(e.startFront())
 	defer closeFront(e)
-	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port)), 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := must(net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port)), 2*time.Second))
 	hello := []byte{0x16, 0x03, 0x01, 0x00, 0x2a, 0x01, 0x00}
-	if _, err := c.Write(hello); err != nil {
-		t.Fatal(err)
-	}
+	must(c.Write(hello))
 	_ = c.Close()
 	select {
 	case b := <-forwarded:
@@ -2257,17 +2096,13 @@ func TestFrontInjectSourceAndSlotRelease(t *testing.T) {
 		t.Fatal("no source recorded")
 	}
 	// Slot returned: loopback bucket back to zero.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	if !waitUntil(2*time.Second, 20*time.Millisecond, func() bool {
 		e.connGov.mu.Lock()
-		loop := e.connGov.loop
-		e.connGov.mu.Unlock()
-		if loop == 0 {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+		defer e.connGov.mu.Unlock()
+		return e.connGov.loop == 0
+	}) {
+		t.Fatal("governor slot not released after injected conn close")
 	}
-	t.Fatal("governor slot not released after injected conn close")
 }
 
 // No traffic/byte figures anywhere on the public or console
@@ -2334,11 +2169,8 @@ func TestRealityInjectEndToEnd(t *testing.T) {
 	} else {
 		_ = c.Close()
 	}
-	t.Setenv("STATE_DIR", t.TempDir())
-	st, err := loadState("www.iij.ad.jp")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testStateDir(t)
+	st := must(loadState("www.iij.ad.jp"))
 	e := testEngine()
 	e.st = st
 	e.port = freePort()
@@ -2362,13 +2194,9 @@ func TestRealityInjectEndToEnd(t *testing.T) {
 	if wsInboundByTag("reality") == nil {
 		t.Fatal("reality inbound not registered for injection")
 	}
-	if err := e.startFront(); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(e.startFront())
 	defer closeFront(e)
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "reality-e2e-ok")
-	}))
+	target := bodyServer("reality-e2e-ok", 0)
 	defer target.Close()
 	targetAddr := strings.TrimPrefix(target.URL, "http://")
 	socksPort := freePort()
@@ -2398,32 +2226,20 @@ func TestRealityInjectEndToEnd(t *testing.T) {
 		"route": map[string]any{"final": "proxy", "default_domain_resolver": "local"},
 	}
 	raw, _ := json.Marshal(clientCfg)
-	client, err := prepareClientBox(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Start(); err != nil {
-		t.Fatal(err)
-	}
+	client := must(prepareClientBox(raw))
+	mustOK(client.Start())
 	defer client.Close()
 	// Manual SOCKS5 connect to the target, then plain HTTP.
 	var conn net.Conn
-	deadline := time.Now().Add(10 * time.Second)
-	for {
+	var err error
+	waitUntil(10*time.Second, 100*time.Millisecond, func() bool {
 		conn, err = net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)), 2*time.Second)
-		if err == nil || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+		return err == nil
+	})
+	mustOK(err)
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		t.Fatal(err)
-	}
+	must(conn.Write([]byte{0x05, 0x01, 0x00}))
 	buf := make([]byte, 2)
 	if _, err := io.ReadFull(conn, buf); err != nil || buf[1] != 0x00 {
 		t.Fatalf("socks greeting: %v %v", buf, err)
@@ -2434,23 +2250,14 @@ func TestRealityInjectEndToEnd(t *testing.T) {
 	req := []byte{0x05, 0x01, 0x00, 0x01}
 	req = append(req, ip...)
 	req = append(req, byte(portNum>>8), byte(portNum))
-	if _, err := conn.Write(req); err != nil {
-		t.Fatal(err)
-	}
+	must(conn.Write(req))
 	head := make([]byte, 10)
-	if _, err := io.ReadFull(conn, head); err != nil {
-		t.Fatal(err)
-	}
+	must(io.ReadFull(conn, head))
 	if head[1] != 0x00 {
 		t.Fatalf("socks connect reply code %d", head[1])
 	}
-	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: "+targetAddr+"\r\nConnection: close\r\n\r\n"); err != nil {
-		t.Fatal(err)
-	}
-	body, err := io.ReadAll(conn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(io.WriteString(conn, "GET / HTTP/1.1\r\nHost: "+targetAddr+"\r\nConnection: close\r\n\r\n"))
+	body := must(io.ReadAll(conn))
 	if !strings.Contains(string(body), "reality-e2e-ok") {
 		t.Fatalf("e2e body missing marker: %.300q", body)
 	}
@@ -2501,12 +2308,8 @@ func TestConsoleForceRestart(t *testing.T) {
 	e := testEngine()
 	h := e.handler()
 	exited := make(chan int, 1)
-	old := processExit
-	processExit = func(code int) { exited <- code }
-	defer func() { processExit = old }()
-	req := httptest.NewRequest("POST", consoleBase+"/api/restart", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	defer swap(&processExit, func(code int) { exited <- code })()
+	rec := serveReq(h, "POST", consoleBase+"/api/restart", nil)
 	if rec.Code != 404 {
 		t.Fatalf("unauth restart -> %d, want 404", rec.Code)
 	}
@@ -2515,10 +2318,7 @@ func TestConsoleForceRestart(t *testing.T) {
 		t.Fatalf("unauth restart exited %d", c)
 	case <-time.After(100 * time.Millisecond):
 	}
-	req = httptest.NewRequest("POST", consoleBase+"/api/restart", nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: newSession()})
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = serveReq(h, "POST", consoleBase+"/api/restart", nil, func(r *http.Request) { r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: newSession()}) })
 	if !strings.Contains(rec.Body.String(), "正在重启") {
 		t.Fatalf("auth restart body: %s", rec.Body)
 	}
@@ -2600,7 +2400,7 @@ func TestGuardSubstringFalsePositives(t *testing.T) {
 }
 
 func TestProbeOffPublishesRegisteredTunnel(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine() // saved probe off in fixture
 	e.tunnelUp, e.tunnelVerified, e.tunnelHost = true, false, testHost
 	if snap := e.snapshot(); snap.tunnelUp {
@@ -2658,7 +2458,7 @@ func TestRestartTunnelManualHonest(t *testing.T) {
 }
 
 func TestApplySettingsRunInSeqOrder(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	e.tunnelRestart = make(chan uint64, 1)
 	next1 := settings{NodePort: "1111"}
@@ -2683,13 +2483,11 @@ func TestApplySettingsRunInSeqOrder(t *testing.T) {
 }
 
 func TestApplyRollbackDoesNotOverwriteNewerSave(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	e.tunnelRestart = make(chan uint64, 1)
 	newer := settings{ArgoPort: "8443", Prefix: "NEW"}
-	if err := savePrefs(newer); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(savePrefs(newer))
 	e.saved = newer
 	e.applySeq = 2 // a newer save exists beyond this apply
 	// This stale apply's rebuild fails (argo port == panel
@@ -2707,7 +2505,7 @@ func TestApplyRollbackDoesNotOverwriteNewerSave(t *testing.T) {
 }
 
 func TestStaleTunnelLineNeverResurrects(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	for i := 0; i < 50; i++ {
 		e.mu.Lock()
@@ -2882,9 +2680,7 @@ func TestEnvIntClampAndCappedRead(t *testing.T) {
 		t.Fatalf("envInt not clamped: %d", got)
 	}
 	path := filepath.Join(t.TempDir(), "big.dat")
-	if err := os.WriteFile(path, make([]byte, 4096), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, make([]byte, 4096))
 	if _, err := readFileCapped(path, 1024); err == nil {
 		t.Fatal("oversize state file read whole")
 	}
@@ -2929,14 +2725,12 @@ func TestCountryStaleSettleDoesNotCloseFreshGate(t *testing.T) {
 // state taking the unverified/verify branch forever (fails
 // stuck at 2, restart threshold unreachable).
 func TestProbeThirdFailureRestartsConnector(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	on := true
 	e.saved.TunnelProbe = &on
 	e.tunnelRestart = make(chan uint64, 1)
-	old := tunnelProbeFn
-	tunnelProbeFn = func(string, string) bool { return false }
-	defer func() { tunnelProbeFn = old }()
+	defer swap(&tunnelProbeFn, func(string, string) bool { return false })()
 	ps := &tunnelProbeState{}
 	e.tunnelProbeStep(ps)
 	if ps.fails != 1 || !e.tunnelVerified {
@@ -2972,15 +2766,13 @@ func TestProbeThirdFailureRestartsConnector(t *testing.T) {
 // withdrawn re-verifies and republishes instead of counting
 // toward restart.
 func TestProbeRecoveryWhileWithdrawn(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	on := true
 	e.saved.TunnelProbe = &on
 	e.tunnelRestart = make(chan uint64, 1)
-	old := tunnelProbeFn
 	ok := false
-	tunnelProbeFn = func(string, string) bool { return ok }
-	defer func() { tunnelProbeFn = old }()
+	defer swap(&tunnelProbeFn, func(string, string) bool { return ok })()
 	ps := &tunnelProbeState{}
 	e.tunnelProbeStep(ps)
 	e.tunnelProbeStep(ps) // withdrawn
@@ -2994,21 +2786,12 @@ func TestProbeRecoveryWhileWithdrawn(t *testing.T) {
 // Settings standing backup: corrupt main recovers previous
 // generation (password/TG), corrupt both falls to defaults.
 func TestSettingsBackupRecovery(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
-	if err := savePrefs(settings{ConsolePass: "pw-one", ChatID: "111"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := savePrefs(settings{ConsolePass: "pw-two", ChatID: "222"}); err != nil {
-		t.Fatal(err)
-	}
+	dir := testStateDir(t)
+	mustOK(savePrefs(settings{ConsolePass: "pw-one", ChatID: "111"}))
+	mustOK(savePrefs(settings{ConsolePass: "pw-two", ChatID: "222"}))
 	path := variantPath(t, dir, settingsBase, "dat")
-	if _, err := os.Stat(path + ".prev"); err != nil {
-		t.Fatalf("settings .prev backup missing: %v", err)
-	}
-	if err := os.WriteFile(path, []byte("garbage-not-a-blob"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	must(os.Stat(path + ".prev"))
+	mustWrite(t, path, []byte("garbage-not-a-blob"))
 	got := loadSettingsFile(prefsFileName)
 	if got.ConsolePass != "pw-one" || got.ChatID != "111" {
 		t.Fatalf("corrupt main did not recover previous generation: %+v", got)
@@ -3029,30 +2812,19 @@ func TestSettingsBackupRecovery(t *testing.T) {
 // rejected, and the pre-Gen MAC form migrates instead of
 // regenerating identity.
 func TestStateMACGenCoveredAndStripRejected(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	t.Setenv("UUID", "")
-	st1, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st1 := must(loadState("example.com"))
 	path := variantPath(t, dir, "cache", "dat")
 	raw, _ := os.ReadFile(path)
-	plain, err := decodeBlob(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	plain := must(decodeBlob(raw))
 	var m map[string]string
-	if err := json.Unmarshal(plain, &m); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(plain, &m))
 	// Raise Gen, keep MAC: must not verify (Gen is covered).
 	m["p"] = "999999"
 	forged, _ := json.Marshal(m)
 	var cand state
-	if err := json.Unmarshal(forged, &cand); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(forged, &cand))
 	if ok, legacy := stateMACOK(&cand); ok || legacy {
 		t.Fatal("raised-Gen state verified under old MAC")
 	}
@@ -3060,19 +2832,12 @@ func TestStateMACGenCoveredAndStripRejected(t *testing.T) {
 	// loadState keeps the real identity from .prev.
 	delete(m, "q")
 	forged, _ = json.Marshal(m)
-	if err := json.Unmarshal(forged, &cand); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(forged, &cand))
 	if ok, legacy := stateMACOK(&cand); ok || legacy {
 		t.Fatal("stripped-MAC state treated as legacy/valid")
 	}
-	if err := os.WriteFile(path, encodeBlob(forged), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st2, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, encodeBlob(forged))
+	st2 := must(loadState("example.com"))
 	if st2.UUID != st1.UUID {
 		t.Fatalf("stripped-MAC identity won: %s", st2.UUID)
 	}
@@ -3089,13 +2854,8 @@ func TestStateMACGenCoveredAndStripRejected(t *testing.T) {
 	if ok, legacy := stateMACOK(&legacyCand); ok || !legacy {
 		t.Fatalf("pre-Gen MAC not legacy: ok=%v legacy=%v", ok, legacy)
 	}
-	if err := os.WriteFile(path, encodeBlob(legacyRaw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st3, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, encodeBlob(legacyRaw))
+	st3 := must(loadState("example.com"))
 	if st3.UUID != st1.UUID {
 		t.Fatal("legacy migration changed identity")
 	}
@@ -3214,12 +2974,8 @@ func TestCgroupSoftLimitFallback(t *testing.T) {
 	// v1 soft_limit_in_bytes, no hard limit file.
 	root1 := t.TempDir()
 	p := filepath.Join(root1, "memory/docker/panel/memory.soft_limit_in_bytes")
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, []byte("536870912"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(os.MkdirAll(filepath.Dir(p), 0o755))
+	mustWrite(t, p, []byte("536870912"))
 	if got := cgroupLimitMBAt("5:memory:/docker/panel\n", root1); got != 512 {
 		t.Fatalf("v1 soft-only limit = %d, want 512", got)
 	}
@@ -3425,18 +3181,11 @@ func TestManualMemLimitAndDisplay(t *testing.T) {
 // working directory, owner terminal. Unauthenticated access
 // is gated by the mux before serveConsole (ordinary 404).
 func TestConsoleTools(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	dir := testStateDir(t)
+	mustWrite(t, filepath.Join(dir, "a.txt"), []byte("hello"))
+	mustOK(os.Mkdir(filepath.Join(dir, "sub"), 0o755))
 	outside := t.TempDir()
-	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(outside, "secret.txt"), []byte("x"))
 	_ = os.Symlink(outside, filepath.Join(dir, "escape"))
 	// Traversal and symlink escape are refused.
 	for _, p := range []string{"../secret.txt", "sub/../../secret.txt", "escape/secret.txt", "escape"} {
@@ -3454,9 +3203,7 @@ func TestConsoleTools(t *testing.T) {
 	if err != nil || rel != "a.txt" {
 		t.Fatalf("resolve a.txt = %q %q %v", full, rel, err)
 	}
-	if err := consoleFileWrite(full, "world"); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(consoleFileWrite(full, "world"))
 	if raw, _ := os.ReadFile(full); string(raw) != "world" {
 		t.Fatalf("write round-trip = %q", raw)
 	}
@@ -3506,12 +3253,8 @@ func TestCleanupOldFiles(t *testing.T) {
 	old := now.Add(-30 * 24 * time.Hour)
 	mk := func(name string, mt time.Time, size int) {
 		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, make([]byte, size), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(p, mt, mt); err != nil {
-			t.Fatal(err)
-		}
+		mustWrite(t, p, make([]byte, size))
+		mustOK(os.Chtimes(p, mt, mt))
 	}
 	for i := 0; i < 7; i++ {
 		mk("cache-x.dat.bad-1-"+string(rune('a'+i)), old.Add(time.Duration(i)*time.Hour), 10)
@@ -3654,9 +3397,7 @@ func TestHandoffClearsDeadline1958(t *testing.T) {
 	go func() { _, _ = b.Write([]byte("x")) }()
 	buf := make([]byte, 1)
 	_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if _, err := a.Read(buf); err != nil {
-		t.Fatalf("read after handoff: %v", err)
-	}
+	must(a.Read(buf))
 	// No handoff value: no-op.
 	signalHandoff(context.Background())
 }
@@ -3665,7 +3406,7 @@ func TestHandoffClearsDeadline1958(t *testing.T) {
 // failed verify rounds the connector restarts instead of
 // holding unpublished nodes forever.
 func TestUnverifiedRoundsRestart1958(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	on := true
 	e.saved.TunnelProbe = &on
@@ -3687,9 +3428,10 @@ func TestUnverifiedRoundsRestart1958(t *testing.T) {
 
 func TestAbsorb1959(t *testing.T) {
 	// XFF: only loopback peer, LAST entry (nearest proxy appended)
-	r := httptest.NewRequest("GET", "/", nil)
-	r.RemoteAddr = "127.0.0.1:1234"
-	r.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.7")
+	r := mkReq("GET", "/", nil, func(r *http.Request) {
+		r.RemoteAddr = "127.0.0.1:1234"
+		r.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.7")
+	})
 	if got := trustedClientIP(r); got == nil || got.String() != "203.0.113.7" {
 		t.Fatalf("trustedClientIP = %v", got)
 	}
@@ -3733,17 +3475,13 @@ func TestQC1963(t *testing.T) {
 	// deb index streaming: long Depends line survives.
 	idx := &debIndex{pkgs: map[string]debPkg{}, prov: map[string]string{}}
 	long := strings.Repeat("libx, ", 20000)
-	if err := parseDebIndex(strings.NewReader(
-		"Package: a\nFilename: pool/a.deb\nDepends: "+long+"\nSHA256: abc\n\n"), idx); err != nil {
-		t.Fatalf("parseDebIndex long line: %v", err)
-	}
+	mustOK(parseDebIndex(strings.NewReader(
+		"Package: a\nFilename: pool/a.deb\nDepends: "+long+"\nSHA256: abc\n\n"), idx))
 	if len(idx.pkgs["a"].depends) < 100000 {
 		t.Fatal("long Depends truncated")
 	}
 	// CDP write deadline: unread pipe must error, not wedge.
-	oldTO := cdpWriteTimeout
-	cdpWriteTimeout = 100 * time.Millisecond
-	defer func() { cdpWriteTimeout = oldTO }()
+	defer swap(&cdpWriteTimeout, 100*time.Millisecond)()
 	a, b := net.Pipe()
 	defer b.Close()
 	c := &cdpClient{conn: a, pend: map[int]chan json.RawMessage{}, done: make(chan struct{})}
@@ -3755,10 +3493,7 @@ func TestQC1963(t *testing.T) {
 		t.Fatal("writeFrame ignored write deadline")
 	}
 	// UDP ownership: our own socket counts, a free port does not.
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	pc := must(net.ListenPacket("udp", "127.0.0.1:0"))
 	defer pc.Close()
 	port := pc.LocalAddr().(*net.UDPAddr).Port
 	if !udpPortOwnedBySelf(port) {
@@ -3827,11 +3562,9 @@ func TestQC1963(t *testing.T) {
 // under the same hostname). Switching the guard on restores
 // strict withdraw; switching back off republishes at once.
 func TestTunnelGuardDefaultHandsOff(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	t.Setenv("ARGO_PROBE", "")
-	old := tunnelProbeFn
-	tunnelProbeFn = func(string, string) bool { return false }
-	defer func() { tunnelProbeFn = old }()
+	defer swap(&tunnelProbeFn, func(string, string) bool { return false })()
 	e := testEngine()
 	e.saved.TunnelProbe = nil // production default
 	if e.tunnelProbeOn() {
@@ -3920,7 +3653,7 @@ func TestTunnelGuardOnAllDownWithdraws(t *testing.T) {
 
 // ---------- 2026121968 QC batch ----------
 func TestQC1968(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	t.Setenv("ARGO_PROBE", "")
 	// fingerprint form dimension
 	if tunnelCfgFingerprint("tok", "d.example", "http2", 8001, true) ==
@@ -3966,19 +3699,17 @@ func TestQC1968(t *testing.T) {
 		t.Fatal("guard-off alarm not cleared")
 	}
 	// probe in flight, guard flips off inside probe: no withdraw/restart
-	oldFn := tunnelProbeFn
-	defer func() { tunnelProbeFn = oldFn }()
 	e4 := testEngine()
 	on := true
 	e4.saved.TunnelProbe = &on
 	e4.tunnelRestart = make(chan uint64, 1)
-	tunnelProbeFn = func(string, string) bool {
+	defer swap(&tunnelProbeFn, func(string, string) bool {
 		f := false
 		e4.mu.Lock()
 		e4.saved.TunnelProbe = &f
 		e4.mu.Unlock()
 		return false
-	}
+	})()
 	ps := &tunnelProbeState{fails: 2, withdrawn: true, firstFail: time.Now().Add(-10 * time.Minute), epoch: e4.tunnelEpoch, host: e4.tunnelHost}
 	e4.tunnelVerified = false
 	e4.tunnelProbeStep(ps)
@@ -4212,9 +3943,7 @@ func TestUDPBufferCapTiers(t *testing.T) {
 func TestRaiseSysctlFloorOnlyRaises(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "rmem_max")
-	if err := os.WriteFile(path, []byte("212992\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, []byte("212992\n"))
 	raiseSysctlFloor(path, 4<<20)
 	if raw, _ := os.ReadFile(path); string(raw) != "4194304" {
 		t.Fatalf("not raised: %q", raw)
@@ -4224,9 +3953,7 @@ func TestRaiseSysctlFloorOnlyRaises(t *testing.T) {
 		t.Fatalf("lowered: %q", raw)
 	}
 	raiseSysctlFloor(filepath.Join(dir, "missing"), 4<<20) // silent
-	if err := os.WriteFile(path, []byte("garbage"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, []byte("garbage"))
 	raiseSysctlFloor(path, 4<<20) // unparsable: untouched
 	if raw, _ := os.ReadFile(path); string(raw) != "garbage" {
 		t.Fatalf("garbage overwritten: %q", raw)
@@ -4285,9 +4012,7 @@ func TestTCPTripleFloorValue(t *testing.T) {
 func TestRaiseTCPTripleFloorFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tcp_rmem")
-	if err := os.WriteFile(path, []byte("4096 131072 6291456\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, []byte("4096 131072 6291456\n"))
 	if !raiseTCPTripleFloor(path, 16<<20) {
 		t.Fatal("raise+readback failed")
 	}
@@ -4303,9 +4028,7 @@ func TestRaiseTCPTripleFloorFile(t *testing.T) {
 	if raiseTCPTripleFloor(filepath.Join(dir, "missing"), 16<<20) {
 		t.Fatal("missing file reported satisfied")
 	}
-	if err := os.WriteFile(path, []byte("garbage"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, []byte("garbage"))
 	if raiseTCPTripleFloor(path, 16<<20) {
 		t.Fatal("garbage reported satisfied")
 	}
@@ -4314,9 +4037,7 @@ func TestRaiseTCPTripleFloorFile(t *testing.T) {
 	}
 	// read-only file: write fails, silent false, content kept
 	// (root ignores mode bits, so only assert content either way)
-	if err := os.WriteFile(path, []byte("4096 16384 4194304"), 0o444); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, []byte("4096 16384 4194304"))
 	_ = raiseTCPTripleFloor(path, 16<<20)
 	if raw, _ := os.ReadFile(path); string(raw) != "4096 16384 4194304" && string(raw) != "4096 16384 16777216" {
 		t.Fatalf("unexpected content after read-only attempt: %q", raw)
@@ -4330,9 +4051,7 @@ func TestBoxConfigMasqueradeAndRealityWindow(t *testing.T) {
 	var cfg struct {
 		Inbounds []map[string]any `json:"inbounds"`
 	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(raw, &cfg))
 	var hy2, reality map[string]any
 	for _, in := range cfg.Inbounds {
 		switch in["tag"] {
@@ -4377,10 +4096,7 @@ func TestBoxConfigMasqueradeAndRealityWindow(t *testing.T) {
 // ===== eooce true-gap absorption regression tests =====
 
 func TestDerivePublicKeyRestoresPair(t *testing.T) {
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := must(ecdh.X25519().GenerateKey(rand.Reader))
 	privB64 := base64.RawURLEncoding.EncodeToString(priv.Bytes())
 	want := base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
 	if got, ok := derivePublicKey(privB64); !ok || got != want {
@@ -4391,27 +4107,18 @@ func TestDerivePublicKeyRestoresPair(t *testing.T) {
 	}
 	// Integration: a stored identity whose public half is
 	// damaged keeps its private key and gets the exact pbk back.
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	st := &state{UUID: "123e4567-e89b-12d3-a456-426614174000",
 		PrivateKey: privB64, PublicKey: "broken",
 		ShortID: "abcd1234", SubToken: "0123456789abcdef",
 		WSPaths:     [3]string{"/ws-aaaaaaaa", "/ws-bbbbbbbb", "/ws-cccccccc"},
 		VariantSalt: "0123456789abcdef0123456789abcdef", Gen: 5}
-	cert, key, err := selfSigned("www.microsoft.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cert, key := must2(selfSigned("www.microsoft.com"))
 	st.CertPEM, st.KeyPEM = cert, key
 	raw, _ := json.Marshal(st)
-	if err := writeFileAtomic(st.stateFilePath(),
-		(&engine{st: st}).encodeBlobVariantFor("cache", raw)); err != nil {
-		t.Fatal(err)
-	}
-	got, err := loadState("www.microsoft.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustOK(writeFileAtomic(st.stateFilePath(),
+		(&engine{st: st}).encodeBlobVariantFor("cache", raw)))
+	got := must(loadState("www.microsoft.com"))
 	if got.PrivateKey != privB64 || got.PublicKey != want {
 		t.Fatalf("pair rotated instead of derived: priv changed=%v pub=%q",
 			got.PrivateKey != privB64, got.PublicKey)
@@ -4419,10 +4126,7 @@ func TestDerivePublicKeyRestoresPair(t *testing.T) {
 }
 
 func TestValidCertPairGate(t *testing.T) {
-	cert, key, err := selfSigned("www.microsoft.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cert, key := must2(selfSigned("www.microsoft.com"))
 	if !validCertPair(cert, key, "www.microsoft.com") {
 		t.Fatal("own cert rejected")
 	}
@@ -4435,10 +4139,7 @@ func TestValidCertPairGate(t *testing.T) {
 }
 
 func TestCertFingerprintLeafOnly(t *testing.T) {
-	cert, key, err := selfSigned("www.microsoft.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cert, key := must2(selfSigned("www.microsoft.com"))
 	if certFingerprint(cert) == "" {
 		t.Fatal("real leaf produced no pin")
 	}
@@ -4452,8 +4153,7 @@ func TestCertFingerprintLeafOnly(t *testing.T) {
 }
 
 func TestPartialDamageBackupAndDiagNote(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	logRing = nil
 	st := &state{UUID: "123e4567-e89b-12d3-a456-426614174000",
 		ShortID: "zz", SubToken: "0123456789abcdef",
@@ -4461,14 +4161,9 @@ func TestPartialDamageBackupAndDiagNote(t *testing.T) {
 		VariantSalt: "0123456789abcdef0123456789abcdef", Gen: 5}
 	fillValidIdentity(t, st)
 	raw, _ := json.Marshal(st)
-	if err := writeFileAtomic(st.stateFilePath(),
-		(&engine{st: st}).encodeBlobVariantFor("cache", raw)); err != nil {
-		t.Fatal(err)
-	}
-	got, err := loadState("www.microsoft.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustOK(writeFileAtomic(st.stateFilePath(),
+		(&engine{st: st}).encodeBlobVariantFor("cache", raw)))
+	got := must(loadState("www.microsoft.com"))
 	if got.UUID != st.UUID || !validShortID(got.ShortID) {
 		t.Fatalf("partial repair wrong: %+v", got)
 	}
@@ -4520,15 +4215,9 @@ func TestArgoAuthWhitespaceAndCanonical(t *testing.T) {
 	// Extra fields / formatting do not reach disk.
 	e := testEngine()
 	messy := `{ "TunnelID":"123e4567-e89b-12d3-a456-426614174000", "Extra":"drop-me", "TunnelSecret":"sec", "AccountTag":"tag" }`
-	cfg, cleanup, err := e.writeJSONTunnelConfig(messy, "fixed.example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg, cleanup := must2(e.writeJSONTunnelConfig(messy, "fixed.example.com"))
 	defer cleanup()
-	credRaw, err := os.ReadFile(filepath.Join(filepath.Dir(cfg), "credentials.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	credRaw := must(os.ReadFile(filepath.Join(filepath.Dir(cfg), "credentials.json")))
 	if strings.Contains(string(credRaw), "drop-me") ||
 		!strings.Contains(string(credRaw), `"AccountTag":"tag"`) {
 		t.Fatalf("credentials not canonical: %s", credRaw)
@@ -4630,23 +4319,13 @@ func TestSnapshotEffectiveConsistent(t *testing.T) {
 func TestSwapDirAtomic(t *testing.T) {
 	root := t.TempDir()
 	dest := filepath.Join(root, "cache-browser", "chrome")
-	if err := os.MkdirAll(dest, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dest, "chrome"), []byte("old"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(os.MkdirAll(dest, 0o755))
+	mustWrite(t, filepath.Join(dest, "chrome"), []byte("old"))
 	newDir := filepath.Join(root, ".tmp-browser-new-x", "chrome")
-	if err := os.MkdirAll(newDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(newDir, "chrome"), []byte("new"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(os.MkdirAll(newDir, 0o755))
+	mustWrite(t, filepath.Join(newDir, "chrome"), []byte("new"))
 	trash := filepath.Join(root, ".tmp-browser-old-x")
-	if err := swapDirAtomic(newDir, dest, trash); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(swapDirAtomic(newDir, dest, trash))
 	raw, _ := os.ReadFile(filepath.Join(dest, "chrome"))
 	if string(raw) != "new" {
 		t.Fatalf("dest = %q", raw)
@@ -4688,26 +4367,18 @@ func makeCertPair(t *testing.T, sni string, notBefore, notAfter time.Time, rsaKe
 	var keyPEM []byte
 	var err error
 	if rsaKey {
-		k, kerr := rsa.GenerateKey(rand.Reader, 2048)
-		if kerr != nil {
-			t.Fatal(kerr)
-		}
+		k := must(rsa.GenerateKey(rand.Reader, 2048))
 		der, err = x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
 		keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY",
 			Bytes: x509.MarshalPKCS1PrivateKey(k)})
 	} else {
-		k, kerr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if kerr != nil {
-			t.Fatal(kerr)
-		}
+		k := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
 		der, err = x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
 		var kd []byte
 		kd, err = x509.MarshalECPrivateKey(k)
 		keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kd})
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustOK(err)
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
 		string(keyPEM)
 }
@@ -4744,14 +4415,11 @@ func TestValidCertPairTimeAndCurve(t *testing.T) {
 
 func TestLifecyclePhaseAndStoppingGate(t *testing.T) {
 	e := &engine{quit: make(chan struct{}), st: &state{VariantSalt: "0123456789abcdef"}}
-	e.setPhase(phaseStarting)
-	if e.getPhase() != phaseStarting || e.stopping() {
-		t.Fatal("starting phase wrong")
+	if e.stopping() {
+		t.Fatal("fresh engine must not read as stopping")
 	}
-	e.setPhase(phaseRunning)
 	close(e.quit)
-	e.setPhase(phaseStopping)
-	if !e.stopping() || e.getPhase() != phaseStopping {
+	if !e.stopping() {
 		t.Fatal("stopping gate wrong")
 	}
 	// A stopping engine must not adopt egress or publish.
@@ -4774,10 +4442,8 @@ func TestLifecyclePhaseAndStoppingGate(t *testing.T) {
 func TestStartBlockedByStopPending(t *testing.T) {
 	gMu.Lock()
 	defer gMu.Unlock()
-	old := stopPending
-	defer func() { stopPending = old }()
 	pending := make(chan struct{})
-	stopPending = pending
+	defer swap(&stopPending, pending)()
 	if !startBlockedByStop() {
 		t.Fatal("pending stop must block start")
 	}
@@ -4848,18 +4514,12 @@ func TestAudit1974Features(t *testing.T) {
 	}
 	dir := t.TempDir()
 	keep := filepath.Join(dir, ".tmp-browser-backup")
-	if err := os.MkdirAll(keep, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(keep, "keep.txt"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(os.MkdirAll(keep, 0o755))
+	mustWrite(t, filepath.Join(keep, "keep.txt"), []byte("x"))
 	old := time.Now().Add(-3 * time.Hour)
 	_ = os.Chtimes(keep, old, old)
 	cleanupOldFiles(dir, time.Now())
-	if _, err := os.Stat(filepath.Join(keep, "keep.txt")); err != nil {
-		t.Fatalf("cleanup deleted user dir: %v", err)
-	}
+	must(os.Stat(filepath.Join(keep, "keep.txt")))
 	// F3: internal whitespace in JSON credential fields rejected.
 	for _, v := range []string{
 		`{"AccountTag":"ta g","TunnelSecret":"sec","TunnelID":"00000000-0000-4000-8000-000000000001"}`,
@@ -4891,8 +4551,7 @@ func TestAudit1974Features(t *testing.T) {
 }
 
 func TestAudit1974PublishInFlightAfterStop(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	e := &engine{
 		quit: make(chan struct{}), coreHealthy: true,
 		nodeHost: "203.0.113.9", publishPort: 8443,
@@ -4906,10 +4565,7 @@ func TestAudit1974PublishInFlightAfterStop(t *testing.T) {
 	close(e.quit)
 	e.publishMu.Unlock()
 	<-done
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	entries := must(os.ReadDir(dir))
 	for _, en := range entries {
 		if strings.HasSuffix(en.Name(), ".dat") {
 			t.Fatalf("stopping engine wrote notes file %s", en.Name())
@@ -4970,16 +4626,10 @@ func TestAudit1975BigTierScaling(t *testing.T) {
 		strings.Contains(cfg, "connection_receive_window") {
 		t.Fatalf("big tier must set stream 16MiB only: %s", cfg)
 	}
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := must(ecdh.X25519().GenerateKey(rand.Reader))
 	te.st.PrivateKey = base64.RawURLEncoding.EncodeToString(priv.Bytes())
 	te.st.PublicKey = base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
-	cert, key, err := selfSigned("www.iij.ad.jp")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cert, key := must2(selfSigned("www.iij.ad.jp"))
 	te.st.CertPEM, te.st.KeyPEM = cert, key
 	if _, err := prepareBox(te.buildBoxConfig()); err != nil &&
 		!strings.Contains(err.Error(), "with_utls") {
@@ -5020,9 +4670,7 @@ func TestAudit1976MasqueradeHeadersLive(t *testing.T) {
 	var cfg struct {
 		Inbounds []map[string]any `json:"inbounds"`
 	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(raw, &cfg))
 	for _, in := range cfg.Inbounds {
 		if in["tag"] != "hy2" {
 			continue
@@ -5248,15 +4896,9 @@ func TestUDPBufferSetsockopt(t *testing.T) {
 	if len(fds) == 0 {
 		t.Fatal("own UDP socket fd not found by inode match")
 	}
-	before, err := syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := must(syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF))
 	applyUDPBufferSetsockopt(2048, port) // cap 32MiB, kernel may clamp
-	after, err := syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF)
-	if err != nil {
-		t.Fatal(err)
-	}
+	after := must(syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF))
 	// Kernel rmem_max may clamp both sizes to the same
 	// value (CI runner: 2MiB); growth is only assertable
 	// where the ceiling allows it.
@@ -5265,10 +4907,7 @@ func TestUDPBufferSetsockopt(t *testing.T) {
 	}
 	// 128MB tier sets down toward its 4MiB cap.
 	applyUDPBufferSetsockopt(128, port)
-	small, err := syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF)
-	if err != nil {
-		t.Fatal(err)
-	}
+	small := must(syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF))
 	if small > after || small > 8<<20 {
 		t.Fatalf("128 tier SO_RCVBUF = %d, want at most %d and near 4MiB cap", small, after)
 	}
@@ -5334,11 +4973,8 @@ func TestUDPBufferProbeReadback(t *testing.T) {
 // live socket at the old tier. Both paths must land on the
 // same readback as the initial startBox apply.
 func TestUDPBufferRebuildAndLiveTier(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
-	st, err := loadState("www.iij.ad.jp")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testStateDir(t)
+	st := must(loadState("www.iij.ad.jp"))
 	e := testEngine()
 	e.st = st
 	e.port = freePort()
@@ -5366,22 +5002,15 @@ func TestUDPBufferRebuildAndLiveTier(t *testing.T) {
 		if len(fds) == 0 {
 			t.Fatalf("no own UDP socket fd on port %d", e.port)
 		}
-		var err error
-		if rcv, err = syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF); err != nil {
-			t.Fatal(err)
-		}
-		if snd, err = syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_SNDBUF); err != nil {
-			t.Fatal(err)
-		}
+		rcv = must(syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_RCVBUF))
+		snd = must(syscall.GetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_SNDBUF))
 		return rcv, snd
 	}
 	rcv0, snd0 := readback()
 	if rcv0 > 4<<20 || snd0 > 4<<20 {
 		t.Fatalf("128MB startBox readback rcv=%d snd=%d exceeds 4MiB cap", rcv0, snd0)
 	}
-	if err := e.rebuildCore(); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(e.rebuildCore())
 	if rcv, snd := readback(); rcv != rcv0 || snd != snd0 {
 		t.Fatalf("rebuildCore lost tier cap: rcv=%d snd=%d, want startBox readback %d/%d",
 			rcv, snd, rcv0, snd0)
@@ -6267,9 +5896,7 @@ func TestCappedDirectOutboundForwardsInterfaces1979(t *testing.T) {
 	if !ok {
 		t.Fatal("wrapper does not implement adapter.Lifecycle")
 	}
-	if err := lifecycle.Start(adapter.StartStatePostStart, nil); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(lifecycle.Start(adapter.StartStatePostStart, nil))
 	if len(inner.started) != 1 || inner.started[0] != adapter.StartStatePostStart {
 		t.Fatalf("Start not forwarded: %v", inner.started)
 	}
@@ -6394,18 +6021,12 @@ func TestCappedDirectOutboundParallelCap1979(t *testing.T) {
 			return w.DialParallelNetwork(context.Background(), "tcp", dst, addrs, nil, 0)
 		}},
 	} {
-		conn, err := tc.dial()
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
+		conn := must(tc.dial())
 		sc, ok := conn.(syscall.Conn)
 		if !ok {
 			t.Fatalf("%s: conn is not syscall.Conn", tc.name)
 		}
-		raw, err := sc.SyscallConn()
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := must(sc.SyscallConn())
 		var got int
 		var gotErr error
 		_ = raw.Control(func(fd uintptr) {
@@ -6432,9 +6053,7 @@ func TestCappedDirectOutboundBareInnerFallback1979(t *testing.T) {
 	// bareDirectOutbound embeds the interface, hiding the
 	// fake's optional methods behind the interface value.
 	w := &cappedDirectOutbound{Outbound: &bareDirectOutbound{Outbound: inner}}
-	if err := w.Start(adapter.StartStateStart, nil); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(w.Start(adapter.StartStateStart, nil))
 	w.InterfaceUpdated(context.Background())
 	if w.PreMatchFlow("icmp", netip.MustParseAddr("203.0.113.1")) != adapter.PreMatchContinue {
 		t.Fatal("bare inner PreMatchFlow must continue")

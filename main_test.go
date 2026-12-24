@@ -36,6 +36,104 @@ const (
 	testHost  = "alpha-beta-gamma.trycloudflare.com"
 )
 
+// must/mustOK/must2 collapse the err-check boilerplate: a
+// non-nil err panics (failing the test binary, stack naming
+// the call line) instead of t.Fatal.
+func must[T any](v T, err error) T { mustOK(err); return v }
+
+func must2[T, U any](a T, b U, err error) (T, U) { mustOK(err); return a, b }
+
+func mustOK(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+// mkReq builds one request (body passed through as-is: nil
+// stays nil, an empty reader stays non-nil) and applies mods.
+func mkReq(method, path string, body io.Reader, mods ...func(*http.Request)) *http.Request {
+	req := httptest.NewRequest(method, path, body)
+	for _, mod := range mods {
+		mod(req)
+	}
+	return req
+}
+
+// serveReq serves one mkReq request on h and returns the
+// recorder.
+func serveReq(h http.Handler, method, path string, body io.Reader, mods ...func(*http.Request)) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, mkReq(method, path, body, mods...))
+	return rec
+}
+
+// swap sets *p to v and returns the restore func, for
+// `defer swap(&seam, value)()` (defer timing unchanged).
+func swap[T any](p *T, v T) func() {
+	old := *p
+	*p = v
+	return func() { *p = old }
+}
+
+// cookieOf returns the first cookie named name in rec's
+// response, or nil.
+func cookieOf(rec *httptest.ResponseRecorder, name string) *http.Cookie {
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+// previewPost posts body to /preview on h (handler or
+// http.HandlerFunc(e.servePreview)) with the given type.
+func previewPost(h http.Handler, body io.Reader, contentType string) *httptest.ResponseRecorder {
+	return serveReq(h, "POST", "/preview", body, func(r *http.Request) { r.Header.Set("Content-Type", contentType) })
+}
+
+// hy2Link returns e's hysteria2 subscription link.
+func hy2Link(t *testing.T, e *engine) string {
+	t.Helper()
+	for _, l := range e.nodes() {
+		if strings.HasPrefix(l, "hysteria2://") {
+			return l
+		}
+	}
+	t.Fatal("no hysteria2 link")
+	return ""
+}
+
+// waitUntil polls cond every interval until it holds or
+// timeout passes; reports whether it held.
+func waitUntil(timeout, interval time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if cond() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(interval)
+	}
+}
+
+// bodyServer serves body for every request, after delay
+// when delay > 0; hooks (UA capture, status header) run
+// first.
+func bodyServer(body string, delay time.Duration, hooks ...func(http.ResponseWriter, *http.Request)) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, hook := range hooks {
+			hook(w, r)
+		}
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+}
+
 func testEngine() *engine {
 	return &engine{
 		st: &state{
@@ -70,13 +168,12 @@ func TestBareSubscriptionPath(t *testing.T) {
 	e := testEngine()
 	h := e.handler()
 	get := func(path string, hdr map[string]string) (int, string) {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.RemoteAddr = "127.0.0.1:12345" // local caller (healthz gate)
-		for k, v := range hdr {
-			req.Header.Set(k, v)
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := serveReq(h, http.MethodGet, path, nil, func(r *http.Request) {
+			r.RemoteAddr = "127.0.0.1:12345" // local caller (healthz gate)
+			for k, v := range hdr {
+				r.Header.Set(k, v)
+			}
+		})
 		return rec.Code, rec.Body.String()
 	}
 
@@ -126,19 +223,14 @@ func TestBareSubscriptionPath(t *testing.T) {
 	}
 	// Non-GET on root and on the bare path joins the unified 404.
 	for _, path := range []string{"/", "/zhkarc"} {
-		req := httptest.NewRequest(http.MethodPost, path, nil)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := serveReq(h, http.MethodPost, path, nil)
 		if rec.Code != 404 || rec.Body.String() != want404 {
 			t.Fatalf("POST %s -> %d %q, want identical 404", path, rec.Code, rec.Body.String())
 		}
 	}
 	// Local healthz (watchdog, origin port) still works, no secrets.
 	{
-		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-		req.RemoteAddr = "127.0.0.1:12345"
-		rec := httptest.NewRecorder()
-		e.originHandler().ServeHTTP(rec, req)
+		rec := serveReq(e.originHandler(), http.MethodGet, "/healthz", nil, func(r *http.Request) { r.RemoteAddr = "127.0.0.1:12345" })
 		code, body = rec.Code, rec.Body.String()
 	}
 	if code != 200 || strings.Contains(body, testHost) || strings.Contains(body, testUUID) {
@@ -176,18 +268,14 @@ func TestStatusDesensitized(t *testing.T) {
 }
 
 func TestPublishNodesOwnerFileOnly(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	e := testEngine()
 	logMu.Lock()
 	logRing = nil
 	logMu.Unlock()
 	e.publishNodes()
 	path := variantPath(t, dir, "notes", "dat")
-	fi, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("nodes file: %v", err)
-	}
+	fi := must(os.Stat(path))
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("nodes file perm %o, want 600", fi.Mode().Perm())
 	}
@@ -260,15 +348,9 @@ func TestTunnelArgs(t *testing.T) {
 func TestJSONTunnelConfig(t *testing.T) {
 	e := testEngine()
 	cred := `{"AccountTag":"acct","TunnelSecret":"c2VjcmV0","TunnelID":"11111111-2222-4333-8444-555555555555"}`
-	cfg, cleanup, err := e.writeJSONTunnelConfig(cred, "fixed.example.com")
-	if err != nil {
-		t.Fatalf("writeJSONTunnelConfig: %v", err)
-	}
+	cfg, cleanup := must2(e.writeJSONTunnelConfig(cred, "fixed.example.com"))
 	defer cleanup()
-	raw, err := os.ReadFile(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := must(os.ReadFile(cfg))
 	for _, want := range []string{"protocol: http2", `hostname: "fixed.example.com"`,
 		"service: http://127.0.0.1:18081", `tunnel: "11111111-2222-4333-8444-555555555555"`} {
 		if !strings.Contains(string(raw), want) {
@@ -287,14 +369,9 @@ func TestJSONTunnelConfig(t *testing.T) {
 func TestTunnelNodeFields(t *testing.T) {
 	e := testEngine() // tunnel up, host = testHost
 	decode := func(link string) map[string]any {
-		raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(link, "vmess://"))
-		if err != nil {
-			t.Fatalf("decode vmess link: %v", err)
-		}
+		raw := must(base64.StdEncoding.DecodeString(strings.TrimPrefix(link, "vmess://")))
 		var m map[string]any
-		if err := json.Unmarshal(raw, &m); err != nil {
-			t.Fatalf("unmarshal vmess link: %v", err)
-		}
+		mustOK(json.Unmarshal(raw, &m))
 		return m
 	}
 	links := e.nodes()
@@ -349,8 +426,7 @@ func TestTunnelNodeFields(t *testing.T) {
 // only. Fixed round unregistered -> 2 nodes; degraded quick round
 // registered -> tunnel nodes carry the quick host, not the fixed.
 func TestPublishOnlyLiveHost(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	e := testEngine()
 	e.tunnelUp = false
 	e.tunnelHost = ""
@@ -370,10 +446,7 @@ func TestPublishOnlyLiveHost(t *testing.T) {
 	for _, link := range links[2:] {
 		raw := link
 		if strings.HasPrefix(link, "vmess://") {
-			dec, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(link, "vmess://"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			dec := must(base64.StdEncoding.DecodeString(strings.TrimPrefix(link, "vmess://")))
 			raw = string(dec)
 		}
 		if strings.Contains(raw, "fixed.example.com") {
@@ -393,14 +466,13 @@ func TestIsolateTunnelEnv(t *testing.T) {
 	t.Setenv("TUNNEL_HOSTNAME", "leftover.example.com")
 	t.Setenv("TUNNEL_TOKEN", "tok123")
 	t.Setenv("KEEP_ME", "yes")
-	restore := isolateTunnelEnv()
+	isolateTunnelEnv()
 	if os.Getenv("TUNNEL_HOSTNAME") != "" || os.Getenv("TUNNEL_TOKEN") != "" {
 		t.Fatal("TUNNEL_* must be unset during isolation")
 	}
 	if os.Getenv("KEEP_ME") != "yes" {
 		t.Fatal("non-TUNNEL_ variables must survive isolation")
 	}
-	restore()
 	// Whitelist era: TUNNEL_* never goes back into the libc
 	// environment; our own reads serve from the snapshot.
 	if os.Getenv("TUNNEL_HOSTNAME") != "" || os.Getenv("TUNNEL_TOKEN") != "" {
@@ -409,15 +481,9 @@ func TestIsolateTunnelEnv(t *testing.T) {
 }
 
 func TestClearingTunnelConfig(t *testing.T) {
-	path, cleanup, err := testEngine().writeClearingTunnelConfig(false)
-	if err != nil {
-		t.Fatalf("writeClearingTunnelConfig: %v", err)
-	}
+	path, cleanup := must2(testEngine().writeClearingTunnelConfig(false))
 	defer cleanup()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := must(os.ReadFile(path))
 	for _, want := range []string{`tunnel: ""`, `credentials-file: ""`, "ingress: []", "protocol: http2"} {
 		if !strings.Contains(string(raw), want) {
 			t.Fatalf("clearing config missing %q:\n%s", want, raw)
@@ -437,8 +503,7 @@ func TestClearingTunnelConfig(t *testing.T) {
 }
 
 func TestTunnelLogLineUpDown(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	e := testEngine()
 	e.tunnelUp = false
 	e.tunnelHost = ""
@@ -521,8 +586,7 @@ func TestLogsAndStatusNoProtocolWords(t *testing.T) {
 }
 
 func TestStateEncodedMigration(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	t.Setenv("UUID", "")
 	legacy := filepath.Join(dir, legacyStateName)
 	_ = os.WriteFile(legacy, []byte(`{"uuid":"`+testUUID+`"}`), 0o600)
@@ -531,10 +595,7 @@ func TestStateEncodedMigration(t *testing.T) {
 	if err != nil || st.UUID != testUUID {
 		t.Fatalf("migration load: %v %+v", err, st)
 	}
-	raw, err := os.ReadFile(variantPath(t, dir, "cache", "dat"))
-	if err != nil {
-		t.Fatalf("encoded state missing: %v", err)
-	}
+	raw := must(os.ReadFile(variantPath(t, dir, "cache", "dat")))
 	if strings.Contains(string(raw), testUUID) || strings.Contains(string(raw), "private_key") {
 		t.Fatalf("state file plaintext leak: %q", raw)
 	}
@@ -613,17 +674,13 @@ func TestDetectNodeHost(t *testing.T) {
 }
 
 func TestFetchEgressIP(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("203.0.113.55\n"))
-	}))
+	srv := bodyServer("203.0.113.55\n", 0)
 	defer srv.Close()
 	if got := testEngine().fetchEgressIP(srv.Client(), []string{srv.URL}); got != "203.0.113.55" {
 		t.Fatalf("fetchEgressIP = %q", got)
 	}
 	// Private / junk answers are rejected.
-	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("192.168.1.1"))
-	}))
+	bad := bodyServer("192.168.1.1", 0)
 	defer bad.Close()
 	if got := testEngine().fetchEgressIP(bad.Client(), []string{bad.URL}); got != "" {
 		t.Fatalf("fetchEgressIP(private) = %q, want empty", got)
@@ -656,27 +713,17 @@ func countLog(substr string) int {
 // Previous-generation secret files migrate forward with identity
 // and settings intact, and the old names do not linger.
 func TestLegacyFileMigration(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
-	st1, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := testStateDir(t)
+	st1 := must(loadState("example.com"))
 	raw := mustRead(t, variantPath(t, dir, "cache", "dat"))
-	dir2 := t.TempDir()
-	t.Setenv("STATE_DIR", dir2)
-	if err := os.WriteFile(filepath.Join(dir2, legacyStateFileName), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st2, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir2 := testStateDir(t)
+	mustWrite(t, filepath.Join(dir2, legacyStateFileName), raw)
+	st2 := must(loadState("example.com"))
 	if st2.UUID != st1.UUID || st2.PrivateKey != st1.PrivateKey || st2.SubToken != st1.SubToken {
 		t.Fatal("identity must survive the file rename")
 	}
 	if p := variantPath(t, dir2, "cache", "dat"); p == "" {
-		t.Fatalf("current state file missing after migration: %v", err)
+		t.Fatal("current state file missing after migration")
 	}
 	if _, err := os.Stat(filepath.Join(dir2, legacyStateFileName)); !os.IsNotExist(err) {
 		t.Fatal("legacy state file must be removed after migration")
@@ -684,9 +731,7 @@ func TestLegacyFileMigration(t *testing.T) {
 
 	// Saved settings and launcher values migrate the same way.
 	prefsRaw := encodeBlob([]byte(`{"j":"HK","k":"saved-pass"}`))
-	if err := os.WriteFile(filepath.Join(dir2, legacyPrefsFileName), prefsRaw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(dir2, legacyPrefsFileName), prefsRaw)
 	if got := loadSettingsFile(prefsFileName); got.Prefix != "HK" || got.ConsolePass != "saved-pass" {
 		t.Fatalf("prefs migration lost values: %+v", got)
 	}
@@ -694,9 +739,7 @@ func TestLegacyFileMigration(t *testing.T) {
 		t.Fatal("legacy prefs file must be removed after migration")
 	}
 	launcherRaw := encodeBlob([]byte(`{"j":"JP"}`))
-	if err := os.WriteFile(filepath.Join(dir2, legacyLauncherName), launcherRaw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(dir2, legacyLauncherName), launcherRaw)
 	if got := loadSettingsFile(launcherFileName); got.Prefix != "JP" {
 		t.Fatalf("launcher migration lost values: %+v", got)
 	}
@@ -706,9 +749,7 @@ func TestLegacyFileMigration(t *testing.T) {
 
 	// Leaderboard: encoded legacy file becomes plain JSON.
 	scoresRaw, _ := json.Marshal([]scoreEntry{{Name: "ace", Score: 42, At: 1}})
-	if err := os.WriteFile(filepath.Join(dir2, legacyScoresFile), encodeBlob(scoresRaw), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(dir2, legacyScoresFile), encodeBlob(scoresRaw))
 	e := testEngine()
 	if top := e.gameState().topScores(5); len(top) != 1 || top[0].Name != "ace" {
 		t.Fatalf("legacy scores not read: %+v", top)
@@ -724,8 +765,7 @@ func TestLegacyFileMigration(t *testing.T) {
 
 // The ready line fires once, only when everything enabled is up.
 func TestReadyLogGate(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	resetLog(t)
 	e := testEngine()
 	e.tunnelUp = false
@@ -760,19 +800,15 @@ func TestLogDedupAlternating(t *testing.T) {
 }
 
 func TestFaviconAndRobots(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	h := testEngine().handler()
-	req := httptest.NewRequest(http.MethodGet, "/favicon.ico", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := serveReq(h, http.MethodGet, "/favicon.ico", nil)
 	body := rec.Body.Bytes()
 	if rec.Code != 200 || rec.Header().Get("Content-Type") != "image/x-icon" ||
 		len(body) < 22 || body[2] != 1 || body[4] != 1 {
 		t.Fatalf("favicon -> %d %q %d bytes", rec.Code, rec.Header().Get("Content-Type"), len(body))
 	}
-	req = httptest.NewRequest(http.MethodGet, "/robots.txt", nil)
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = serveReq(h, http.MethodGet, "/robots.txt", nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "User-agent: *") ||
 		strings.Contains(rec.Body.String(), "zhk") {
 		t.Fatalf("robots -> %d %q", rec.Code, rec.Body.String())
@@ -824,10 +860,7 @@ func TestMissingHostStyled400(t *testing.T) {
 // manifest), the engine default, and the launcher copy the
 // downgrade guard compares against.
 func TestBuildVersionInSync(t *testing.T) {
-	raw, err := os.ReadFile("version.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := must(os.ReadFile("version.txt"))
 	v := strings.TrimSpace(string(raw))
 	if v == "" || strings.Trim(v, "0123456789") != "" {
 		t.Fatalf("version.txt must be digits only, got %q", v)
@@ -835,10 +868,7 @@ func TestBuildVersionInSync(t *testing.T) {
 	if buildVersion != v {
 		t.Fatalf("engine buildVersion %q != version.txt %q", buildVersion, v)
 	}
-	app, err := os.ReadFile("launcher/app.py")
-	if err != nil {
-		t.Fatal(err)
-	}
+	app := must(os.ReadFile("launcher/app.py"))
 	if !strings.Contains(string(app), "_BUILD_VERSION = "+v) {
 		t.Fatalf("app.py _BUILD_VERSION must equal version.txt %q", v)
 	}
@@ -851,17 +881,12 @@ func TestHealthzOKSemantics(t *testing.T) {
 	e := testEngine()
 	e.health = "degraded"
 	e.startedAt = time.Now().Add(-time.Minute)
-	req := httptest.NewRequest("GET", "/healthz", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
-	rec := httptest.NewRecorder()
-	e.originHandler().ServeHTTP(rec, req)
+	rec := serveReq(e.originHandler(), "GET", "/healthz", nil, func(r *http.Request) { r.RemoteAddr = "127.0.0.1:12345" })
 	if rec.Code != 200 {
 		t.Fatalf("healthz -> %d", rec.Code)
 	}
 	var hz map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &hz); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(rec.Body.Bytes(), &hz))
 	if len(hz) != 2 || hz["ok"] != true {
 		t.Fatalf("healthz must be {ok:true, uptime_s:N}: %s", rec.Body)
 	}
@@ -879,9 +904,7 @@ func TestJoinResponseHasNoCounted(t *testing.T) {
 		t.Fatalf("join -> %d %s", rec.Code, rec.Body)
 	}
 	var payload map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(rec.Body.Bytes(), &payload))
 	if _, leaked := payload["counted"]; leaked {
 		t.Fatalf("join response leaks counted: %s", rec.Body)
 	}
@@ -943,10 +966,7 @@ func TestAssetETag(t *testing.T) {
 		t.Fatal("asset must carry Content-Length")
 	}
 	for _, inm := range []string{etag, "W/" + etag, `"other", ` + etag, "*"} {
-		req := httptest.NewRequest("GET", "/assets/arena.css", nil)
-		req.Header.Set("If-None-Match", inm)
-		r2 := httptest.NewRecorder()
-		h.ServeHTTP(r2, req)
+		r2 := serveReq(h, "GET", "/assets/arena.css", nil, func(r *http.Request) { r.Header.Set("If-None-Match", inm) })
 		if r2.Code != http.StatusNotModified || r2.Body.Len() != 0 {
 			t.Fatalf("If-None-Match %s -> %d body %dB, want bare 304", inm, r2.Code, r2.Body.Len())
 		}
@@ -954,10 +974,7 @@ func TestAssetETag(t *testing.T) {
 			t.Fatal("304 must repeat the ETag")
 		}
 	}
-	req := httptest.NewRequest("GET", "/assets/arena.css", nil)
-	req.Header.Set("If-None-Match", `"stale"`)
-	r3 := httptest.NewRecorder()
-	h.ServeHTTP(r3, req)
+	r3 := serveReq(h, "GET", "/assets/arena.css", nil, func(r *http.Request) { r.Header.Set("If-None-Match", `"stale"`) })
 	if r3.Code != 200 || r3.Body.Len() == 0 {
 		t.Fatalf("stale ETag -> %d, want full 200", r3.Code)
 	}
@@ -976,14 +993,12 @@ func TestHealthzNoDifferential(t *testing.T) {
 	front, origin := e.handler(), e.originHandler()
 
 	serve := func(h http.Handler, method, path, remote string, hdr map[string]string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, path, nil)
-		req.RemoteAddr = remote
-		for k, v := range hdr {
-			req.Header.Set(k, v)
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+		return serveReq(h, method, path, nil, func(r *http.Request) {
+			r.RemoteAddr = remote
+			for k, v := range hdr {
+				r.Header.Set(k, v)
+			}
+		})
 	}
 	same404 := func(rec, want *httptest.ResponseRecorder, what string) {
 		t.Helper()
@@ -1059,18 +1074,13 @@ func TestPreviewOneByOne(t *testing.T) {
 	}
 	for name, encode := range encoders {
 		var raw bytes.Buffer
-		if err := encode(&raw); err != nil {
-			t.Fatalf("%s encode: %v", name, err)
-		}
+		mustOK(encode(&raw))
 		var form bytes.Buffer
 		mw := multipart.NewWriter(&form)
 		fw, _ := mw.CreateFormFile("image", "pixel."+name)
 		_, _ = fw.Write(raw.Bytes())
 		_ = mw.Close()
-		req := httptest.NewRequest("POST", "/preview", &form)
-		req.Header.Set("Content-Type", mw.FormDataContentType())
-		rec := httptest.NewRecorder()
-		e.handler().ServeHTTP(rec, req)
+		rec := previewPost(e.handler(), &form, mw.FormDataContentType())
 		if rec.Code != 200 || rec.Header().Get("Content-Type") != "image/jpeg" {
 			t.Fatalf("1x1 %s preview -> %d %q", name, rec.Code, rec.Body.String())
 		}
@@ -1119,12 +1129,6 @@ func badVariantFiles(t *testing.T, dir string) []string {
 // prefix and egress probing. Same deployment: byte-stable, no
 // differential. Different deployments: no shared face.
 
-func round5aEngine(salt string) *engine {
-	e := testEngine()
-	e.st.VariantSalt = salt
-	return e
-}
-
 // restoreSiteLogPrefix puts the global log prefix back to the
 // neutral default so other tests see a stable prefix.
 func restoreSiteLogPrefix(t *testing.T) {
@@ -1137,7 +1141,7 @@ func restoreSiteLogPrefix(t *testing.T) {
 func TestRound5A404VariantPerDeployment(t *testing.T) {
 	pages := map[string]bool{}
 	for i := 0; i < 12; i++ {
-		e := round5aEngine(fmt.Sprintf("salt-%d-0123456789abcdef0123", i))
+		e := saltedEngine(fmt.Sprintf("salt-%d-0123456789abcdef0123", i))
 		page := e.notFoundPage(true)
 		// Same deployment: identical bytes every render.
 		if page != e.notFoundPage(true) {
@@ -1166,13 +1170,10 @@ func TestRound5A404VariantPerDeployment(t *testing.T) {
 	}
 	// Handler level: every dead end in one deployment is the
 	// same bytes, and the door is one of them.
-	e := round5aEngine("handler-salt-0123456789abcdef")
+	e := saltedEngine("handler-salt-0123456789abcdef")
 	h := e.handler()
 	get := func(path string) string {
-		req := httptest.NewRequest("GET", path, nil)
-		req.RemoteAddr = "198.51.100.1:1000"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := serveReq(h, "GET", path, nil, func(r *http.Request) { r.RemoteAddr = "198.51.100.1:1000" })
 		if rec.Code != 404 {
 			t.Fatalf("GET %s -> %d, want 404", path, rec.Code)
 		}
@@ -1198,7 +1199,7 @@ func TestRound5A404VariantPerDeployment(t *testing.T) {
 func TestRound5A400DateAndVariant(t *testing.T) {
 	pages := map[string]bool{}
 	for i := 0; i < 12; i++ {
-		e := round5aEngine(fmt.Sprintf("salt-%d-0123456789abcdef0123", i))
+		e := saltedEngine(fmt.Sprintf("salt-%d-0123456789abcdef0123", i))
 		resp := e.badRequestResponse()
 		head, body, ok := strings.Cut(resp, "\r\n\r\n")
 		if !ok {
@@ -1214,9 +1215,7 @@ func TestRound5A400DateAndVariant(t *testing.T) {
 			hdr[k] = v
 		}
 		// Date present and parseable, like an ordinary server.
-		if _, err := http.ParseTime(hdr["Date"]); err != nil {
-			t.Fatalf("400 Date header %q unparseable: %v", hdr["Date"], err)
-		}
+		must(http.ParseTime(hdr["Date"]))
 		if hdr["Cache-Control"] != "no-store" ||
 			hdr["Content-Type"] != "text/html; charset=utf-8" ||
 			hdr["X-Content-Type-Options"] != "nosniff" ||
@@ -1250,21 +1249,14 @@ func TestRound5A400DateAndVariant(t *testing.T) {
 	}
 
 	// Wire level: garbage at the front door gets the dated 400.
-	t.Setenv("STATE_DIR", t.TempDir())
-	e := round5aEngine("front-salt-0123456789abcdef00")
+	testStateDir(t)
+	e := saltedEngine("front-salt-0123456789abcdef00")
 	e.port = freePort()
-	if err := e.startFront(); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(e.startFront())
 	defer closeFront(e)
-	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port)), 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := must(net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port)), 2*time.Second))
 	defer c.Close()
-	if _, err := io.WriteString(c, "\x00\x01\x02garbage\r\n\r\n"); err != nil {
-		t.Fatal(err)
-	}
+	must(io.WriteString(c, "\x00\x01\x02garbage\r\n\r\n"))
 	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 	raw, _ := io.ReadAll(c)
 	resp := string(raw)
@@ -1277,8 +1269,7 @@ func TestRound5A400DateAndVariant(t *testing.T) {
 }
 
 func TestRound5AStateSuffixMigration(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	t.Setenv("UUID", "")
 	defer restoreSiteLogPrefix(t)
 	// Identity under the previous fixed name, salt already minted.
@@ -1290,17 +1281,13 @@ func TestRound5AStateSuffixMigration(t *testing.T) {
 	}
 	fillValidIdentity(t, st)
 	raw, _ := json.Marshal(st)
-	if err := os.WriteFile(filepath.Join(dir, stateFileName), encodeBlob(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(dir, stateFileName), encodeBlob(raw))
 	got, err := loadState("www.microsoft.com")
 	if err != nil || got.UUID != testUUID || got.PrivateKey != st.PrivateKey {
 		t.Fatalf("migration load = %+v, %v", got, err)
 	}
 	want := variantFilePath("cache", "dat", (&engine{st: got}).fileSuffixFor("cache"))
-	if _, err := os.Stat(want); err != nil {
-		t.Fatalf("suffixed state file missing: %v", err)
-	}
+	must(os.Stat(want))
 	if _, err := os.Stat(filepath.Join(dir, stateFileName)); !os.IsNotExist(err) {
 		t.Fatal("previous fixed-name state file left behind")
 	}
@@ -1315,8 +1302,7 @@ func TestRound5AStateSuffixMigration(t *testing.T) {
 		t.Fatal("healthy reload churned the state file")
 	}
 	// Fresh install lands directly on a suffixed name.
-	dir2 := t.TempDir()
-	t.Setenv("STATE_DIR", dir2)
+	dir2 := testStateDir(t)
 	fresh, err := loadState("www.microsoft.com")
 	if err != nil || fresh.UUID == "" {
 		t.Fatalf("fresh load = %+v, %v", fresh, err)
@@ -1331,14 +1317,11 @@ func TestRound5AStateSuffixMigration(t *testing.T) {
 }
 
 func TestRound5ADamagedVariantStatePreserved(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	t.Setenv("UUID", "")
 	defer restoreSiteLogPrefix(t)
 	damaged := filepath.Join(dir, "cache-abcdef.dat")
-	if err := os.WriteFile(damaged, []byte("not a blob at all"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, damaged, []byte("not a blob at all"))
 	got, err := loadState("www.microsoft.com")
 	if err != nil || got.UUID == "" {
 		t.Fatalf("load after damage = %+v, %v", got, err)
@@ -1362,20 +1345,13 @@ func TestRound5ADamagedVariantStatePreserved(t *testing.T) {
 }
 
 func TestRound5ANotesSuffixAndCleanup(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
-	e := round5aEngine("notes-salt-0123456789abcdef000")
+	dir := testStateDir(t)
+	e := saltedEngine("notes-salt-0123456789abcdef000")
 	// Stale previous-generation notes must not linger.
-	if err := os.WriteFile(filepath.Join(dir, nodesFileName), []byte("stale"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "notes-000000.dat"), []byte("stale"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(dir, nodesFileName), []byte("stale"))
+	mustWrite(t, filepath.Join(dir, "notes-000000.dat"), []byte("stale"))
 	e.publishNodes()
-	if _, err := os.Stat(e.notesPath()); err != nil {
-		t.Fatalf("suffixed notes file missing: %v", err)
-	}
+	must(os.Stat(e.notesPath()))
 	if !strings.HasPrefix(e.notesFileName(), "notes-") || !strings.HasSuffix(e.notesFileName(), ".dat") {
 		t.Fatalf("notes file name %q not suffixed", e.notesFileName())
 	}
@@ -1429,9 +1405,9 @@ func TestRound5AManualHostSkipsEgress(t *testing.T) {
 	}
 	// And a probe that finds a manual host already in place
 	// stops without touching it, even with endpoints configured.
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	t.Setenv("IP_LOOKUP_ENDPOINTS", "https://example.invalid/ip")
-	e := round5aEngine("manual-salt-0123456789abcdef0")
+	e := saltedEngine("manual-salt-0123456789abcdef0")
 	e.nodeHost, e.hostSource = "198.51.100.7", "manual"
 	e.resolveEgress(0)
 	if e.nodeHost != "198.51.100.7" || e.hostSource != "manual" {
@@ -1440,17 +1416,15 @@ func TestRound5AManualHostSkipsEgress(t *testing.T) {
 }
 
 func TestRound5AEgressCacheOrderAndUA(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
-	oldUnit, oldRecheck := egressDelayUnit, egressRecheck
-	egressDelayUnit, egressRecheck = 0, 0
-	defer func() { egressDelayUnit, egressRecheck = oldUnit, oldRecheck }()
+	testStateDir(t)
+	defer swap(&egressDelayUnit, 0)()
+	defer swap(&egressRecheck, 0)()
 
 	// Endpoint order is a per-deployment permutation.
 	eps := []string{"https://a.example", "https://b.example", "https://c.example", "https://d.example"}
 	orders := map[string]bool{}
 	for i := 0; i < 12; i++ {
-		e := round5aEngine(fmt.Sprintf("salt-%d-0123456789abcdef0123", i))
+		e := saltedEngine(fmt.Sprintf("salt-%d-0123456789abcdef0123", i))
 		got := e.egressOrder(eps)
 		if len(got) != len(eps) {
 			t.Fatalf("egressOrder dropped endpoints: %v", got)
@@ -1476,13 +1450,10 @@ func TestRound5AEgressCacheOrderAndUA(t *testing.T) {
 	// and refreshes the persisted cache; the probe presents the
 	// neutral outbound UA, never a browser costume.
 	var gotUA string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotUA = r.Header.Get("User-Agent")
-		_, _ = w.Write([]byte("203.0.113.99\n"))
-	}))
+	srv := bodyServer("203.0.113.99\n", 0, func(_ http.ResponseWriter, r *http.Request) { gotUA = r.Header.Get("User-Agent") })
 	defer srv.Close()
 	t.Setenv("IP_LOOKUP_ENDPOINTS", srv.URL)
-	e := round5aEngine("egress-salt-0123456789abcdef00")
+	e := saltedEngine("egress-salt-0123456789abcdef00")
 	e.nodeHost, e.hostSource, e.tunnelUp = "", "", false
 	off := false
 	e.saved.TunnelEnable = &off
@@ -1500,14 +1471,8 @@ func TestRound5AEgressCacheOrderAndUA(t *testing.T) {
 	if e.st.EgressCache != "203.0.113.99" || e.st.EgressAt == 0 {
 		t.Fatalf("egress cache not refreshed in state: %+v", e.st)
 	}
-	raw, err := os.ReadFile(e.st.stateFilePath())
-	if err != nil {
-		t.Fatalf("persisted state missing: %v", err)
-	}
-	plain, err := decodeBlob(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := must(os.ReadFile(e.st.stateFilePath()))
+	plain := must(decodeBlob(raw))
 	var back state
 	if err := json.Unmarshal(plain, &back); err != nil || back.EgressCache != "203.0.113.99" {
 		t.Fatalf("persisted egress cache = %+v, %v", back, err)
@@ -1534,7 +1499,7 @@ func saltedEngine(salt string) *engine {
 }
 
 func TestRound5BStatusNeutralAndRoomNames(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	games := map[string]bool{}
 	versions := map[string]bool{}
 	schemes := map[string]bool{}
@@ -1594,7 +1559,7 @@ func TestRound5BStatusNeutralAndRoomNames(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &joined); err != nil || joined["room"] != "arena-2" {
 		t.Fatalf("join payload = %v %v", joined, err)
 	}
-	st := statusOf(t, e.handler(), gameCookieOf(rec))
+	st := statusOf(t, e.handler(), cookieOf(rec, gameCookieName))
 	rooms := st["rooms"].([]any)
 	second := rooms[1].(map[string]any)
 	if second["id"] != "arena-2" || second["players"] != float64(1) ||
@@ -1609,7 +1574,7 @@ func TestRound5BStatusNeutralAndRoomNames(t *testing.T) {
 }
 
 func TestRound5BLocalStoragePrefixInjected(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	if strings.Contains(arenaJS, "driftline-") {
 		t.Fatal("arenaJS still carries branded localStorage keys")
 	}
@@ -1653,7 +1618,7 @@ func TestRound5BLocalStoragePrefixInjected(t *testing.T) {
 }
 
 func TestRound5BAssetTagFaceAndIdentityFree(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := saltedEngine("round5b-etag")
 	direct := e.assetTagFace("direct", arenaCSS)
 	origin := e.assetTagFace("origin", arenaCSS)
@@ -1676,12 +1641,11 @@ func TestRound5BAssetTagFaceAndIdentityFree(t *testing.T) {
 	}
 	// Served ETags and page ?v= follow the request face.
 	etagOf := func(originFace bool, serve func(http.ResponseWriter, *http.Request)) string {
-		req := httptest.NewRequest("GET", "/", nil)
-		if originFace {
-			req = withFace(req, true)
-		}
-		rec := httptest.NewRecorder()
-		serve(rec, req)
+		rec := serveReq(http.HandlerFunc(serve), "GET", "/", nil, func(r *http.Request) {
+			if originFace {
+				*r = *withFace(r, true)
+			}
+		})
 		return rec.Header().Get("ETag")
 	}
 	serveCSS := func(w http.ResponseWriter, r *http.Request) {
@@ -1727,7 +1691,7 @@ func TestRound5BFaviconPerDeployment(t *testing.T) {
 }
 
 func TestRound5BLegacyCookieGating(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := saltedEngine("round5b-cookie")
 	h := e.handler()
 	stranger := "0123456789abcdef0123456789abcdef"
@@ -1736,12 +1700,12 @@ func TestRound5BLegacyCookieGating(t *testing.T) {
 	// Unknown legacy id on the homepage: fresh id minted, the
 	// presented id is never echoed.
 	rec := gameReq(h, "GET", "/", "", legacy, "198.51.100.1:1")
-	if c := gameCookieOf(rec); c == nil || c.Value == stranger || !validGameCookie(c.Value) {
+	if c := cookieOf(rec, gameCookieName); c == nil || c.Value == stranger || !validGameCookie(c.Value) {
 		t.Fatalf("stranger legacy cookie echoed or not reissued: %+v", c)
 	}
 	// Unknown legacy id on status: no migration cookie at all.
 	rec = gameReq(h, "GET", "/api/status", "", legacy, "")
-	if c := gameCookieOf(rec); c != nil {
+	if c := cookieOf(rec, gameCookieName); c != nil {
 		t.Fatalf("status echoed stranger legacy cookie: %+v", c)
 	}
 	// Unknown legacy id joining: admitted under a fresh id.
@@ -1749,7 +1713,7 @@ func TestRound5BLegacyCookieGating(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("stranger legacy join -> %d", rec.Code)
 	}
-	if c := gameCookieOf(rec); c == nil || c.Value == stranger {
+	if c := cookieOf(rec, gameCookieName); c == nil || c.Value == stranger {
 		t.Fatalf("join echoed stranger legacy cookie: %+v", c)
 	}
 
@@ -1761,17 +1725,15 @@ func TestRound5BLegacyCookieGating(t *testing.T) {
 	}
 	realLegacy := &http.Cookie{Name: legacyGameCookie, Value: real}
 	rec = gameReq(h, "GET", "/", "", realLegacy, "198.51.100.3:1")
-	if c := gameCookieOf(rec); c == nil || c.Value != real {
+	if c := cookieOf(rec, gameCookieName); c == nil || c.Value != real {
 		t.Fatalf("live legacy cookie not migrated in place: %+v", c)
 	}
 	rec = gameReq(h, "GET", "/api/status", "", realLegacy, "")
-	if c := gameCookieOf(rec); c == nil || c.Value != real {
+	if c := cookieOf(rec, gameCookieName); c == nil || c.Value != real {
 		t.Fatalf("status did not migrate live legacy cookie: %+v", c)
 	}
 	var st map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(rec.Body.Bytes(), &st))
 	rooms := st["rooms"].([]any)
 	if rooms[1].(map[string]any)["players"] != float64(1) {
 		t.Fatalf("migrated pilot lost seat: %v", rooms[1])
@@ -1779,7 +1741,7 @@ func TestRound5BLegacyCookieGating(t *testing.T) {
 	// Joining (moving rooms) under the legacy name also keeps
 	// the id for a live session.
 	rec = gameReq(h, "POST", "/api/join", `{"room":"arena-3"}`, realLegacy, "198.51.100.3:1")
-	if c := gameCookieOf(rec); rec.Code != 200 || c == nil || c.Value != real {
+	if c := cookieOf(rec, gameCookieName); rec.Code != 200 || c == nil || c.Value != real {
 		t.Fatalf("live legacy join -> %d cookie %+v", rec.Code, c)
 	}
 
@@ -1792,28 +1754,22 @@ func TestRound5BLegacyCookieGating(t *testing.T) {
 	g.sessions[real] = sess
 	g.mu.Unlock()
 	rec = gameReq(h, "GET", "/", "", realLegacy, "198.51.100.3:1")
-	if c := gameCookieOf(rec); c == nil || c.Value == real {
+	if c := cookieOf(rec, gameCookieName); c == nil || c.Value == real {
 		t.Fatalf("expired legacy cookie echoed: %+v", c)
 	}
 }
 
 func scoresFiles(t *testing.T, dir string) []string {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(dir, "scores-*.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	matches := must(filepath.Glob(filepath.Join(dir, "scores-*.json")))
 	return matches
 }
 
 func TestRound5BScoresSuffixedMigration(t *testing.T) {
 	// Previous plain name migrates to scores-<suffix>.json.
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
-	if err := os.WriteFile(filepath.Join(dir, gameScoresFile),
-		[]byte(`[{"name":"ace","score":42,"at":1}]`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	dir := testStateDir(t)
+	mustOK(os.WriteFile(filepath.Join(dir, gameScoresFile),
+		[]byte(`[{"name":"ace","score":42,"at":1}]`), 0o644))
 	e := saltedEngine("round5b-scores")
 	if top := e.gameState().topScores(5); len(top) != 1 || top[0].Name != "ace" {
 		t.Fatalf("scores not migrated: %+v", top)
@@ -1851,11 +1807,8 @@ func TestRound5BScoresSuffixedMigration(t *testing.T) {
 		{prevScoresFile, []byte(`[{"name":"ace","score":42,"at":1}]`)},
 		{legacyScoresFile, encodeBlob([]byte(`[{"name":"ace","score":42,"at":1}]`))},
 	} {
-		dir2 := t.TempDir()
-		t.Setenv("STATE_DIR", dir2)
-		if err := os.WriteFile(filepath.Join(dir2, tc.name), tc.raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		dir2 := testStateDir(t)
+		mustWrite(t, filepath.Join(dir2, tc.name), tc.raw)
 		e3 := saltedEngine("round5b-scores-legacy")
 		if top := e3.gameState().topScores(5); len(top) != 1 || top[0].Name != "ace" {
 			t.Fatalf("%s not migrated: %+v", tc.name, top)
@@ -1870,12 +1823,9 @@ func TestRound5BScoresSuffixedMigration(t *testing.T) {
 
 	// Corrupt suffixed file is kept aside as .bad-*, board
 	// restarts empty and writable under the deployment suffix.
-	dir3 := t.TempDir()
-	t.Setenv("STATE_DIR", dir3)
+	dir3 := testStateDir(t)
 	bad := filepath.Join(dir3, "scores-abcdef.json")
-	if err := os.WriteFile(bad, []byte("garbage"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, bad, []byte("garbage"))
 	e4 := saltedEngine("round5b-scores-corrupt")
 	if top := e4.gameState().topScores(5); len(top) != 0 {
 		t.Fatalf("corrupt board = %+v, want empty", top)
@@ -1894,12 +1844,9 @@ func TestRound5BScoresSuffixedMigration(t *testing.T) {
 	}
 
 	// Corrupt previous-name file keeps the .bad logic too.
-	dir4 := t.TempDir()
-	t.Setenv("STATE_DIR", dir4)
-	if err := os.WriteFile(filepath.Join(dir4, gameScoresFile),
-		[]byte("garbage"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	dir4 := testStateDir(t)
+	mustOK(os.WriteFile(filepath.Join(dir4, gameScoresFile),
+		[]byte("garbage"), 0o600))
 	e5 := saltedEngine("round5b-scores-corrupt-legacy")
 	if top := e5.gameState().topScores(5); len(top) != 0 {
 		t.Fatalf("corrupt legacy board = %+v, want empty", top)
@@ -1917,12 +1864,9 @@ var variantNameRe = regexp.MustCompile(`^[a-z]+-[0-9a-f]{6}\.dat$`)
 // onto profile-<suffix>.dat / lobby-<suffix>.dat with values
 // intact, one shared deployment suffix, and no legacy copy left.
 func TestSettingsSuffixMigrationRound5c(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	raw := encodeBlob([]byte(`{"j":"HK","k":"saved-pass"}`))
-	if err := os.WriteFile(filepath.Join(dir, prefsFileName), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(dir, prefsFileName), raw)
 	got := loadSettingsFile(prefsFileName)
 	if got.Prefix != "HK" || got.ConsolePass != "saved-pass" {
 		t.Fatalf("settings migration lost values: %+v", got)
@@ -1938,9 +1882,7 @@ func TestSettingsSuffixMigrationRound5c(t *testing.T) {
 	if got := loadSettingsFile(settingsBase); got.Prefix != "HK" {
 		t.Fatalf("reload after migration: %+v", got)
 	}
-	if err := savePrefs(settings{Prefix: "JP"}); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(savePrefs(settings{Prefix: "JP"}))
 	if _, suffix2, _ := findVariantFile(settingsBase, "dat"); suffix2 != suffix {
 		t.Fatalf("savePrefs changed suffix %q -> %q", suffix, suffix2)
 	}
@@ -1950,9 +1892,7 @@ func TestSettingsSuffixMigrationRound5c(t *testing.T) {
 
 	// Launcher legacy file migrates onto the same suffix.
 	lraw := encodeBlob([]byte(`{"j":"SG"}`))
-	if err := os.WriteFile(filepath.Join(dir, launcherFileName), lraw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, filepath.Join(dir, launcherFileName), lraw)
 	if got := loadSettingsFile(launcherFileName); got.Prefix != "SG" {
 		t.Fatalf("launcher migration lost values: %+v", got)
 	}
@@ -1965,11 +1905,8 @@ func TestSettingsSuffixMigrationRound5c(t *testing.T) {
 	}
 
 	// The branded generation migrates the same way.
-	dir2 := t.TempDir()
-	t.Setenv("STATE_DIR", dir2)
-	if err := os.WriteFile(filepath.Join(dir2, prevPrefsFileName), raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	dir2 := testStateDir(t)
+	mustWrite(t, filepath.Join(dir2, prevPrefsFileName), raw)
 	if got := loadSettingsFile(prefsFileName); got.Prefix != "HK" {
 		t.Fatalf("branded settings migration lost values: %+v", got)
 	}
@@ -2004,10 +1941,7 @@ func TestOutboundUANoChromeArchRound5c(t *testing.T) {
 	}
 
 	var countryUA atomic.Value
-	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		countryUA.Store(r.UserAgent())
-		_, _ = w.Write([]byte(`{"country":"HK"}`))
-	}))
+	src := bodyServer(`{"country":"HK"}`, 0, func(_ http.ResponseWriter, r *http.Request) { countryUA.Store(r.UserAgent()) })
 	defer src.Close()
 	client := &http.Client{Timeout: 2 * time.Second}
 	if cc := e.fetchCountry(client, []string{src.URL}); cc != "HK" {
@@ -2018,16 +1952,11 @@ func TestOutboundUANoChromeArchRound5c(t *testing.T) {
 	}
 
 	var tgUA atomic.Value
-	tg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tgUA.Store(r.UserAgent())
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
+	tg := bodyServer(`{"ok":true}`, 0, func(_ http.ResponseWriter, r *http.Request) { tgUA.Store(r.UserAgent()) })
 	defer tg.Close()
 	t.Setenv("TG_API_BASE", tg.URL)
 	e.saved = settings{BotToken: "123:test-bot", ChatID: "456"}
-	if err := e.tgSend("hello"); err != nil {
-		t.Fatalf("tgSend: %v", err)
-	}
+	mustOK(e.tgSend("hello"))
 	if got, _ := tgUA.Load().(string); got != ua {
 		t.Fatalf("TG UA = %q, want %q", got, ua)
 	}
@@ -2046,10 +1975,7 @@ func TestPreview429RetryAfterTitleCaseRound5c(t *testing.T) {
 	e.st.VariantSalt = "round5c-test-salt-0123456789"
 	previewSem <- struct{}{}
 	previewSem <- struct{}{}
-	req := httptest.NewRequest("POST", "/preview", strings.NewReader("not multipart"))
-	req.Header.Set("Content-Type", "text/plain")
-	rec := httptest.NewRecorder()
-	e.servePreview(rec, req)
+	rec := previewPost(http.HandlerFunc(e.servePreview), strings.NewReader("not multipart"), "text/plain")
 	<-previewSem
 	<-previewSem
 	if rec.Code != http.StatusTooManyRequests {
@@ -2069,10 +1995,7 @@ func TestPreview429RetryAfterTitleCaseRound5c(t *testing.T) {
 		t.Fatalf("429 page not title-case site style: %.200q", body)
 	}
 
-	req = httptest.NewRequest("POST", "/preview", strings.NewReader("not multipart"))
-	req.Header.Set("Content-Type", "text/plain")
-	rec = httptest.NewRecorder()
-	e.servePreview(rec, req)
+	rec = previewPost(http.HandlerFunc(e.servePreview), strings.NewReader("not multipart"), "text/plain")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad upload -> %d, want 400", rec.Code)
 	}
@@ -2085,8 +2008,7 @@ func TestPreview429RetryAfterTitleCaseRound5c(t *testing.T) {
 // shares the deployment suffix with settings, reports staleness
 // past the TTL, and ignores damaged contents silently.
 func TestCountryCacheRoundTripRound5c(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	if cc, fresh := loadCountryCache(); cc != "" || fresh {
 		t.Fatalf("empty cache = %q fresh=%v", cc, fresh)
 	}
@@ -2100,9 +2022,7 @@ func TestCountryCacheRoundTripRound5c(t *testing.T) {
 		t.Fatalf("country cache file = %q found=%v, want misc-<6hex>.dat", gpath, found)
 	}
 	// Settings save independently (round 6: no shared suffix).
-	if err := savePrefs(settings{Prefix: "JP"}); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(savePrefs(settings{Prefix: "JP"}))
 	if _, _, found := findVariantFile(settingsBase, "dat"); !found {
 		t.Fatal("settings file missing after save")
 	}
@@ -2111,17 +2031,13 @@ func TestCountryCacheRoundTripRound5c(t *testing.T) {
 	// Stale entry: code still readable, fresh=false.
 	plain, _ := json.Marshal(countryCache{
 		CC: "SG", At: time.Now().Add(-48 * time.Hour).Unix()})
-	if err := os.WriteFile(gpath, encodeForSuffix(gsuffix, geoBase, plain), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, gpath, encodeForSuffix(gsuffix, geoBase, plain))
 	if cc, fresh := loadCountryCache(); cc != "SG" || fresh {
 		t.Fatalf("stale cache = %q fresh=%v, want SG stale", cc, fresh)
 	}
 
 	// Damaged entry: ignored, no code invented.
-	if err := os.WriteFile(gpath, []byte("not a blob"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, gpath, []byte("not a blob"))
 	if cc, fresh := loadCountryCache(); cc != "" || fresh {
 		t.Fatalf("damaged cache = %q fresh=%v, want empty", cc, fresh)
 	}
@@ -2131,15 +2047,11 @@ func TestCountryCacheRoundTripRound5c(t *testing.T) {
 // the country lookup entirely (zero outbound hits).
 func TestCountryLookupSkippedRound5c(t *testing.T) {
 	var hits atomic.Int32
-	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		_, _ = w.Write([]byte("JP"))
-	}))
+	src := bodyServer("JP", 0, func(_ http.ResponseWriter, r *http.Request) { hits.Add(1) })
 	defer src.Close()
 	t.Setenv("COUNTRY_LOOKUP_ENDPOINTS", src.URL)
 
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	testStateDir(t)
 	e := testEngine()
 	e.saved = settings{Prefix: "MY"}
 	e.countryDone = make(chan struct{})
@@ -2152,8 +2064,7 @@ func TestCountryLookupSkippedRound5c(t *testing.T) {
 		t.Fatalf("prefix = %q, want MY", got)
 	}
 
-	dir2 := t.TempDir()
-	t.Setenv("STATE_DIR", dir2)
+	testStateDir(t)
 	saveCountryCache("HK")
 	e2 := testEngine()
 	e2.countryDone = make(chan struct{})
@@ -2174,13 +2085,10 @@ func TestCountryLookupSkippedRound5c(t *testing.T) {
 // self-reports as geo-*.dat; a legacy geo file migrates forward
 // to misc-<same suffix>.dat and is removed.
 func TestCountryCacheLegacyGeoMigrationRound6(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	plain, _ := json.Marshal(countryCache{CC: "HK", At: time.Now().Unix()})
 	legacyPath := filepath.Join(dir, legacyGeoBase+"-a1b2c3.dat")
-	if err := os.WriteFile(legacyPath, encodeForSuffix("a1b2c3", geoBase, plain), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, legacyPath, encodeForSuffix("a1b2c3", geoBase, plain))
 	cc, fresh := loadCountryCache()
 	if cc != "HK" || !fresh {
 		t.Fatalf("legacy cache = %q fresh=%v, want HK fresh", cc, fresh)
@@ -2193,9 +2101,7 @@ func TestCountryCacheLegacyGeoMigrationRound6(t *testing.T) {
 		t.Fatalf("migrated cache = %q suffix=%q found=%v, want misc-a1b2c3.dat", path, suffix, found)
 	}
 	// Save path also cleans a reappearing legacy copy.
-	if err := os.WriteFile(legacyPath, encodeForSuffix("a1b2c3", geoBase, plain), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, legacyPath, encodeForSuffix("a1b2c3", geoBase, plain))
 	saveCountryCache("JP")
 	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
 		t.Fatal("legacy geo file left behind after save")
@@ -2281,7 +2187,7 @@ func TestPlain404NoResidualFormStyle(t *testing.T) {
 		return page[start:end]
 	}
 	for i := 0; i < 12; i++ {
-		e := round5aEngine(fmt.Sprintf("plain404-salt-%d-0123456789abcdef", i))
+		e := saltedEngine(fmt.Sprintf("plain404-salt-%d-0123456789abcdef", i))
 		plain := e.notFoundPage(false)
 		door := e.notFoundPage(true)
 		for _, bad := range []string{"input", "button", "<script", "<form", "password"} {
@@ -2409,39 +2315,18 @@ func TestMalformedHeadRound8(t *testing.T) {
 
 // ===== merged from batch2_test.go =====
 
-func logRingHas(substr string) bool {
-	logMu.Lock()
-	defer logMu.Unlock()
-	for _, line := range logRing {
-		if strings.Contains(line, substr) {
-			return true
-		}
-	}
-	return false
-}
+func logRingHas(substr string) bool { return countLog(substr) > 0 }
 
 // P0: a truncated identity state must be preserved as evidence
 // and announced, never silently regenerated over the original.
 func TestTruncatedStatePreservedNotSilent(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
-	st1, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := testStateDir(t)
+	st1 := must(loadState("example.com"))
 	path := variantPath(t, dir, "cache", "dat")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := must(os.ReadFile(path))
 	truncated := raw[:len(raw)/2]
-	if err := os.WriteFile(path, truncated, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st2, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, truncated)
+	st2 := must(loadState("example.com"))
 	// Truncated main file: the known-good .prev generation
 	// restores the SAME identity (no silent node churn);
 	// damaged bytes are still preserved and announced below.
@@ -2474,18 +2359,11 @@ func TestTruncatedStatePreservedNotSilent(t *testing.T) {
 
 // Healthy state: zero churn (file bytes unchanged, no backup).
 func TestHealthyStateZeroChurn(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
-	st1, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := testStateDir(t)
+	st1 := must(loadState("example.com"))
 	path := variantPath(t, dir, "cache", "dat")
 	before, _ := os.ReadFile(path)
-	st2, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	st2 := must(loadState("example.com"))
 	after, _ := os.ReadFile(path)
 	if st1.UUID != st2.UUID || !bytes.Equal(before, after) {
 		t.Fatalf("healthy reload churned identity or file")
@@ -2498,23 +2376,14 @@ func TestHealthyStateZeroChurn(t *testing.T) {
 // Partial damage (identity present, key missing): backup copy +
 // announcement before regenerating the missing piece.
 func TestPartialStateBackup(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
-	st1, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := testStateDir(t)
+	st1 := must(loadState("example.com"))
 	origPriv := st1.PrivateKey
 	st1.PrivateKey = ""
 	raw, _ := json.Marshal(st1)
 	path := variantPath(t, dir, "cache", "dat")
-	if err := os.WriteFile(path, encodeBlob(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st2, err := loadState("example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, encodeBlob(raw))
+	st2 := must(loadState("example.com"))
 	if st2.UUID != st1.UUID {
 		t.Fatalf("partial damage must keep the identity")
 	}
@@ -2537,16 +2406,11 @@ func TestPartialStateBackup(t *testing.T) {
 // P1: damaged prefs are preserved and announced, not silently
 // reset (which would undo password/TG-clear/fixed-link settings).
 func TestDamagedPrefsPreserved(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
-	if err := savePrefs(settings{ConsolePass: "x"}); err != nil {
-		t.Fatal(err)
-	}
+	dir := testStateDir(t)
+	mustOK(savePrefs(settings{ConsolePass: "x"}))
 	path := variantPath(t, dir, settingsBase, "dat")
 	raw, _ := os.ReadFile(path)
-	if err := os.WriteFile(path, raw[:len(raw)/3], 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, path, raw[:len(raw)/3])
 	gotPrefs := loadSettingsFile(prefsFileName)
 	if got := badVariantFiles(t, dir); len(got) != 1 {
 		t.Fatalf("damaged prefs must be preserved: %v", got)
@@ -2559,9 +2423,7 @@ func TestDamagedPrefsPreserved(t *testing.T) {
 	if gotPrefs.ConsolePass != "x" {
 		t.Fatalf("damaged prefs not recovered from backup: %+v", gotPrefs)
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("restored prefs main file missing: %v", err)
-	}
+	must(os.Stat(path))
 }
 
 // P1: the bare-binary local form never sends TG, even with
@@ -2569,9 +2431,7 @@ func TestDamagedPrefsPreserved(t *testing.T) {
 func TestBareBinaryNeverSendsTG(t *testing.T) {
 	e := testEngine()
 	e.saved = settings{BotToken: "123:tok", ChatID: "123"}
-	old := bareBinary
-	bareBinary = true
-	defer func() { bareBinary = old }()
+	defer swap(&bareBinary, true)()
 	if tok, chat := e.tgCreds(); tok != "" || chat != "" {
 		t.Fatalf("bare binary must not yield TG credentials")
 	}
@@ -2614,11 +2474,7 @@ func TestPreviewPixelCap(t *testing.T) {
 		fw, _ := mw.CreateFormFile("image", "x.jpg")
 		_ = jpeg.Encode(fw, img, nil)
 		_ = mw.Close()
-		req := httptest.NewRequest(http.MethodPost, "/preview", &buf)
-		req.Header.Set("Content-Type", mw.FormDataContentType())
-		rec := httptest.NewRecorder()
-		e.servePreview(rec, req)
-		return rec.Code
+		return previewPost(http.HandlerFunc(e.servePreview), &buf, mw.FormDataContentType()).Code
 	}
 	big := image.NewRGBA(image.Rect(0, 0, 4000, 3000)) // 12MP > 8MP cap
 	big.Set(0, 0, color.RGBA{255, 0, 0, 255})
@@ -2748,21 +2604,19 @@ func sprintfHead(format, arg string) string {
 }
 
 func TestWSProbeHandlerClose(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	h := e.handler()
 	probe := func(path string, upgrade bool) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.RemoteAddr = "198.51.100.1:1000"
-		if upgrade {
-			req.Header.Set("Upgrade", "websocket")
-			req.Header.Set("Connection", "Upgrade")
-			req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-			req.Header.Set("Sec-WebSocket-Version", "13")
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+		return serveReq(h, http.MethodGet, path, nil, func(r *http.Request) {
+			r.RemoteAddr = "198.51.100.1:1000"
+			if upgrade {
+				r.Header.Set("Upgrade", "websocket")
+				r.Header.Set("Connection", "Upgrade")
+				r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+				r.Header.Set("Sec-WebSocket-Version", "13")
+			}
+		})
 	}
 	plain := probe("/definitely-not-here", false)
 	if plain.Code != 404 || plain.Header().Get("Connection") != "" {
@@ -2796,29 +2650,19 @@ func TestWSProbeHandlerClose(t *testing.T) {
 // 404 and the connection must actually close; an ordinary
 // keepalive 404 must still keep the connection usable.
 func TestWSProbeWireDifferential(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	e.port = freePort()
-	if err := e.startFront(); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(e.startFront())
 	defer closeFront(e)
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(e.port))
 
 	roundTripClose := func(req string) string {
-		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
+		c := must(net.DialTimeout("tcp", addr, 2*time.Second))
 		defer c.Close()
-		if _, err := io.WriteString(c, req); err != nil {
-			t.Fatal(err)
-		}
+		must(io.WriteString(c, req))
 		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
-		raw, err := io.ReadAll(c) // returns on EOF; timeout = hang
-		if err != nil {
-			t.Fatalf("connection did not close: %v (got %.200q)", err, raw)
-		}
+		raw := must(io.ReadAll(c)) // returns on EOF; timeout = hang
 		return string(raw)
 	}
 	stripDate := func(resp string) string {
@@ -2843,28 +2687,18 @@ func TestWSProbeWireDifferential(t *testing.T) {
 	// Ordinary keepalive 404 unchanged: no close header, and a
 	// second request on the same connection still answers. A WS
 	// probe as that second request must then close.
-	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := must(net.DialTimeout("tcp", addr, 2*time.Second))
 	defer c.Close()
 	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := io.WriteString(c,
-		"GET /definitely-not-here HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
-		t.Fatal(err)
-	}
+	must(io.WriteString(c,
+		"GET /definitely-not-here HTTP/1.1\r\nHost: x\r\n\r\n"))
 	first := readHTTPResponse(t, c)
 	if !strings.Contains(first, "404 Not Found") ||
 		strings.Contains(first, "Connection: close") {
 		t.Fatalf("ordinary keepalive 404 changed:\n%s", first)
 	}
-	if _, err := io.WriteString(c, sprintfHead(wsProbeHead, "/also-not-here")); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := io.ReadAll(c)
-	if err != nil {
-		t.Fatalf("second-request WS probe did not close: %v", err)
-	}
+	must(io.WriteString(c, sprintfHead(wsProbeHead, "/also-not-here")))
+	raw := must(io.ReadAll(c))
 	if !strings.Contains(string(raw), "404 Not Found") ||
 		!strings.Contains(string(raw), "Connection: close") {
 		t.Fatalf("second-request WS probe response:\n%s", raw)
@@ -2907,10 +2741,7 @@ func readHTTPResponse(t *testing.T, c net.Conn) string {
 // 127.0.0.1 first, and Close must free both.
 func TestListenLoopbackDualStack(t *testing.T) {
 	port := freePort()
-	ln, err := listenLoopback(port)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln := must(listenLoopback(port))
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ok")
 	})}
@@ -2930,9 +2761,7 @@ func TestListenLoopbackDualStack(t *testing.T) {
 			t.Fatalf("GET %s body %q", host, body)
 		}
 	}
-	if err := srv.Close(); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(srv.Close())
 	// Both families released: the port is free again and a
 	// second Close is a no-op, not a panic.
 	if !portFree(port) {
@@ -2986,7 +2815,7 @@ func TestParseTunnelLocation(t *testing.T) {
 }
 
 func TestTunnelLocationsDedupAndClear(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	e.tunnelDomain = "fixed.example.com"
 	reg := func(loc string) {
@@ -3202,9 +3031,7 @@ func TestGuardCoverRoutes(t *testing.T) {
 	}
 	h := e.handler()
 	get := func(path string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
-		return rec
+		return serveReq(h, http.MethodGet, path, nil)
 	}
 	if rec := get("/"); rec.Code != http.StatusOK {
 		t.Fatalf("cover home = %d", rec.Code)
@@ -3223,9 +3050,7 @@ func TestGuardCoverRoutes(t *testing.T) {
 		}
 	}
 	var status map[string]any
-	if err := json.Unmarshal([]byte(statusJSONFor(e)), &status); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal([]byte(statusJSONFor(e)), &status))
 	if status["running"] != true || status["health"] != "ok" ||
 		status["count"] != float64(0) {
 		t.Fatalf("guard status wrong: %v", status)
