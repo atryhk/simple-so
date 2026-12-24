@@ -117,7 +117,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121987"
+var buildVersion = "2026121988"
 
 // ---------- state ----------
 
@@ -2061,6 +2061,8 @@ type engine struct {
 	lastPublishOK    bool       // guarded by publishMu
 	stateMu          sync.Mutex // serializes state-file rewrites (egress cache)
 	readyLogged      bool
+	readyFlag        atomic.Bool // publishNodes ready verdict, for the standalone retire gate
+	retireScheduled  atomic.Bool
 	gameOnce         sync.Once
 	game             *gameState
 	assetMu          sync.Mutex
@@ -3242,6 +3244,7 @@ func startEngine() error {
 	if needEgress {
 		e.spawnRetry("egress", func() { e.resolveEgress(0) })
 	}
+	e.scheduleStandaloneRetire()
 	e.wg.Add(4)
 	go func() { defer e.wg.Done(); e.supervise("watchdog", e.watchdog) }()
 	go func() { defer e.wg.Done(); e.supervise("remote-supervisor", e.tunnelSupervisor) }()
@@ -8522,6 +8525,7 @@ func (e *engine) publishNodes() {
 		// is on, registered. Partial states stay silent instead of
 		// announcing ready early, and repeats never re-announce.
 		ready := s.nodeReady && (!s.tunnelOn || (s.tunnelUp && s.tunnelHost != ""))
+		e.readyFlag.Store(ready)
 		if ready && !e.readyLogged {
 			e.readyLogged = true
 			logf("site: ready")

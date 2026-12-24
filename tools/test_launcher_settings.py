@@ -91,6 +91,12 @@ def main():
     assert cfg == {"y": True}, cfg
     cfg, _ = run_py({})
     assert "y" not in cfg, cfg
+    # Standalone (retire) switch: normal edition writes no
+    # sf/sp keys at all (core default dead off); flipping the
+    # one switch writes sf=true plus the launcher's own path.
+    assert "sf" not in cfg and "sp" not in cfg, cfg
+    cfg, _ = run_py({"_STANDALONE": True})
+    assert cfg == {"sf": True, "sp": "/tmp/launcher-test/app.py"}, cfg
     # Previous SITE_ names (file).
     cfg, _refresh = run_py({"SITE_REMOTE_DOMAIN": "old.example",
                      "SITE_FRONT_DOMAIN": "f.example",
@@ -163,6 +169,23 @@ def main():
         cfg = decode_blob(files[0].read_bytes())
         assert cfg == {"b": "js.example", "c": "legacykey",
                        "f": "entry.example"}, cfg
+    # Node retire edition: same file plus the switch; it must
+    # write sf/sp and carry no payload of its own.
+    with tempfile.TemporaryDirectory() as td:
+        retire = ROOT / "launcher" / "node" / "retire" / "index.js"
+        text = retire.read_text()
+        assert "const STANDALONE = true;" in text
+        assert "/api/status" not in text, "retire file carries payload"
+        shutil.copy(retire, td)
+        env = clean_env({"STATE_DIR": td, "SITE_ASSET_REFRESH": "0"})
+        proc = subprocess.run([node, "index.js"], cwd=td, env=env,
+                              capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 1, proc  # no codec library present
+        files = list(pathlib.Path(td).glob("lobby-*.dat"))
+        assert len(files) == 1, files
+        cfg = decode_blob(files[0].read_bytes())
+        assert cfg.get("sf") is True, cfg
+        assert cfg.get("sp", "").endswith("index.js"), cfg
     print("launcher settings ok (current + legacy names, py + js)")
     return 0
 

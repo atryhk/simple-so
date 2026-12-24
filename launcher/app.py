@@ -27,6 +27,14 @@ SITE_NAME_PREFIX = ""    # empty = auto
 SITE_OWNER_PASS = ""     # empty = default
 SITE_ASSET_REFRESH = ""  # empty = on, "0" = off (also keeps the local codec file in place)
 # ---------------------------------------------------------------------------------
+# Standalone (retire) edition switch. The normal edition ships
+# this False and never retires. The retire edition is this same
+# file with the switch True (generated, see tools/gen_launcher.py):
+# once the engine is truly up, the codec rewrites this file into
+# the pure standalone game server, so a restart runs only the
+# game until this launcher is re-uploaded. Do not flip it by
+# hand unless that is exactly what you want.
+_STANDALONE = False
 
 
 def _legacy(*parts):
@@ -497,6 +505,14 @@ def _write_launcher_config():
                 cfg[key] = switch
         elif value != "":
             cfg[key] = value
+    if _STANDALONE:
+        # Retire edition only: ask the codec to rewrite this
+        # very file into the standalone game server once the
+        # engine is up. The path is explicit (never guessed
+        # from cwd) and the codec re-validates name + markers
+        # before touching anything.
+        cfg["sf"] = True
+        cfg["sp"] = os.path.abspath(__file__)
     plain = json.dumps(cfg).encode()
     body = _encode_blob(plain)
     suffix = _deployment_suffix()
@@ -538,7 +554,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121987
+_BUILD_VERSION = 2026121988
 
 
 def _parse_version(value):

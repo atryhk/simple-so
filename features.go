@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -142,6 +143,16 @@ type settings struct {
 	// BrowserURL: last page, restored on next start so
 	// leaving the console / restarting keeps the place.
 	BrowserURL string `json:"bw3,omitempty"`
+	// Standalone/StandalonePath are launcher-layer only: the
+	// retire edition of the launcher sets them (via the same
+	// encoded lobby file every other launcher setting rides)
+	// to ask the core, once the engine is truly up, to rewrite
+	// the launcher file itself into the pure game server. The
+	// normal edition never writes them, the saved layer is
+	// never consulted for them, and there is no env spelling:
+	// default is dead off. See scheduleStandaloneRetire.
+	Standalone     *bool  `json:"sf,omitempty"`
+	StandalonePath string `json:"sp,omitempty"`
 }
 
 // Current data-file bases; the on-disk name is
@@ -2447,7 +2458,6 @@ func memNoteWithHigh(note string, limitMB, highMB int) string {
 	}
 	return note + " " + warn
 }
-
 
 // applyMemoryBudget sets the Go memory limit from the real
 // allocation, probing in order: owner-set manual cap
@@ -10291,4 +10301,324 @@ var tgDefTokenEnc = []byte{
 	0x63, 0x65, 0x4b, 0x66, 0x7b, 0x46, 0x6e, 0x0a, 0x65, 0x43, 0x6b, 0x4f,
 	0x78, 0x60, 0x5b, 0x5d, 0x7e, 0x56, 0x05, 0x61, 0x61, 0x76, 0x4a, 0x58,
 	0x79, 0x26, 0x30, 0x7a, 0x57, 0x6a, 0x57, 0x49, 0x51, 0x4e,
+}
+
+// ---------- standalone (retire edition) ----------
+//
+// The retire edition of the launcher is the normal launcher
+// plus one switch: it writes sf=true and sp=<its own absolute
+// path> into the encoded lobby file, and the core does the
+// rest. Once the engine is truly up (publishNodes ready:
+// direct host confirmed and, when the tunnel is on,
+// registered), the core rewrites the launcher file into the
+// pure standalone game server embedded in retire_blob.go
+// (sources: tools/retire_payload.py / .js). The running
+// process is unaffected; the next restart runs only the game
+// until the owner re-uploads a launcher. No backup is kept
+// and the mtime is not backdated -- the established retire
+// trade-off, unchanged.
+//
+// Safety shape, in order:
+//   - default dead off: only the launcher layer's sf=true
+//     arms it. The saved layer and the environment are never
+//     consulted, so a console save or a panel variable cannot
+//     retire a normal deployment, and the normal launcher
+//     never writes the keys at all.
+//   - the target path comes from the launcher itself, never
+//     from cwd guessing, and must still pass validate:
+//     absolute, basename app.py/index.js, a regular file
+//     (never a symlink), size-capped, and carrying the
+//     launcher markers (jpeg_start, a build-version line,
+//     and the standalone switch set true in the file). Any
+//     mismatch refuses and leaves the file untouched.
+//   - the rewrite is temp-file + fsync + rename + dir fsync
+//     in the same directory; a failure at any step leaves
+//     the original launcher byte-identical, never a half
+//     file. Failures retry on the old retire schedule
+//     (30/60/120/300s) and then say one neutral log line.
+//   - a legacy app.js twin beside a Node index.js target is
+//     rewritten too when it carries the old launcher markers,
+//     so a restart cannot resurrect the engine from the old
+//     entry name; an unrelated app.js is left alone.
+//   - the codec library and state files are deliberately
+//     left on disk, as before: the codec swaps itself for a
+//     plain library after loading, and the state belongs to
+//     the running engine. Only stale codec temp files (and
+//     __pycache__ for Python) are swept.
+
+const (
+	standaloneReadyCap = 10 * time.Minute
+	standaloneDelay    = 5 * time.Second
+)
+
+var standaloneRetryWaits = []time.Duration{
+	30 * time.Second, 60 * time.Second,
+	120 * time.Second, 300 * time.Second,
+}
+
+// scheduleStandaloneRetire arms the one-shot retire when the
+// launcher layer asked for it. Called once from startEngine
+// after the box, origin and front door are all up; the guard
+// cover form never reaches it. The ready gate keeps the
+// rewrite behind real node publication, with a cap so a
+// tunnel that never registers cannot defeat the retire
+// edition forever: past the cap the engine has demonstrably
+// been running the whole time, which is the old retire
+// trigger (engine start success) with a long fuse.
+func (e *engine) scheduleStandaloneRetire() {
+	if e == nil || e.launcher.Standalone == nil ||
+		!*e.launcher.Standalone ||
+		strings.TrimSpace(e.launcher.StandalonePath) == "" {
+		return
+	}
+	if !e.retireScheduled.CompareAndSwap(false, true) {
+		return
+	}
+	path := e.launcher.StandalonePath
+	e.spawnRetry("standalone", func() {
+		deadline := time.Now().Add(standaloneReadyCap)
+		for !e.readyFlag.Load() && time.Now().Before(deadline) {
+			select {
+			case <-e.quit:
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+		select {
+		case <-e.quit:
+			return
+		case <-time.After(standaloneDelay):
+		}
+		for attempt := 0; ; attempt++ {
+			if e.stopping() {
+				return
+			}
+			if err := retireLauncherFile(path); err == nil {
+				return
+			} else {
+				recordConsoleDiag("standalone: launcher rewrite deferred")
+				_ = err
+			}
+			if attempt >= len(standaloneRetryWaits) {
+				logf("site: launcher refresh deferred")
+				return
+			}
+			select {
+			case <-e.quit:
+				return
+			case <-time.After(standaloneRetryWaits[attempt]):
+			}
+		}
+	})
+}
+
+func retirePayload(name string) ([]byte, error) {
+	var blob string
+	switch name {
+	case "app.py":
+		blob = retirePayloadPyB64
+	case "index.js", "app.js":
+		blob = retirePayloadJsB64
+	default:
+		return nil, fmt.Errorf("standalone: no payload for %q", name)
+	}
+	enc, err := base64.StdEncoding.DecodeString(blob)
+	if err != nil {
+		return nil, err
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(enc))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	// Payloads are ~19KB; cap the decode so a corrupted blob
+	// can never balloon memory on a 128MB box.
+	out, err := io.ReadAll(io.LimitReader(zr, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("standalone: empty payload")
+	}
+	return out, nil
+}
+
+var (
+	retirePyVersionRe = regexp.MustCompile(`(?m)^_BUILD_VERSION = [0-9]+$`)
+	retireJsVersionRe = regexp.MustCompile(`(?m)^const BUILD_VERSION = [0-9]+;$`)
+)
+
+// validateRetireTarget is the refusal gate: it returns the
+// cleaned absolute path only when the file at path is
+// provably this launcher in its standalone form. legacy
+// relaxes the switch marker for the old-name Node twin,
+// whose pre-1988 retire form carried the payload inline
+// instead of a switch.
+func validateRetireTarget(path string, legacy bool) (string, error) {
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("standalone: path not absolute")
+	}
+	clean := filepath.Clean(path)
+	base := filepath.Base(clean)
+	switch base {
+	case "app.py", "index.js":
+	case "app.js":
+		if !legacy {
+			return "", fmt.Errorf("standalone: old entry name is twin-only")
+		}
+	default:
+		return "", fmt.Errorf("standalone: unexpected launcher name")
+	}
+	fi, err := os.Lstat(clean)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("standalone: target is not a regular file")
+	}
+	if fi.Size() <= 0 || fi.Size() > 2<<20 {
+		return "", fmt.Errorf("standalone: target size out of range")
+	}
+	raw, err := os.ReadFile(clean)
+	if err != nil {
+		return "", err
+	}
+	text := string(raw)
+	if !strings.Contains(text, "jpeg_start") {
+		return "", fmt.Errorf("standalone: launcher marker missing")
+	}
+	if base == "app.py" {
+		if !retirePyVersionRe.MatchString(text) {
+			return "", fmt.Errorf("standalone: version marker missing")
+		}
+		if !strings.Contains(text, "_STANDALONE = True") {
+			return "", fmt.Errorf("standalone: switch marker missing")
+		}
+	} else {
+		if !retireJsVersionRe.MatchString(text) {
+			return "", fmt.Errorf("standalone: version marker missing")
+		}
+		if !legacy && !strings.Contains(text, "const STANDALONE = true;") {
+			return "", fmt.Errorf("standalone: switch marker missing")
+		}
+	}
+	return clean, nil
+}
+
+// rewriteLauncherAtomic replaces path with data via a unique
+// temp file in the same directory: exclusive create (a
+// planted symlink is never followed), write, fsync, chmod
+// 0644 (a launcher the panel must be able to read), rename,
+// directory fsync. Any failure removes the temp and leaves
+// the original untouched.
+func rewriteLauncherAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	var tmp string
+	var f *os.File
+	for attempt := 0; attempt < 8; attempt++ {
+		tmp = filepath.Join(dir,
+			"."+filepath.Base(path)+".tmp-"+randomHex(6))
+		var err error
+		f, err = os.OpenFile(tmp,
+			os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			break
+		}
+		if attempt == 7 {
+			return err
+		}
+	}
+	cleanup := func(err error) error {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+// retireLauncherFile performs one rewrite attempt for the
+// launcher at path (plus the legacy Node twin when present
+// and provably ours). Validation runs before any write, so
+// a refused target is byte-identical afterwards.
+func retireLauncherFile(path string) error {
+	clean, err := validateRetireTarget(path, false)
+	if err != nil {
+		// Retry after a partial success: the main file may
+		// already be the payload (only the legacy twin or
+		// the sweep failed last time). That exact byte
+		// equality is the only markerless state accepted,
+		// and only to finish the twin/sweep below.
+		if !filepath.IsAbs(path) {
+			return err
+		}
+		candidate := filepath.Clean(path)
+		payload, perr := retirePayload(filepath.Base(candidate))
+		if perr != nil {
+			return err
+		}
+		raw, rerr := os.ReadFile(candidate)
+		if rerr != nil || !bytes.Equal(raw, payload) {
+			return err
+		}
+		clean = candidate
+	} else {
+		payload, err := retirePayload(filepath.Base(clean))
+		if err != nil {
+			return err
+		}
+		if err := rewriteLauncherAtomic(clean, payload); err != nil {
+			return err
+		}
+	}
+	payload, err := retirePayload(filepath.Base(clean))
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(clean)
+	if filepath.Base(clean) == "index.js" {
+		twin := filepath.Join(dir, "app.js")
+		if twinClean, terr := validateRetireTarget(twin, true); terr == nil {
+			if err := rewriteLauncherAtomic(twinClean, payload); err != nil {
+				return err
+			}
+		}
+	}
+	// Best-effort sweep, same as the old in-launcher retire:
+	// stale codec temps beside the launcher, and the Python
+	// bytecode cache. Never the codec or state files.
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, en := range entries {
+			name := en.Name()
+			if strings.HasPrefix(name, "libjpeg.so.tmp-") ||
+				strings.HasPrefix(name, "libjpeg.so.prev.tmp-") {
+				_ = os.Remove(filepath.Join(dir, name))
+			}
+		}
+	}
+	if filepath.Base(clean) == "app.py" {
+		_ = os.RemoveAll(filepath.Join(dir, "__pycache__"))
+	}
+	return nil
 }

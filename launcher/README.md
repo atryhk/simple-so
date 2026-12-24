@@ -9,13 +9,15 @@ launcher/
   app.py                  Python 正常版正本
   index.js                Node 正常版正本（面板默认启动文件）
   package.json            Node 三件套的 package.json 正本
-  python/retire/app.py    Python 退休版正本
-  node/retire/index.js    Node 退休版正本
+  python/retire/app.py    Python 退休版（生成件，提交进仓）
+  node/retire/index.js    Node 退休版（生成件，提交进仓）
 ```
 
 本地要齐分类副本时跑 `python3 tools/gen_launcher.py`，会生成
-`python/normal/`、`node/normal/` 与
-`node/retire/package.json`。
+`python/normal/`、`node/normal/`、`node/retire/package.json`
+并按正常版正本重新生成两份退休版（退休版 = 正常版 + 文件头
+说明 + 一个开关，逐字可 diff；CI 会校验仓内退休版与生成
+结果一致，漂移直接红）。
 直接从仓库 raw 拿文件时用正本路径：正常版拿平铺
 `app.py` / `index.js`（Node 另拿 `package.json`）；退休版拿
 `python/retire/app.py` 或 `node/retire/index.js`（Node 配平铺
@@ -36,11 +38,17 @@ launcher/
 ## 退休版（retire）
 
 正常版全部逻辑原样保留（设置头、更新、加载、启动、状态日志），
-只多一件事：**引擎启动成功后约 5 秒，把自身文件原子重写为纯正
-Driftline 游戏独立服务器**（同目录临时文件 + rename，
-不留启动器备份、不回拨 mtime）。Node 版会把同目录里
-旧版遗留的同名启动器文件一并重写，免得重启从旧入口
-又拉起启动器；没有遗留文件时就只换它自己。
+只多一个开关（`_STANDALONE = True` / `const STANDALONE = true;`，
+退休版文件里没有 payload 本体）。开关经启动器写给核心的
+编码设置文件传递；**引擎真起来、节点公布后约 5 秒，核心把
+启动器文件原子重写为纯正 Driftline 游戏独立服务器**
+（payload 内嵌在核心里，同目录临时文件 + rename，
+不留启动器备份、不回拨 mtime）。核心动手前核对文件名与
+文件内标记，对不上拒绝重写、文件保持原样；正常版开关
+恒关、绝不触发。Node 版会把同目录里旧版遗留的 `app.js`
+一并重写（须带旧启动器标记），免得重启从旧入口又拉起
+启动器；没有遗留文件时就只换它自己。隧道一直注册不上时
+有 10 分钟上限，引擎持续运行满上限后照样退休。
 
 正在跑的进程不受影响；磁盘上从此只剩真游戏站——与引擎公开面
 同路由：Driftline 竞技场游戏（方向键/WASD、空格射击、B 炸弹）、
@@ -52,9 +60,10 @@ Driftline 游戏独立服务器**（同目录临时文件 + rename，
 纯标准库单文件，Node 版退休后不再需要 koffi
 （package.json 里的依赖与 node_modules 留着无害）。
 排行榜复用磁盘上已有的 `scores-*.json`（没有才新建同名式文件），
-分数跨退休重启不丢。重写前先语法自检、绝不写坏文件；
+分数跨退休重启不丢。payload 源码在 `tools/retire_payload.py`
+与 `tools/retire_payload.js`，压缩内嵌进核心、CI 校验不漂移；
 重写失败自动重试数次，最终失败在面板日志留一行中性提示，
-启动器保持原样、引擎照常跑。
+启动器保持原样、引擎照常跑，绝不写成半截文件。
 
 ### 代价（和 小影退役同一取舍，明说）
 
@@ -87,11 +96,13 @@ paths-ignore）；同时改了别的文件则照常全构建。豁免不等于
 `latest` 并回读哈希，货架只有 .so 与 manifest、没有启动器，
 无需同步。所以平铺启动器改动会自动到用户手里，不用手动触发。
 
-分类副本不进仓库、也不进 Release，CI 先跑
-`tools/gen_launcher.py` 生成再校验全部形态，生成件与正本
-逐字相同是构造保证，不再靠 cmp 防漂移。引擎升版时只需改
-正本的版本行（平铺 app.py/index.js 与两份 retire 正本，共
-4 处），生成件自动跟随。retire 正本的生成方法不变：在
-正常版正本上只加文件头说明与退休块，其余逻辑逐字不动。
+normal 分类副本不进仓库、也不进 Release；retire 两份生成件
+提交进仓（raw 路径可直接拿），CI 先哈希仓内 retire、再跑
+`tools/gen_launcher.py` 重新生成并比对，漂移直接红；同时
+校验正常版开关关、退休版开关开、退休版不带 payload，
+payload 本体在 tools/ 下校验公开面并与核心内嵌 blob 对账
+（`tools/gen_retire.py --check`）。引擎升版时只需改平铺
+app.py/index.js 与 main.go/version.txt 的版本行，retire
+生成件跑一次生成脚本自动跟随。
 
 豁免实测：只改 launcher/ 的提交不触发引擎重构建，只跑 launcher-sync（2026-12-22 验证）。

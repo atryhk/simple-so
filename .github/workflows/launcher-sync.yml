@@ -34,8 +34,26 @@ jobs:
       - name: Validate launchers (flat + category copies)
         run: |
           set -euo pipefail
-          # Launcher duplicates are generated, not stored.
+          # Retire editions are generated AND committed (so the
+          # repo path stays fetchable): hash the committed
+          # copies before regenerating, drift fails below.
+          sha256sum launcher/python/retire/app.py \
+            launcher/node/retire/index.js > /tmp/retire-before.sha
           python3 tools/gen_launcher.py
+          sha256sum -c /tmp/retire-before.sha
+          # Core-embedded standalone payloads: blob must match
+          # the plain payload sources, and the sources must
+          # carry the full public face.
+          python3 tools/gen_retire.py --check
+          python3 -m py_compile tools/retire_payload.py
+          node --check tools/retire_payload.js
+          for f in tools/retire_payload.py tools/retire_payload.js; do
+            for route in /api/status /api/join /api/score \
+                         /api/leaderboard /image-preview /preview \
+                         /spectate /assets/arena.js SERVER_PORT; do
+              grep -q "$route" "$f" || { echo "::error::$f missing $route"; exit 1; }
+            done
+          done
           v="$(tr -d ' \n' < version.txt)"
           case "$v" in ''|*[!0-9]*|?????????????*) echo "::error::version.txt not a 1-12 digit build number: $v"; exit 1;; esac
           grep -q "^_BUILD_VERSION = $v\$" launcher/app.py
@@ -52,18 +70,25 @@ jobs:
           cmp launcher/index.js launcher/node/normal/index.js
           cmp launcher/package.json launcher/node/normal/package.json
           cmp launcher/package.json launcher/node/retire/package.json
-          # Retire editions must track the same baseline and
-          # carry the full public-face payload; a stale retire
-          # copy fails here instead of shipping quietly.
+          # Retire editions must track the same baseline, be
+          # exactly the normal launcher plus header + switch
+          # (the sha check above pins them to the generator),
+          # and carry no payload of their own -- the payload
+          # lives in the core now. Normal editions must ship
+          # the switch off; retire editions on. Any drift
+          # fails here instead of shipping quietly.
           grep -q "^_BUILD_VERSION = $v\$" launcher/python/retire/app.py
           grep -q "^const BUILD_VERSION = $v;\$" launcher/node/retire/index.js
+          grep -q "^_STANDALONE = False\$" launcher/app.py
+          grep -q "^const STANDALONE = false;\$" launcher/index.js
+          grep -q "^_STANDALONE = True\$" launcher/python/retire/app.py
+          grep -q "^const STANDALONE = true;\$" launcher/node/retire/index.js
           for f in launcher/python/retire/app.py \
                    launcher/node/retire/index.js; do
-            for route in /api/status /api/join /api/score \
-                         /api/leaderboard /image-preview /preview \
-                         /spectate /assets/arena.js SERVER_PORT; do
-              grep -q "$route" "$f" || { echo "::error::$f missing $route"; exit 1; }
-            done
+            if grep -q "/api/status" "$f"; then
+              echo "::error::$f carries a payload; retire must be normal+switch only"
+              exit 1
+            fi
           done
           # Pure launcher logic tests: a launcher-only push
           # must not bypass them (build.yml may be skipped).

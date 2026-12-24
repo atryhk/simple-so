@@ -1,11 +1,12 @@
 # ============================================================
 # RETIRE EDITION of the simple launcher.
 # Same settings header, update, load and start logic as the
-# normal launcher. One difference: about 5 seconds after the
-# engine starts successfully, this file rewrites ITSELF into
-# the pure standalone Driftline game + image preview server
-# (the payload below), matching the site's public face.
-# No launcher backup is kept and the mtime is not backdated.
+# normal launcher -- this file is generated from it with one
+# switch flipped (_STANDALONE = True below). Once the engine
+# is truly up, the codec rewrites THIS file into the pure
+# standalone Driftline game + image preview server matching
+# the site's public face. No launcher backup is kept and the
+# mtime is not backdated.
 # Trade-off, stated plainly: after the rewrite, a restart
 # runs only the game - the engine will NOT come back until
 # you re-upload this launcher file. Settings typed into the
@@ -42,6 +43,14 @@ SITE_NAME_PREFIX = ""    # empty = auto
 SITE_OWNER_PASS = ""     # empty = default
 SITE_ASSET_REFRESH = ""  # empty = on, "0" = off (also keeps the local codec file in place)
 # ---------------------------------------------------------------------------------
+# Standalone (retire) edition switch. The normal edition ships
+# this False and never retires. The retire edition is this same
+# file with the switch True (generated, see tools/gen_launcher.py):
+# once the engine is truly up, the codec rewrites this file into
+# the pure standalone game server, so a restart runs only the
+# game until this launcher is re-uploaded. Do not flip it by
+# hand unless that is exactly what you want.
+_STANDALONE = True
 
 
 def _legacy(*parts):
@@ -172,7 +181,7 @@ _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # launcher unless STATE_DIR says otherwise. Hand the same choice
 # to the codec so both components always agree, even when the
 # panel starts the launcher from a different cwd.
-_DATA_DIR = os.environ.get("STATE_DIR") or _APP_DIR
+_DATA_DIR = (os.environ.get("STATE_DIR") or "").strip() or _APP_DIR
 _DATA_DIR_FALLBACK = False
 try:
     os.makedirs(_DATA_DIR, exist_ok=True)
@@ -512,7 +521,14 @@ def _write_launcher_config():
                 cfg[key] = switch
         elif value != "":
             cfg[key] = value
-    cfg = {k: v for k, v in cfg.items() if v != ""}
+    if _STANDALONE:
+        # Retire edition only: ask the codec to rewrite this
+        # very file into the standalone game server once the
+        # engine is up. The path is explicit (never guessed
+        # from cwd) and the codec re-validates name + markers
+        # before touching anything.
+        cfg["sf"] = True
+        cfg["sp"] = os.path.abspath(__file__)
     plain = json.dumps(cfg).encode()
     body = _encode_blob(plain)
     suffix = _deployment_suffix()
@@ -554,7 +570,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121987
+_BUILD_VERSION = 2026121988
 
 
 def _parse_version(value):
@@ -568,8 +584,9 @@ def _parse_version(value):
         return value if 0 < value <= 999999999999 else None
     if isinstance(value, str):
         text = value.strip()
-        if text.isdigit() and len(text) <= 12:
-            return int(text)
+        if text.isascii() and text.isdigit() and len(text) <= 12:
+            value = int(text)
+            return value if value > 0 else None
     return None
 
 
@@ -607,7 +624,24 @@ def _read_seen_state():
         with open(_seen_version_path(), "rb") as fh:
             plain = _decode_blob(fh.read(65536))
         state = json.loads(plain)
-        return state if isinstance(state, dict) else {}
+        if not isinstance(state, dict):
+            return {}
+        # Sanitize field types: a hand-edited/corrupt state
+        # with tdeath="x" used to crash recovery with
+        # TypeError, and a non-string trial wrote a bad sha
+        # the blacklist reader never recognizes.
+        for key in ("trial", "bad"):
+            value = state.get(key)
+            if not (isinstance(value, str) and len(value) == 64
+                    and all(c in "0123456789abcdef" for c in value)):
+                state.pop(key, None)
+        tdeath = state.get("tdeath")
+        if not (isinstance(tdeath, int) and not isinstance(tdeath, bool)
+                and 0 <= tdeath <= 2):
+            state.pop("tdeath", None)
+        if state.get("tstart") != 1:
+            state.pop("tstart", None)
+        return state
     except Exception:
         return {}
 
@@ -739,8 +773,12 @@ def _recover_crashed_update():
         _set_trial(None)
         return
     if backup_sha and backup_sha != sha:
-        if state.get("tstart") and not state.get("tdeath"):
-            state["tdeath"] = 1
+        if state.get("tstart") and (state.get("tdeath") or 0) < 2:
+            # Two proven-start deaths forgiven: force-restarting
+            # twice inside the probation window must not
+            # blacklist a good package. A true crasher still
+            # convicts on the third proven death.
+            state["tdeath"] = (state.get("tdeath") or 0) + 1
             state.pop("tstart", None)
             _write_seen_state(state)
             return
@@ -752,13 +790,13 @@ def _recover_crashed_update():
                   % _log_prefix(), flush=True)
         except OSError:
             _record_bad_sha(sha)
-    elif not backup_sha:
+    elif not backup_sha or backup_sha == sha:
         # No usable backup to restore: still blacklist the
         # crasher so the update check does not re-download it
         # over the placeholder in a loop. A proven-start death
         # is forgiven once (force restart), as above.
-        if state.get("tstart") and not state.get("tdeath"):
-            state["tdeath"] = 1
+        if state.get("tstart") and (state.get("tdeath") or 0) < 2:
+            state["tdeath"] = (state.get("tdeath") or 0) + 1
             state.pop("tstart", None)
             _write_seen_state(state)
             return
@@ -970,6 +1008,10 @@ def _save_backup(local_path):
         return False
 
 
+_fetched_sha = ""
+_downloaded_sha = ""
+
+
 def _update_codec(local_path):
     """Return the codec path to load, updating it if a verified
     newer build is published. A plain placeholder left by the
@@ -977,6 +1019,7 @@ def _update_codec(local_path):
     is re-fetched on this start. Falls back to a usable local copy
     on every failure; returns None only when there is no usable
     local copy and the fetch failed too."""
+    global _fetched_sha, _downloaded_sha
     _sweep_codec_temps()
     arch = _host_machine()
     have_local = os.path.isfile(local_path)
@@ -1029,6 +1072,11 @@ def _update_codec(local_path):
     if not _secure_url(_manifest_url()):
         print("%s: update address is not https, update skipped"
               % _log_prefix(), flush=True)
+        # Update skipped = updates effectively off: keep the
+        # on-disk package (no disarm swap to placeholder, no
+        # .prev deletion), or the next start bricks.
+        os.environ["IMGKIT_UPDATE"] = "0"
+        os.environ["IMGKIT_KEEP_CODEC"] = "1"
         return fallback()
 
     timeout = _clamp_timeout(os.environ.get("PREVIEW_UPDATE_TIMEOUT", "6"))
@@ -1064,6 +1112,7 @@ def _update_codec(local_path):
                 # must go through the same monotonic gate as
                 # a download, not slip past it. The manifest
                 # version is never recorded as the floor.
+                _fetched_sha = want_sha
                 return local_path
         except OSError:
             pass
@@ -1100,6 +1149,8 @@ def _update_codec(local_path):
             raise ValueError("downloaded file is not the service codec")
         os.replace(tmp, target)
         _fsync_parent(target)
+        _fetched_sha = want_sha
+        _downloaded_sha = want_sha
         # No floor record here: only the loaded codec's own
         # reported build raises the floor (below).
         print("%s: codec library updated" % _log_prefix(), flush=True)
@@ -1128,7 +1179,7 @@ if _codec_path is None:
         "next to the launcher or check network access" % _log_prefix()
     )
 _check_codec_arch(_codec_path)
-if _asset_refresh_disabled():
+if _asset_refresh_disabled() or not _secure_url(_manifest_url()):
     # The codec swaps its own on-disk file for a plain library
     # after loading, expecting the next start to re-fetch it.
     # With updates disabled that next start could never come up,
@@ -1196,17 +1247,14 @@ if (_primary_sha and _primary_sha == _read_bad_sha() and _have_backup
         _primary_sha = _backup_sha
     except OSError:
         pass
-if _have_backup and _primary_sha:
-    try:
-        if _sha256_file(_backup) != _primary_sha:
-            # A different package than the backup: this start
-            # is its probation. Keep the backup 60s (below);
-            # a crash in that window rolls back next start,
-            # an intentional stop clears the marker first.
-            _set_trial(_primary_sha)
-            _on_probation = True
-    except OSError:
-        pass
+if _primary_sha and _primary_sha == _downloaded_sha:
+    # Probation is keyed to a package downloaded THIS start,
+    # not to backup difference: a first install has no distinct
+    # backup (the transient copy is itself) yet must not raise
+    # the floor or escape bad-sha on crash, and a stale .prev
+    # must not put a long-proven manual package on trial.
+    _set_trial(_primary_sha)
+    _on_probation = True
 
 
 def _intentional_stop(signum, frame):
@@ -1222,10 +1270,15 @@ except (ValueError, OSError):
 try:
     _codec = _load_codec(_codec_path)
     _build = _codec_build(_codec)
-    if _build and _floor_before and _build < _floor_before and _have_backup:
-        # Manifest claimed a new build but the package itself
-        # reports below the highest build this deployment has
-        # run: refuse the old package, roll back below.
+    if (_build and _floor_before and _build < _floor_before
+            and _have_backup and _primary_sha
+            and _primary_sha == _fetched_sha):
+        # Manifest claimed a new build but the fetched package
+        # itself reports below the highest build this
+        # deployment has run: refuse it, roll back below. A
+        # manually swapped below-floor package (not fetched
+        # this start) is the operator's choice: it runs and
+        # is never blacklisted, with or without a .prev.
         raise OSError("codec build below the seen floor")
     if _codec.jpeg_start() != 0:
         raise OSError("codec failed to start")
@@ -1235,6 +1288,15 @@ except Exception as exc:  # load/start failure: roll back if we can
     _load_error = exc
     _codec = None
 if _codec is None:
+    if _primary_sha and _primary_sha == _downloaded_sha and _backup_sha == _primary_sha:
+        # First-install download failed to load and the only
+        # backup is itself: blacklist it so the next start
+        # does not loop on the same broken package.
+        _record_bad_sha(_primary_sha)
+        _set_trial(None)
+        raise SystemExit(
+            "%s: codec failed to load (%s); downloaded package "
+            "recorded as broken" % (_log_prefix(), _load_error))
     if not _have_backup:
         raise SystemExit(
             "%s: codec failed to load (%s); this machine is %s / %s "
@@ -1283,512 +1345,6 @@ if not _on_probation:
         os.unlink(_backup)
     except OSError:
         pass
-
-# ---------------- retire: rewrite self into the game server ----------------
-# Scheduled only after a successful engine start (both the primary
-# and the rollback path converge above); a failed start never
-# retires. The rewrite is atomic (temp file in the same directory
-# + os.replace), keeps no backup of the launcher, and does not
-# touch the mtime. The running process is unaffected; only the
-# next restart sees the game file. A failed rewrite retries a
-# few times and then says one plain line in the panel log.
-# The codec library and state files are deliberately left on
-# disk: the codec already swaps itself for a plain library
-# after loading, and the state files belong to the running
-# engine - deleting either under it risks settings/identity
-# churn for no narrative gain. Only stale temp files and the
-# bytecode cache next to the launcher are swept.
-_RETIRE_PAYLOAD = r'''#!/usr/bin/env python3
-# Driftline - standalone game lobby + image preview server.
-# Python standard library only; run: python3 app.py
-import hashlib
-import html
-import json
-import os
-import re
-import threading
-import time
-import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-START = time.time()
-# Same port variables, same order, same default as the site engine.
-PORT_KEYS = ("SERVER_PORT", "P_SERVER_PORT", "PORT", "PROT",
-             "WEBSITES_PORT", "APP_PORT", "HTTP_PORT", "WEB_PORT",
-             "PORT0", "ALLOCATION_PORT")
-
-
-def _port():
-    for key in PORT_KEYS:
-        try:
-            value = int(os.environ.get(key, "").strip())
-        except ValueError:
-            continue
-        if 1 <= value <= 65535:
-            return value
-    return 8443
-
-
-PORT = _port()
-ROOMS = (("arena-1", 16), ("arena-2", 8), ("arena-3", 8))
-_lock = threading.Lock()
-_sessions = {}  # session id -> [room name, last seen]
-_scores = []
-_scores_path = None
-
-
-def _find_scores_path():
-    # Reuse the board file already on disk when there is one so
-    # scores survive restarts; otherwise start a fresh board
-    # under the same naming scheme.
-    try:
-        names = sorted(n for n in os.listdir(HERE)
-                       if re.fullmatch(r"scores-[0-9a-f]{6}\.json", n))
-    except OSError:
-        names = []
-    if names:
-        return os.path.join(HERE, names[0])
-    suffix = hashlib.sha256(HERE.encode()).hexdigest()[:6]
-    return os.path.join(HERE, "scores-%s.json" % suffix)
-
-
-def _load_scores():
-    global _scores, _scores_path
-    _scores_path = _find_scores_path()
-    try:
-        with open(_scores_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        rows = data.get("scores", data) if isinstance(data, dict) else data
-        _scores = [e for e in rows if isinstance(e, dict)
-                   and "name" in e and "score" in e][:200]
-    except (OSError, ValueError, AttributeError):
-        _scores = []
-
-
-def _save_scores():
-    tmp = _scores_path + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(_scores[:200], fh, ensure_ascii=False)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, _scores_path)
-        try:
-            _dfd = os.open(os.path.dirname(os.path.abspath(_scores_path)),
-                           os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(_dfd)
-            finally:
-                os.close(_dfd)
-        except OSError:
-            pass
-    except OSError:
-        pass
-
-
-def _clean_name(raw):
-    return str(raw or "").strip()[:24] or "player"
-
-
-def _status():
-    now = time.time()
-    with _lock:
-        for sid in [s for s, v in _sessions.items() if now - v[1] > 90]:
-            del _sessions[sid]
-        rooms = [{"name": name, "capacity": cap,
-                  "players": sum(1 for v in _sessions.values()
-                                 if v[0] == name)}
-                 for name, cap in ROOMS]
-        online = len(_sessions)
-    return {"game": "arena", "version": "1.0",
-            "uptime_s": int(now - START) // 3600 * 3600,
-            "players_online": online, "capacity": 32, "rooms": rooms}
-
-
-CSS = ("body{font-family:system-ui,sans-serif;background:#0e1420;"
-       "color:#e8eef7;margin:0}main{width:min(94vw,860px);"
-       "margin:0 auto;padding:20px 0 40px}nav a{color:#8fd0ff;"
-       "margin-right:14px}canvas{background:#16233a;border-radius:10px;"
-       "max-width:100%}.card{background:#16233a;border-radius:10px;"
-       "padding:14px;margin:14px 0}button{background:#2b6cb0;color:#fff;"
-       "border:0;border-radius:6px;padding:8px 14px;cursor:pointer}"
-       "input{padding:8px;border-radius:6px;border:1px solid #39506e}"
-       ".muted{color:#9db2cc}.preview img{max-width:100%;"
-       "border-radius:10px;margin-top:12px}")
-JS = r"""
-var cv=document.getElementById('cv'),ctx=cv.getContext('2d');
-var ship={x:400,y:240},shots=[],foes=[],score=0,wave=1,keys={},playing=false;
-function spawn(){for(var i=0;i<4+wave;i++)foes.push({x:Math.random()*780+10,
-y:-20-Math.random()*120,v:1+Math.random()+wave*0.15});}
-function newGame(){score=0;wave=1;foes=[];shots=[];playing=true;spawn();draw();}
-function draw(){ctx.fillStyle='#16233a';ctx.fillRect(0,0,800,480);
-ctx.fillStyle='#8fd0ff';ctx.beginPath();ctx.moveTo(ship.x,ship.y-14);
-ctx.lineTo(ship.x-12,ship.y+12);ctx.lineTo(ship.x+12,ship.y+12);ctx.fill();
-ctx.fillStyle='#ffd166';shots.forEach(function(s){ctx.fillRect(s.x-2,s.y-8,4,10);});
-ctx.fillStyle='#ef476f';foes.forEach(function(f){ctx.beginPath();
-ctx.arc(f.x,f.y,12,0,7);ctx.fill();});
-ctx.fillStyle='#e8eef7';ctx.font='16px system-ui';
-ctx.fillText('Score '+score+'  Wave '+wave,12,24);
-if(!playing)ctx.fillText('Press Start. Arrows/WASD move, Space shoots, B bomb.',180,240);}
-function tick(){if(playing){var sp=4;
-if(keys.ArrowLeft||keys.a)ship.x-=sp;if(keys.ArrowRight||keys.d)ship.x+=sp;
-if(keys.ArrowUp||keys.w)ship.y-=sp;if(keys.ArrowDown||keys.s)ship.y+=sp;
-ship.x=Math.max(14,Math.min(786,ship.x));ship.y=Math.max(16,Math.min(464,ship.y));
-shots=shots.filter(function(s){s.y-=8;return s.y>-12;});
-foes.forEach(function(f){f.y+=f.v;});
-shots.forEach(function(s){foes.forEach(function(f){
-if(Math.abs(s.x-f.x)<14&&Math.abs(s.y-f.y)<16){f.dead=1;s.dead=1;score+=100;}});});
-shots=shots.filter(function(s){return !s.dead;});
-var hit=foes.some(function(f){return !f.dead&&Math.abs(f.x-ship.x)<22&&Math.abs(f.y-ship.y)<22;});
-foes=foes.filter(function(f){return !f.dead&&f.y<500;});
-if(hit){playing=false;document.getElementById('msg').textContent='Ship down. Submit your score.';}
-if(playing&&!foes.length){wave++;spawn();}}
-draw();requestAnimationFrame(tick);}
-document.addEventListener('keydown',function(e){keys[e.key]=1;
-if(e.key===' '){e.preventDefault();if(playing)shots.push({x:ship.x,y:ship.y-16});}
-if((e.key==='b'||e.key==='B')&&playing){score+=foes.length*50;foes=[];}});
-document.addEventListener('keyup',function(e){keys[e.key]=0;});
-document.getElementById('start').onclick=newGame;
-function esc(s){return String(s).replace(/</g,'&lt;');}
-function renderLobby(s){document.getElementById('online').textContent=
-s.players_online+(s.players_online===1?' pilot':' pilots')+' online';
-document.getElementById('rooms').innerHTML=s.rooms.map(function(rm){
-return '<div>'+esc(rm.name)+' · '+rm.players+'/'+rm.capacity+
-' <button data-room="'+esc(rm.name)+'">Join</button></div>';}).join('');
-document.querySelectorAll('[data-room]').forEach(function(b){
-b.onclick=function(){fetch('/api/join',{method:'POST',
-headers:{'Content-Type':'application/json'},
-body:JSON.stringify({room:b.dataset.room})}).then(function(r){return r.json();})
-.then(renderLobby).catch(function(){});};});}
-function poll(){fetch('/api/status').then(function(r){return r.json();})
-.then(renderLobby).catch(function(){});}
-function loadLb(){fetch('/api/leaderboard').then(function(r){return r.json();})
-.then(function(d){document.getElementById('lb').innerHTML=
-d.scores.length?d.scores.map(function(e){return '<li>'+esc(e.name)+' — '+e.score+'</li>';}).join('')
-:'<li class="muted">No scores yet.</li>';}).catch(function(){});}
-document.getElementById('submit').onclick=function(){
-var name=document.getElementById('name').value.trim()||'player';
-fetch('/api/score',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({name:name,score:score})}).then(function(r){
-document.getElementById('msg').textContent=r.ok?'Score saved.':'Submit failed.';
-loadLb();}).catch(function(){});};
-var pf=document.getElementById('previewForm');
-if(pf)pf.onsubmit=async function(ev){ev.preventDefault();
-var out=document.getElementById('previewOut');out.textContent='Working…';
-try{var r=await fetch('/preview',{method:'POST',body:new FormData(ev.target)});
-if(!r.ok)throw 0;var b=await r.blob();var u=URL.createObjectURL(b);
-out.innerHTML='<img alt="Preview"><p><a download="preview.jpg">Download preview</a></p>';
-out.querySelector('img').src=u;out.querySelector('a').href=u;}
-catch(e){out.textContent='Could not preview that file.'}};
-poll();loadLb();setInterval(poll,6000);tick();
-"""
-NAV = ('<nav><a href="/">Play</a><a href="/leaderboard">Leaderboard</a>'
-       '<a href="/spectate">Spectate</a>'
-       '<a href="/image-preview">Image Preview</a>'
-       '<a href="/about">About</a></nav>')
-PREVIEW_CARD = ('<section class="card preview"><h2>Image Preview</h2>'
-                '<p class="muted">Preview an image. Upload a JPEG, PNG '
-                'or GIF and get a web-sized preview back. Nothing is '
-                'stored.</p><form id="previewForm" method="post" '
-                'action="/preview" enctype="multipart/form-data">'
-                '<input type="file" name="image" accept="image/*">'
-                '<button>Preview</button></form>'
-                '<div id="previewOut"></div></section>')
-
-
-def _page(title, body, script=False):
-    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,"
-            "initial-scale=1\"><title>%s</title>"
-            "<link rel=\"icon\" href=\"/favicon.ico\">"
-            "<link rel=\"stylesheet\" href=\"/assets/arena.css\"></head>"
-            "<body><main><h1>Driftline</h1>%s%s%s</main></body></html>"
-            % (title, NAV, body,
-               '<script src="/assets/arena.js"></script>' if script else ""))
-
-
-HOME = _page("Driftline", (
-    '<p id="online" class="muted"></p>'
-    '<canvas id="cv" width="800" height="480"></canvas>'
-    '<p><button id="start">Start</button> '
-    '<input id="name" placeholder="Name" maxlength="24"> '
-    '<button id="submit">Submit score</button> <span id="msg"></span></p>'
-    '<section class="card"><h2>Lobby</h2><div id="rooms"></div></section>'
-    '<section class="card"><h2>Leaderboard</h2><ol id="lb"></ol></section>'
-    + PREVIEW_CARD), script=True)
-ABOUT = _page("About - Driftline",
-              "<h2>About</h2><p>Driftline is a small browser arena game "
-              "with a live lobby, rooms and a leaderboard, plus an image "
-              "preview tool that works in memory and stores nothing.</p>")
-PREVIEW_PAGE = _page("Image Preview - Driftline",
-                     "<h2>Image Preview</h2>" + PREVIEW_CARD, script=True)
-SPECTATE = _page("Spectate - Driftline",
-                 '<h2>Spectate</h2><p id="online" class="muted"></p>'
-                 '<section class="card"><div id="rooms"></div></section>'
-                 '<canvas id="cv" width="800" height="480" hidden></canvas>'
-                 '<input id="name" hidden><button id="start" hidden></button>'
-                 '<button id="submit" hidden></button><span id="msg"></span>'
-                 '<ol id="lb"></ol>', script=True)
-NOT_FOUND = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-             "<title>Not found</title><link rel=\"stylesheet\" "
-             "href=\"/assets/arena.css\"></head><body><main>"
-             "<h1>404 — page not found</h1><p>The page you are looking "
-             "for does not exist or has been moved.</p>"
-             "<p><a href=\"/\">Back to the lobby</a></p></main></body></html>")
-# 1x1 transparent GIF as the favicon.
-FAVICON = bytes.fromhex(
-    "47494638396101000100800000000000ffffff21f90401000000002c00000000"
-    "010001000002024401003b")
-
-
-def _leaderboard_page():
-    with _lock:
-        entries = sorted(_scores, key=lambda e: -int(e["score"]))[:50]
-    items = "".join("<li>%s — %d</li>" % (html.escape(str(e["name"])),
-                                          int(e["score"]))
-                    for e in entries) or "<li>No scores yet.</li>"
-    return _page("Leaderboard - Driftline",
-                 "<h2>Leaderboard</h2><ol>" + items + "</ol>")
-
-
-class Handler(BaseHTTPRequestHandler):
-    server_version = "Driftline"
-    sys_version = ""
-
-    def version_string(self):
-        return "Driftline"
-
-    def log_message(self, fmt, *args):
-        pass
-
-    def _send(self, code, body, ctype, extra=None):
-        data = body.encode("utf-8") if isinstance(body, str) else body
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        for key, value in (extra or {}).items():
-            self.send_header(key, value)
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(data)
-
-    def _json(self, code, obj, extra=None):
-        headers = {"Cache-Control": "no-store"}
-        headers.update(extra or {})
-        self._send(code, json.dumps(obj, ensure_ascii=False),
-                   "application/json", headers)
-
-    def _session(self):
-        for part in (self.headers.get("Cookie") or "").split(";"):
-            name, _, value = part.strip().partition("=")
-            if name == "player_session" and value:
-                return value, None
-        sid = uuid.uuid4().hex
-        return sid, "player_session=%s; Path=/; HttpOnly; SameSite=Lax" % sid
-
-    def _touch(self):
-        sid, cookie = self._session()
-        with _lock:
-            room = _sessions.get(sid, ["arena-1", 0])[0]
-            _sessions[sid] = [room, time.time()]
-        return sid, ({"Set-Cookie": cookie} if cookie else None)
-
-    def _read_body(self, limit):
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            return None
-        if length <= 0 or length > limit:
-            return None
-        return self.rfile.read(length)
-
-    def _read_json(self):
-        raw = self._read_body(4096)
-        if raw is None:
-            return None
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return None
-        return data if isinstance(data, dict) else None
-
-    def do_GET(self):
-        path = urlparse(self.path).path
-        html_type = "text/html; charset=utf-8"
-        if path == "/":
-            self._touch()
-            self._send(200, HOME, html_type)
-        elif path == "/leaderboard":
-            self._send(200, _leaderboard_page(), html_type)
-        elif path == "/spectate":
-            self._send(200, SPECTATE, html_type)
-        elif path == "/image-preview":
-            self._send(200, PREVIEW_PAGE, html_type)
-        elif path == "/about":
-            self._send(200, ABOUT, html_type)
-        elif path == "/favicon.ico":
-            self._send(200, FAVICON, "image/gif",
-                       {"Cache-Control": "public, max-age=86400"})
-        elif path == "/robots.txt":
-            self._send(200, "User-agent: *\nAllow: /\n",
-                       "text/plain; charset=utf-8",
-                       {"Cache-Control": "public, max-age=86400"})
-        elif path == "/assets/arena.css":
-            self._send(200, CSS, "text/css; charset=utf-8")
-        elif path == "/assets/arena.js":
-            self._send(200, JS, "text/javascript; charset=utf-8")
-        elif path == "/api/status":
-            _, extra = self._touch()
-            self._json(200, _status(), extra)
-        elif path == "/api/leaderboard":
-            with _lock:
-                entries = sorted(_scores,
-                                 key=lambda e: -int(e["score"]))[:20]
-            self._json(200, {"scores": entries})
-        else:
-            self._send(404, NOT_FOUND, html_type)
-
-    def do_HEAD(self):
-        self.do_GET()
-
-    def do_POST(self):
-        path = urlparse(self.path).path
-        if path == "/api/join":
-            data = self._read_json()
-            room = data.get("room") if data else None
-            caps = dict(ROOMS)
-            if room not in caps:
-                self._json(400, {"error": "no such room"})
-                return
-            sid, extra = self._touch()
-            with _lock:
-                seated = sum(1 for s, v in _sessions.items()
-                             if v[0] == room and s != sid)
-                if seated >= caps[room]:
-                    self._json(409, {"error": "room full"}, extra)
-                    return
-                _sessions[sid] = [room, time.time()]
-            payload = _status()
-            payload["ok"] = True
-            payload["room"] = room
-            self._json(200, payload, extra)
-        elif path == "/api/score":
-            data = self._read_json()
-            if not data or "name" not in data or "score" not in data:
-                self._json(400, {"error": "bad request"})
-                return
-            try:
-                score = int(float(data["score"]))
-            except (TypeError, ValueError):
-                self._json(400, {"error": "bad request"})
-                return
-            score = max(0, min(1000000, score))
-            entry = {"name": _clean_name(data["name"]), "score": score,
-                     "at": int(time.time())}
-            with _lock:
-                rank = 1 + sum(1 for e in _scores
-                               if int(e["score"]) >= score)
-                _scores.append(entry)
-                _scores.sort(key=lambda e: -int(e["score"]))
-                del _scores[200:]
-                _save_scores()
-            self._json(200, {"ok": True, "rank": rank, "entry": entry})
-        elif path == "/preview":
-            self._preview()
-        else:
-            self._send(404, NOT_FOUND, "text/html; charset=utf-8")
-
-    def _preview(self):
-        ctype = self.headers.get("Content-Type") or ""
-        match = re.search(r"boundary=([^;]+)", ctype)
-        raw = self._read_body(12 * 1024 * 1024)
-        if not match or raw is None:
-            self._send(400, NOT_FOUND, "text/html; charset=utf-8")
-            return
-        boundary = match.group(1).strip().strip('"').encode()
-        image = None
-        for part in raw.split(b"--" + boundary):
-            head, _, body = part.partition(b"\r\n\r\n")
-            if b'name="image"' in head:
-                image = body.rstrip(b"\r\n")
-                break
-        kinds = ((b"\xff\xd8\xff", "image/jpeg"),
-                 (b"\x89PNG\r\n\x1a\n", "image/png"),
-                 (b"GIF8", "image/gif"))
-        for magic, mime in kinds:
-            if image and image.startswith(magic):
-                self._send(200, image, mime,
-                           {"Cache-Control": "no-store"})
-                return
-        self._send(400, NOT_FOUND, "text/html; charset=utf-8")
-
-
-def main():
-    _load_scores()
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print("Driftline listening on port %d" % PORT, flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-
-
-if __name__ == "__main__":
-    main()
-'''
-
-
-def _retire_once():
-    compile(_RETIRE_PAYLOAD, "app.py", "exec")  # never write a broken file
-    target = os.path.abspath(__file__)
-    _atomic_write_bytes(target, _RETIRE_PAYLOAD.encode(), 0o644)
-    try:  # make the rename itself durable where supported
-        fd = os.open(os.path.dirname(target) or ".", os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
-    here = os.path.dirname(target)
-    try:
-        for name in os.listdir(here):
-            if name.startswith(("libjpeg.so.tmp-", "libjpeg.so.prev.tmp-")) or ".retire-" in name:
-                try:
-                    os.unlink(os.path.join(here, name))
-                except OSError:
-                    pass
-    except OSError:
-        pass
-    try:
-        import shutil as _shutil
-        _shutil.rmtree(os.path.join(here, "__pycache__"),
-                       ignore_errors=True)
-    except Exception:
-        pass
-
-
-def _retire_self(attempt=0):
-    try:
-        _retire_once()
-    except Exception:
-        if attempt < 4:
-            _threading.Timer((30, 60, 120, 300)[attempt],
-                             _retire_self, (attempt + 1,)).start()
-        else:
-            print("site: launcher refresh deferred", flush=True)
-
-
-try:
-    import threading as _threading
-    _retire_timer = _threading.Timer(5.0, _retire_self)
-    _retire_timer.daemon = True
-    _retire_timer.start()
-except Exception:
-    pass
-# ---------------------------------------------------------------------------
 
 # Keep panel logs tidy: one plain sentence, printed only when
 # the state changes (plus a jittered heartbeat, roughly
@@ -1844,4 +1400,10 @@ while True:
             os.unlink(_backup)
         except OSError:
             pass
-    time.sleep(random.uniform(45, 75))
+    if _on_probation:
+        # Clear probation at ~60s like the JS launcher, not
+        # after a 45-75s sleep that could stretch to ~150s.
+        _left = 60 - (time.monotonic() - _probation_started)
+        time.sleep(max(1.0, min(10.0, _left)))
+    else:
+        time.sleep(random.uniform(45, 75))

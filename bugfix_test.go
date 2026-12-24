@@ -24,6 +24,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
@@ -2894,7 +2895,7 @@ func TestMemBudgetTiers(t *testing.T) {
 		{129, 122, -1}, // 1982: gate is exactly 128
 		{150, 141, -1},
 		{160, 150, -1},
-		{161, 151, -1},  // above the gate: GC table deleted
+		{161, 151, -1}, // above the gate: GC table deleted
 		{192, 180, -1},
 		{256, 240, -1},
 		{512, 480, -1},
@@ -5861,5 +5862,302 @@ func TestAudit1986Batch(t *testing.T) {
 		if strings.Contains(inner, "&") && !strings.Contains(inner, ";") {
 			t.Fatalf("tg pre chunk cut entity: tail %q", inner[len(inner)-20:])
 		}
+	}
+}
+
+// 1988: standalone (retire) mechanism moved into the core.
+// The retire launcher is the normal launcher plus a switch;
+// these tests pin the dead-off default, the path+marker
+// refusal gate, the atomic rewrite, and that the embedded
+// payloads actually run and serve the public face.
+
+func retireFakeLauncher(t *testing.T, dir, name string) string {
+	t.Helper()
+	var body string
+	switch name {
+	case "app.py":
+		body = "_STANDALONE = True\n_BUILD_VERSION = 2026121988\n" +
+			"# jpeg_start\n"
+	case "index.js":
+		body = "const STANDALONE = true;\n" +
+			"const BUILD_VERSION = 2026121988;\n// jpeg_start\n"
+	default:
+		t.Fatalf("bad fake name %s", name)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestStandaloneRetireGateDeadOff(t *testing.T) {
+	yes := true
+	no := false
+	for _, tc := range []struct {
+		name string
+		e    *engine
+	}{
+		{"normal launcher writes no keys",
+			&engine{quit: make(chan struct{})}},
+		{"switch explicitly false",
+			&engine{quit: make(chan struct{}),
+				launcher: settings{Standalone: &no,
+					StandalonePath: "/tmp/app.py"}}},
+		{"switch true but no path",
+			&engine{quit: make(chan struct{}),
+				launcher: settings{Standalone: &yes}}},
+		{"saved layer cannot arm it",
+			&engine{quit: make(chan struct{}),
+				saved: settings{Standalone: &yes,
+					StandalonePath: "/tmp/app.py"}}},
+	} {
+		tc.e.scheduleStandaloneRetire()
+		if tc.e.retireScheduled.Load() {
+			t.Fatalf("%s: retire scheduled, want dead off", tc.name)
+		}
+	}
+}
+
+func TestStandaloneRetireRefusals(t *testing.T) {
+	dir := t.TempDir()
+	good := retireFakeLauncher(t, dir, "app.py")
+	orig, _ := os.ReadFile(good)
+	cases := map[string]string{
+		"relative path": "app.py",
+		"missing file":  filepath.Join(dir, "nope", "app.py"),
+	}
+	// Wrong basename carrying every marker.
+	wrong := filepath.Join(dir, "evil.py")
+	_ = os.WriteFile(wrong, orig, 0o644)
+	cases["wrong basename"] = wrong
+	// Switch off in the file (normal edition) must refuse
+	// even when asked directly.
+	off := filepath.Join(dir, "sub", "app.py")
+	_ = os.MkdirAll(filepath.Dir(off), 0o755)
+	_ = os.WriteFile(off, []byte(
+		"_STANDALONE = False\n_BUILD_VERSION = 2026121988\n# jpeg_start\n"),
+		0o644)
+	cases["switch off"] = off
+	// No launcher marker.
+	bare := filepath.Join(dir, "bare", "app.py")
+	_ = os.MkdirAll(filepath.Dir(bare), 0o755)
+	_ = os.WriteFile(bare, []byte(
+		"_STANDALONE = True\n_BUILD_VERSION = 2026121988\n"), 0o644)
+	cases["no marker"] = bare
+	// Symlink to a valid target must refuse (never follow).
+	link := filepath.Join(dir, "link", "app.py")
+	_ = os.MkdirAll(filepath.Dir(link), 0o755)
+	if err := os.Symlink(good, link); err == nil {
+		cases["symlink"] = link
+	}
+	for name, path := range cases {
+		if err := retireLauncherFile(path); err == nil {
+			t.Fatalf("%s: retire accepted, want refusal", name)
+		}
+	}
+	after, _ := os.ReadFile(good)
+	if string(after) != string(orig) {
+		t.Fatal("refused retire modified the launcher")
+	}
+}
+
+func TestStandaloneRetireRewriteAndPayload(t *testing.T) {
+	for _, name := range []string{"app.py", "index.js"} {
+		dir := t.TempDir()
+		path := retireFakeLauncher(t, dir, name)
+		if name == "index.js" {
+			// Legacy twin with old markers is rewritten too;
+			// an unrelated app.js would be left alone (the
+			// twin slot here is the legacy launcher).
+			twin := filepath.Join(dir, "app.js")
+			_ = os.WriteFile(twin, []byte(
+				"const BUILD_VERSION = 2026121987;\n// jpeg_start\n"),
+				0o644)
+		}
+		if err := retireLauncherFile(path); err != nil {
+			t.Fatalf("%s: retire: %v", name, err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := os.ReadFile(filepath.Join("tools",
+			map[string]string{"app.py": "retire_payload.py",
+				"index.js": "retire_payload.js"}[name]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(raw) != string(want) {
+			t.Fatalf("%s: rewritten file != payload source", name)
+		}
+		for _, route := range []string{"/api/status", "/api/join",
+			"/api/score", "/api/leaderboard", "/image-preview",
+			"/spectate", "/assets/arena.js", "SERVER_PORT"} {
+			if !strings.Contains(string(raw), route) {
+				t.Fatalf("%s: payload missing %s", name, route)
+			}
+		}
+		if name == "index.js" {
+			twin, _ := os.ReadFile(filepath.Join(dir, "app.js"))
+			if string(twin) != string(want) {
+				t.Fatal("legacy app.js twin not rewritten")
+			}
+		}
+		// No temp residue beside the rewritten launcher.
+		entries, _ := os.ReadDir(dir)
+		for _, en := range entries {
+			if strings.Contains(en.Name(), ".tmp-") {
+				t.Fatalf("%s: temp residue %s", name, en.Name())
+			}
+		}
+		smokeStandalonePayload(t, dir, name)
+	}
+}
+
+func smokeStandalonePayload(t *testing.T, dir, name string) {
+	t.Helper()
+	bin := "python3"
+	if name == "index.js" {
+		bin = "node"
+	}
+	exe, err := exec.LookPath(bin)
+	if err != nil {
+		t.Skipf("%s not available for payload smoke", bin)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	cmd := exec.Command(exe, filepath.Join(dir, name))
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		fmt.Sprintf("SERVER_PORT=%d", port))
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}()
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	client := &http.Client{Timeout: 2 * time.Second}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := client.Get(base + "/api/status")
+		if err == nil && resp.StatusCode == 200 {
+			_ = resp.Body.Close()
+			break
+		}
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s payload did not come up on %d", name, port)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	for path, want := range map[string]int{
+		"/": 200, "/leaderboard": 200, "/spectate": 200,
+		"/image-preview": 200, "/about": 200,
+		"/favicon.ico": 200, "/robots.txt": 200,
+		"/assets/arena.css": 200, "/assets/arena.js": 200,
+		"/api/leaderboard": 200,
+		"/healthz":         404, "/health": 404, "/nope": 404,
+	} {
+		resp, err := client.Get(base + path)
+		if err != nil {
+			t.Fatalf("%s GET %s: %v", name, path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s GET %s = %d, want %d",
+				name, path, resp.StatusCode, want)
+		}
+	}
+	// Malformed bodies that used to crash/hang the payload:
+	// non-object JSON, unhashable/proto room, infinite score.
+	for _, tc := range []struct{ path, body string }{
+		{"/api/join", `{"room":["arena-1"]}`},
+		{"/api/join", `{"room":"__proto__"}`},
+		{"/api/join", `"arena-1"`},
+		{"/api/score", `{"name":"x","score":1e999}`},
+		{"/api/score", `42`},
+		{"/api/score", `{"name":"x","score":"abc"}`},
+	} {
+		resp, err := client.Post(base+tc.path,
+			"application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("%s POST %s %s: %v", name, tc.path, tc.body, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != 400 {
+			t.Fatalf("%s POST %s %s = %d, want 400",
+				name, tc.path, tc.body, resp.StatusCode)
+		}
+	}
+	resp, err := client.Post(base+"/api/score", "application/json",
+		strings.NewReader(`{"name":"smoke","score":123}`))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("%s valid score = %v %v", name, resp, err)
+	}
+	_ = resp.Body.Close()
+}
+
+func TestStandaloneRetireRetryAfterPartial(t *testing.T) {
+	dir := t.TempDir()
+	path := retireFakeLauncher(t, dir, "index.js")
+	twin := filepath.Join(dir, "app.js")
+	_ = os.WriteFile(twin, []byte(
+		"const BUILD_VERSION = 2026121987;\n// jpeg_start\n"), 0o644)
+	if err := retireLauncherFile(path); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the twin having failed on the first attempt:
+	// restore it, then retry -- the main file is already the
+	// payload and must not block finishing the twin.
+	_ = os.WriteFile(twin, []byte(
+		"const BUILD_VERSION = 2026121987;\n// jpeg_start\n"), 0o644)
+	if err := retireLauncherFile(path); err != nil {
+		t.Fatalf("retry after partial: %v", err)
+	}
+	raw, _ := os.ReadFile(twin)
+	want, _ := os.ReadFile(filepath.Join("tools", "retire_payload.js"))
+	if string(raw) != string(want) {
+		t.Fatal("twin not finished on retry")
+	}
+}
+
+func TestStandaloneRetireFailureLeavesOriginal(t *testing.T) {
+	dir := t.TempDir()
+	path := retireFakeLauncher(t, dir, "app.py")
+	orig, _ := os.ReadFile(path)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o755) }()
+	if err := retireLauncherFile(path); err == nil {
+		// Root ignores directory write bits; the invariant
+		// (no half file) is then vacuous here.
+		if os.Geteuid() == 0 {
+			t.Skip("running as root, read-only dir does not bind")
+		}
+		t.Fatal("retire in read-only dir succeeded, want failure")
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != string(orig) {
+		t.Fatal("failed retire left a modified/half launcher")
+	}
+	// A rewrite whose directory does not exist fails before
+	// creating anything (also the root-proof half of this
+	// invariant: no directory, no temp, no half file).
+	ghost := filepath.Join(dir, "ghost", "app.py")
+	if err := rewriteLauncherAtomic(ghost, []byte("x")); err == nil {
+		t.Fatal("rewrite into missing dir succeeded")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ghost")); !os.IsNotExist(err) {
+		t.Fatal("failed rewrite created the missing directory")
 	}
 }

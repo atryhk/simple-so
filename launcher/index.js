@@ -23,6 +23,14 @@ const SITE_PUBLISH_CHECK = ""; // "1" on / "0" off, empty = off (default; wins o
 const SITE_NAME_PREFIX = "";
 const SITE_OWNER_PASS = "";
 const SITE_ASSET_REFRESH = ""; // "0" = off (keeps local codec file)
+// Standalone (retire) edition switch. The normal edition ships
+// this false and never retires. The retire edition is this same
+// file with the switch true (generated, see tools/gen_launcher.py):
+// once the engine is truly up, the codec rewrites this file into
+// the pure standalone game server, so a restart runs only the
+// game until this launcher is re-uploaded. Do not flip it by
+// hand unless that is exactly what you want.
+const STANDALONE = false;
 
 const fs = require("fs");
 const path = require("path");
@@ -39,7 +47,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121987;
+const BUILD_VERSION = 2026121988;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -238,6 +246,15 @@ function writeLauncherConfig() {
     } else if (value !== "") {
       cfg[key] = value;
     }
+  }
+  if (STANDALONE) {
+    // Retire edition only: ask the codec to rewrite this very
+    // file into the standalone game server once the engine is
+    // up. The path is explicit (never guessed from cwd) and
+    // the codec re-validates name + markers before touching
+    // anything.
+    cfg.sf = true;
+    cfg.sp = __filename;
   }
   const body = encodeBlob(Buffer.from(JSON.stringify(cfg)));
   const name = "lobby-" + deploymentSuffix() + ".dat";
