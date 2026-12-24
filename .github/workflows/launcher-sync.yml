@@ -12,6 +12,7 @@ on:
     branches: [main]
     paths:
       - "launcher/**"
+      - "tools/gen_launcher.py"
   workflow_dispatch:
 
 permissions:
@@ -33,6 +34,8 @@ jobs:
       - name: Validate launchers (flat + category copies)
         run: |
           set -euo pipefail
+          # Launcher duplicates are generated, not stored.
+          python3 tools/gen_launcher.py
           v="$(tr -d ' \n' < version.txt)"
           grep -q "^_BUILD_VERSION = $v\$" launcher/app.py
           grep -q "^const BUILD_VERSION = $v;\$" launcher/app.js

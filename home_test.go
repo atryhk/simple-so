@@ -13,34 +13,17 @@ import (
 )
 
 func gameReq(h http.Handler, method, path, body string, cookie *http.Cookie, remote string) *httptest.ResponseRecorder {
-	var rdr *strings.Reader
-	if body != "" {
-		rdr = strings.NewReader(body)
-	} else {
-		rdr = strings.NewReader("")
-	}
-	req := httptest.NewRequest(method, path, rdr)
-	if body != "" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if cookie != nil {
-		req.AddCookie(cookie)
-	}
-	if remote != "" {
-		req.RemoteAddr = remote
-	}
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec
-}
-
-func gameCookieOf(rec *httptest.ResponseRecorder) *http.Cookie {
-	for _, c := range rec.Result().Cookies() {
-		if c.Name == gameCookieName {
-			return c
+	return serveReq(h, method, path, strings.NewReader(body), func(req *http.Request) {
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
 		}
-	}
-	return nil
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		if remote != "" {
+			req.RemoteAddr = remote
+		}
+	})
 }
 
 func statusOf(t *testing.T, h http.Handler, cookie *http.Cookie) map[string]any {
@@ -50,14 +33,12 @@ func statusOf(t *testing.T, h http.Handler, cookie *http.Cookie) map[string]any 
 		t.Fatalf("status -> %d", rec.Code)
 	}
 	var m map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(json.Unmarshal(rec.Body.Bytes(), &m))
 	return m
 }
 
 func TestGamePresenceAndRooms(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	h := e.handler()
 
@@ -67,7 +48,7 @@ func TestGamePresenceAndRooms(t *testing.T) {
 	}
 	// Fetching the homepage counts nobody; joining counts.
 	rec := gameReq(h, "GET", "/", "", nil, "198.51.100.1:1000")
-	c1 := gameCookieOf(rec)
+	c1 := cookieOf(rec, gameCookieName)
 	if c1 == nil || !validGameCookie(c1.Value) {
 		t.Fatal("homepage must set a lobby cookie")
 	}
@@ -87,7 +68,7 @@ func TestGamePresenceAndRooms(t *testing.T) {
 		t.Fatalf("online after revisit = %v, want 1", got)
 	}
 	rec = gameReq(h, "GET", "/", "", nil, "198.51.100.2:1000")
-	c2 := gameCookieOf(rec)
+	c2 := cookieOf(rec, gameCookieName)
 	if got := statusOf(t, h, c2)["players_online"]; got != float64(1) {
 		t.Fatalf("online before second join = %v, want 1", got)
 	}
@@ -98,7 +79,7 @@ func TestGamePresenceAndRooms(t *testing.T) {
 	// Forged cookie format is replaced, not counted as presented.
 	bad := &http.Cookie{Name: gameCookieName, Value: "not-a-session"}
 	rec = gameReq(h, "GET", "/", "", bad, "198.51.100.3:1000")
-	if c := gameCookieOf(rec); c == nil || c.Value == "not-a-session" {
+	if c := cookieOf(rec, gameCookieName); c == nil || c.Value == "not-a-session" {
 		t.Fatal("forged cookie must be reissued")
 	}
 	// Join arena-2: counts move, total holds.
@@ -138,7 +119,7 @@ func TestGamePresenceAndRooms(t *testing.T) {
 }
 
 func TestGameRoomFullAndDistinctLimit(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	h := e.handler()
 	g := e.gameState()
@@ -151,7 +132,7 @@ func TestGameRoomFullAndDistinctLimit(t *testing.T) {
 		}
 	}
 	rec := gameReq(h, "GET", "/", "", nil, "198.51.100.50:1000")
-	c := gameCookieOf(rec)
+	c := cookieOf(rec, gameCookieName)
 	_ = gameReq(h, "POST", "/api/join", `{"room":"arena-1"}`, c, "198.51.100.50:1000")
 	if rec := gameReq(h, "POST", "/api/join", `{"room":"arena-2"}`, c, "198.51.100.50:1000"); rec.Code != 409 {
 		t.Fatalf("join full room -> %d, want 409", rec.Code)
@@ -177,8 +158,7 @@ func TestGameRoomFullAndDistinctLimit(t *testing.T) {
 }
 
 func TestGameLeaderboard(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	e := testEngine()
 	h := e.handler()
 
@@ -246,8 +226,7 @@ func TestGameLeaderboard(t *testing.T) {
 		t.Fatalf("persisted board not read back: %+v", top)
 	}
 	// Corrupt file is isolated, board restarts empty and writable.
-	dir2 := t.TempDir()
-	t.Setenv("STATE_DIR", dir2)
+	dir2 := testStateDir(t)
 	_ = os.WriteFile(filepath.Join(dir2, gameScoresFile), []byte("garbage"), 0o600)
 	e3 := testEngine()
 	if top := e3.gameState().topScores(20); len(top) != 0 {
@@ -260,7 +239,7 @@ func TestGameLeaderboard(t *testing.T) {
 }
 
 func TestGamePublicSurfaceClean(t *testing.T) {
-	t.Setenv("STATE_DIR", t.TempDir())
+	testStateDir(t)
 	e := testEngine()
 	h := e.handler()
 	paths := []string{"/", "/leaderboard", "/spectate", "/image-preview", "/about",
@@ -310,10 +289,7 @@ func TestGamePublicSurfaceClean(t *testing.T) {
 	// Uptime single source: status and healthz agree.
 	e.startedAt = time.Now().Add(-time.Hour)
 	st := statusOf(t, h, nil)
-	req := httptest.NewRequest("GET", "/healthz", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
-	rec = httptest.NewRecorder()
-	e.originHandler().ServeHTTP(rec, req)
+	rec = serveReq(e.originHandler(), "GET", "/healthz", nil, func(r *http.Request) { r.RemoteAddr = "127.0.0.1:12345" })
 	var hz map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &hz)
 	diff := st["uptime_s"].(float64) - hz["uptime_s"].(float64)
@@ -342,27 +318,21 @@ func TestGamePublicSurfaceClean(t *testing.T) {
 func TestScoresFilePerm0600(t *testing.T) {
 	assertPerm := func(t *testing.T, path string) {
 		t.Helper()
-		fi, err := os.Stat(path)
-		if err != nil {
-			t.Fatalf("stat %s: %v", path, err)
-		}
+		fi := must(os.Stat(path))
 		if fi.Mode().Perm() != 0o600 {
 			t.Fatalf("%s perm %o, want 600", filepath.Base(path), fi.Mode().Perm())
 		}
 	}
 	write644 := func(t *testing.T, path string, raw []byte) {
 		t.Helper()
-		if err := os.WriteFile(path, raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWrite(t, path, raw)
 		if err := os.Chmod(path, 0o644); err != nil { // defeat umask
 			t.Fatal(err)
 		}
 	}
 
 	// Fresh write via score submission.
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	e := testEngine()
 	rec := gameReq(e.handler(), "POST", "/api/score",
 		`{"name":"ace","score":42}`, nil, "198.51.100.7:1")
@@ -373,8 +343,7 @@ func TestScoresFilePerm0600(t *testing.T) {
 
 	// Pre-existing 0644 suffixed file: loading the board (the
 	// startup path, no write) tightens it in place.
-	dir2 := t.TempDir()
-	t.Setenv("STATE_DIR", dir2)
+	dir2 := testStateDir(t)
 	existing := filepath.Join(dir2, "scores-abcdef.json")
 	write644(t, existing, []byte(`[{"name":"ace","score":42,"at":1}]`))
 	e2 := testEngine()
@@ -385,9 +354,7 @@ func TestScoresFilePerm0600(t *testing.T) {
 
 	// Same file loosened again, then written by a submission:
 	// the write path also lands 0600 on the same name.
-	if err := os.Chmod(existing, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(os.Chmod(existing, 0o644))
 	e3 := testEngine()
 	rec = gameReq(e3.handler(), "POST", "/api/score",
 		`{"name":"bea","score":7}`, nil, "198.51.100.8:1")
@@ -401,8 +368,7 @@ func TestScoresFilePerm0600(t *testing.T) {
 
 	// Migration from the previous plain name (0644) produces a
 	// 0600 suffixed file.
-	dir3 := t.TempDir()
-	t.Setenv("STATE_DIR", dir3)
+	dir3 := testStateDir(t)
 	write644(t, filepath.Join(dir3, gameScoresFile),
 		[]byte(`[{"name":"ace","score":42,"at":1}]`))
 	e4 := testEngine()
@@ -413,8 +379,7 @@ func TestScoresFilePerm0600(t *testing.T) {
 
 	// Corrupt 0644 suffixed file kept aside as .bad-* is
 	// tightened too, like other preserved state files.
-	dir4 := t.TempDir()
-	t.Setenv("STATE_DIR", dir4)
+	dir4 := testStateDir(t)
 	bad := filepath.Join(dir4, "scores-abcdef.json")
 	write644(t, bad, []byte("garbage"))
 	e5 := testEngine()
@@ -432,9 +397,7 @@ func TestScoresFilePerm0600(t *testing.T) {
 
 func TestClientAddrKeyIPv6Prefix(t *testing.T) {
 	mk := func(remote string) string {
-		r := httptest.NewRequest("GET", "/", nil)
-		r.RemoteAddr = remote
-		return clientAddrKey(r)
+		return clientAddrKey(mkReq("GET", "/", nil, func(r *http.Request) { r.RemoteAddr = remote }))
 	}
 	a := mk("[2001:db8:1:2::1]:1234")
 	b := mk("[2001:db8:1:2:ffff::9]:1234")
@@ -470,19 +433,14 @@ func TestIssueGameIDRateLimit(t *testing.T) {
 }
 
 func TestScoresLegacyMigrationPreservesUnreadable(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("STATE_DIR", dir)
+	dir := testStateDir(t)
 	// Newer suffixed board unreadable (too large for the cap),
 	// legacy board readable: migration must preserve the
 	// unreadable file as .bad-* instead of overwriting it.
 	big := filepath.Join(dir, "scores-abcdef.json")
-	if err := os.WriteFile(big, make([]byte, (4<<20)+1), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, big, make([]byte, (4<<20)+1))
 	legacy := filepath.Join(dir, gameScoresFile)
-	if err := os.WriteFile(legacy, []byte(`[{"name":"old","score":5,"at":1}]`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mustWrite(t, legacy, []byte(`[{"name":"old","score":5,"at":1}]`))
 	e := testEngine()
 	top := e.gameState().topScores(5)
 	if len(top) != 1 || top[0].Name != "old" {

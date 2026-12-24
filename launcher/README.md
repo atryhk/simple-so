@@ -1,20 +1,29 @@
 # Launcher 分类
 
-平铺的 `app.py` / `app.js` / `index.js` / `package.json` 是 CI 构建与
-Release 发布在用的正本，不要移动、不要改名。下面是按语言和形态分的
-副本与变体，方便挑选上传，内容与正本同基线（2026121946）：
+仓库里每个启动器只存一份正本，其余同名/分类副本由
+`tools/gen_launcher.py` 在 CI 里生成（已 gitignore，不要手改、
+不要提交生成件）：
 
 ```
 launcher/
-  python/
-    normal/app.py     正常版：与平铺 app.py 逐字相同
-    retire/app.py     退休版：见下
-  node/
-    normal/           正常版：app.js + index.js + package.json，
-                      与平铺三件逐字相同（app.js 与 index.js 本就是
-                      同一文件两个名字，package.json 的 main 指 index.js）
-    retire/           退休版：同上三件套，app.js/index.js 带退休块
+  app.py                  Python 正常版正本
+  app.js                  Node 正常版正本（index.js 由它生成）
+  package.json            Node 三件套的 package.json 正本
+  python/retire/app.py    Python 退休版正本
+  node/retire/app.js      Node 退休版正本（index.js 由它生成）
 ```
+
+本地要齐分类副本时跑 `python3 tools/gen_launcher.py`，会生成
+`index.js`、`python/normal/`、`node/normal/`、
+`node/retire/index.js` 与 `node/retire/package.json`。
+直接从仓库 raw 拿文件时用正本路径：正常版拿平铺
+`app.py` / `app.js`（Node 另拿 `package.json`，把 `app.js`
+复制一份改名 `index.js`）；退休版拿
+`python/retire/app.py` 或 `node/retire/app.js`（Node 同样
+复制改名 `index.js` 并配平铺 `package.json`）。Release
+`latest` 的平铺四件不变。旧分类副本路径
+（`python/normal/`、`node/normal/`、`node/retire/index.js`）
+不再存仓库，raw 直链会 404，改用上面的正本路径。
 
 ## 正常版
 
@@ -65,7 +74,9 @@ Driftline 游戏独立服务器**（同目录临时文件 + rename，
 ### 用法
 
 Python：上传 `python/retire/app.py`，启动命令 `python3 app.py`。
-Node：上传 `node/retire/` 三件套，`npm i koffi` 后启动命令
+Node：上传退休版三件套（`node/retire/app.js` 复制改名
+`index.js`，再配平铺 `package.json`；或本地跑生成脚本后
+取 `node/retire/` 三件），`npm i koffi` 后启动命令
 `node index.js`（或 `node app.js`，两个入口都会退休）。
 
 ## 同步提醒
@@ -77,12 +88,11 @@ paths-ignore）；同时改了别的文件则照常全构建。豁免不等于
 `latest` 并回读哈希，货架只有 .so 与 manifest、没有启动器，
 无需同步。所以平铺启动器改动会自动到用户手里，不用手动触发。
 
-分类文件夹是副本，不进 Release。引擎升版、平铺启动器更新时，
-这里的 normal 副本和 retire 变体不会自动跟随，需要手动按新版
-启动器重新生成，否则会拿旧启动器配新引擎（启动器自带版本不匹配
-提示，但别靠它）；normal 副本与平铺正本不一致时 launcher-sync
-会直接红，不会静默发旧副本。生成方法：normal 直接复制平铺正本；retire 在
-正本上只加文件头说明与退休块（引擎启动成功、主/回滚路径汇合之后，
-延迟 5 秒重写自身为游戏 payload），其余逻辑逐字不动。
+分类副本不进仓库、也不进 Release，CI 先跑
+`tools/gen_launcher.py` 生成再校验全部形态，生成件与正本
+逐字相同是构造保证，不再靠 cmp 防漂移。引擎升版时只需改
+正本的版本行（平铺 app.py/app.js 与两份 retire 正本，共
+4 处），生成件自动跟随。retire 正本的生成方法不变：在
+正常版正本上只加文件头说明与退休块，其余逻辑逐字不动。
 
 豁免实测：只改 launcher/ 的提交不触发引擎重构建，只跑 launcher-sync（2026-12-22 验证）。

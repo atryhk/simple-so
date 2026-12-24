@@ -288,7 +288,7 @@ def main():
     assert "_record_seen_version(manifest" not in app_py
     assert "_record_seen_version(_codec_build(_codec))" in app_py
     assert "if not _on_probation:" in app_py
-    for js_name in ("app.js", "index.js"):
+    for js_name in ("app.js",):  # index.js is generated from app.js
         app_js = open(os.path.join(HERE, "..", "launcher", js_name)).read()
         assert "recordSeenVersion(manifest" not in app_js, js_name
         assert "recordSeenVersion(runningVersion)" in app_js, js_name
@@ -305,7 +305,7 @@ def main():
     assert app_py.count('os.environ["IMGKIT_KEEP_CODEC"] = "1"') >= 2
     # Manual below-floor swap runs, fetched one refused.
     assert "_primary_sha == _fetched_sha" in app_py
-    for js_name in ("app.js", "index.js"):
+    for js_name in ("app.js",):  # index.js is generated from app.js
         app_js = open(os.path.join(HERE, "..", "launcher", js_name)).read()
         assert "IMGKIT_KEEP_CODEC" in app_js, js_name
         assert "primarySha === fetchedSha" in app_js, js_name

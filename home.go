@@ -47,8 +47,8 @@ const (
 	gameScoresFile   = "leaderboard.json"
 	legacyScoresFile = "preview-scores.dat"
 	gameScoresKeep   = 100
-	gameDistinctMax  = 8 // new sessions per client address per minute
-	gameScoreMax     = 6 // score submissions per client address per minute
+	gameDistinctMax  = 8  // new sessions per client address per minute
+	gameScoreMax     = 6  // score submissions per client address per minute
 	gameIssueMax     = 30 // minted lobby ids per client address per minute
 )
 
@@ -404,14 +404,14 @@ func (g *gameState) loadScoresLocked() {
 		if cand.encoded {
 			decoded, derr := decodeBlob(raw)
 			if derr != nil {
-				preserveScoresBad(cand.path)
+				preserveBadFile(cand.path)
 				continue
 			}
 			plain = decoded
 		}
 		var scores []scoreEntry
 		if json.Unmarshal(plain, &scores) != nil {
-			preserveScoresBad(cand.path)
+			preserveBadFile(cand.path)
 			continue
 		}
 		_ = os.Chmod(cand.path, 0o600)
@@ -454,13 +454,6 @@ func (g *gameState) loadScoresLocked() {
 	g.loadErr = false
 }
 
-// preserveScoresBad keeps a damaged scores file aside as
-// .bad-*, tightened to owner-only like preserveBadFile does
-// for the other state files.
-func preserveScoresBad(path string) {
-	preserveBadFile(path)
-}
-
 func removeLegacyScoreFiles() {
 	for _, name := range []string{gameScoresFile, prevScoresFile, legacyScoresFile} {
 		p := filepath.Join(stateDir(), name)
@@ -488,6 +481,17 @@ func (g *gameState) topScores(limit int) []scoreEntry {
 	return out
 }
 
+// writeScoresFile marshals and atomically writes the board,
+// then removes previous-generation names. Caller owns locking.
+func writeScoresFile(path string, scores []scoreEntry) bool {
+	raw, err := json.MarshalIndent(scores, "", "  ")
+	if err != nil || writeFileAtomic(path, append(raw, '\n')) != nil {
+		return false
+	}
+	removeLegacyScoreFiles()
+	return true
+}
+
 // persistScoresLocked writes the board atomically as plain
 // JSON, owner-only (0600) like the other state files, to
 // scores-<suffix>.json. The suffix is the discovered file's
@@ -501,16 +505,7 @@ func (g *gameState) persistScoresLocked() bool {
 			return false
 		}
 	}
-	raw, err := json.MarshalIndent(g.scores, "", "  ")
-	if err != nil {
-		return false
-	}
-	path := g.scoresPathLocked()
-	if writeFileAtomic(path, append(raw, '\n')) != nil {
-		return false
-	}
-	removeLegacyScoreFiles()
-	return true
+	return writeScoresFile(g.scoresPathLocked(), g.scores)
 }
 
 // scoresPathLocked resolves (and remembers) the board file.
@@ -541,17 +536,12 @@ func (g *gameState) persistSnapshot(snapshot []scoreEntry, seq uint64) bool {
 	if seq != 0 && seq < g.persistedSeq {
 		return true
 	}
-	raw, err := json.MarshalIndent(snapshot, "", "  ")
-	if err != nil {
-		return false
-	}
 	g.mu.Lock()
 	path := g.scoresPathLocked()
 	g.mu.Unlock()
-	if writeFileAtomic(path, append(raw, '\n')) != nil {
+	if !writeScoresFile(path, snapshot) {
 		return false
 	}
-	removeLegacyScoreFiles()
 	if seq > g.persistedSeq {
 		g.persistedSeq = seq
 	}
@@ -694,11 +684,16 @@ func (e *engine) serveAsset(w http.ResponseWriter, r *http.Request, contentType,
 	face := faceOf(r)
 	key := face + "|" + contentType
 	cached := e.cachedRender(key, face, func() []byte { return []byte(e.renderAsset(body)) }, body)
-	etag := cached.etag
+	serveCached(w, r, contentType, cached)
+}
+
+// serveCached writes a cached asset with its ETag face; header
+// set and order are the site face, do not reorder.
+func serveCached(w http.ResponseWriter, r *http.Request, contentType string, cached cachedAsset) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "public, max-age=86400")
-	w.Header().Set("ETag", etag)
-	if etagMatches(r, etag) {
+	w.Header().Set("ETag", cached.etag)
+	if etagMatches(r, cached.etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -811,14 +806,14 @@ func (g *gameState) knownGameID(id string, now time.Time) bool {
 	return false
 }
 
-func (g *gameState) issueGameID(now time.Time, addr ...string) string {
+func (g *gameState) issueGameID(now time.Time, addr string) string {
 	id := randomHex(16)
 	g.mu.Lock()
-	if len(addr) > 0 && addr[0] != "" {
+	if addr != "" {
 		if g.issueHits == nil {
 			g.issueHits = map[string][]time.Time{}
 		}
-		if !hitLocked(g.issueHits, addr[0], now, gameIssueMax) {
+		if !hitLocked(g.issueHits, addr, now, gameIssueMax) {
 			g.mu.Unlock()
 			return "" // minting is rate-limited per address
 		}
@@ -1201,17 +1196,7 @@ func buildFaviconICO(seed [32]byte) []byte {
 func (e *engine) serveFavicon(w http.ResponseWriter, r *http.Request) {
 	face := faceOf(r)
 	cached := e.cachedRender(face+"|favicon", face, e.faviconICO, "favicon")
-	body := cached.body
-	etag := cached.etag
-	w.Header().Set("Content-Type", "image/x-icon")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	w.Header().Set("ETag", etag)
-	if etagMatches(r, etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	_, _ = w.Write(body)
+	serveCached(w, r, "image/x-icon", cached)
 }
 
 func serveRobots(w http.ResponseWriter, r *http.Request) {
@@ -1292,23 +1277,17 @@ func (e *engine) serveScore(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
 		return
 	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+	// Pointer fields distinguish missing/null (nil) from a
+	// present zero; type errors fail the decode.
+	var body struct {
+		Name  *string  `json:"name"`
+		Score *float64 `json:"score"`
+	}
+	if json.Unmarshal(raw, &body) != nil || body.Name == nil || body.Score == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
 		return
 	}
-	nameRaw, hasName := fields["name"]
-	scoreRaw, hasScore := fields["score"]
-	if !hasName || !hasScore || string(nameRaw) == "null" || string(scoreRaw) == "null" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
-		return
-	}
-	var name string
-	var score float64
-	if json.Unmarshal(nameRaw, &name) != nil || json.Unmarshal(scoreRaw, &score) != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
-		return
-	}
+	name, score := *body.Name, *body.Score
 	g := e.gameState()
 	now := time.Now()
 	e.touchGameCookie(w, r)
