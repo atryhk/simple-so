@@ -45,12 +45,14 @@ rm -rf "$DEST"
 mkdir -p .build
 cp -a "$SRC" "$DEST"
 chmod -R u+w "$DEST"
-# Apply with git if present (exact), else patch(1).
-if command -v git >/dev/null 2>&1; then
-  (cd "$DEST" && git apply --whitespace=nowarn "$OLDPWD/$PATCH" 2>/dev/null || git apply --whitespace=nowarn "../../$PATCH")
-else
-  (cd "$DEST" && patch -p1 --no-backup-if-mismatch < "../../$PATCH")
-fi
+# Apply with patch(1): git apply inside a subdirectory of a
+# checkout silently applies relative to the repo root (or not
+# at all), which CI caught. Verify a sentinel file afterwards.
+(cd "$DEST" && patch -p1 --no-backup-if-mismatch -s < "../../$PATCH")
+[ -f "$DEST/cfmetrics/cfmetrics.go" ] || {
+  echo "prepare_cf: patch did not apply (cfmetrics sentinel missing)" >&2
+  exit 1
+}
 
 cp go.mod cf.mod
 cp go.sum cf.sum
