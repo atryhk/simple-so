@@ -116,7 +116,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121981"
+var buildVersion = "2026121982"
 
 // ---------- state ----------
 
@@ -826,7 +826,10 @@ func raiseFDLimit() {
 // also what a flood can pin per socket, so the 128MB tier
 // gets a quarter of the large-tier value.
 func udpBufferCapBytes(limitMB int) int {
-	return memTierKnobsFor(limitMB).udpMiB << 20
+	if survivalTier(limitMB) {
+		return 4 << 20
+	}
+	return 64 << 20 // 1982: flat above 128MB, tier table deleted
 }
 
 // raiseSysctlFloor writes value to a numeric sysctl only when
@@ -872,11 +875,7 @@ func tcpBufferFloorBytes(limitMB int) int {
 	if survivalTier(limitMB) {
 		return 0
 	}
-	floor := memTierKnobsFor(limitMB).tcpMiB << 20
-	if limitMB < 3222 && floor > 16<<20 {
-		floor = 16 << 20
-	}
-	return floor
+	return 32 << 20 // 1982: flat ceiling floor above 128MB
 }
 
 // parseTCPTriple parses a tcp_rmem/tcp_wmem "min default
@@ -3360,7 +3359,9 @@ func (e *engine) buildBoxConfig() []byte {
 			hy2["connection_receive_window"] = cw << 20
 		}
 	}
-	hy2["max_concurrent_streams"] = hy2StreamCap(eff.PerfMode, e.memLimit())
+	if cap := hy2StreamCap(eff.PerfMode, e.memLimit()); cap > 0 {
+		hy2["max_concurrent_streams"] = cap
+	}
 	if eff.HY2Obfs != "" {
 		hy2["obfs"] = map[string]any{"type": "salamander", "password": eff.HY2Obfs}
 	}
@@ -3372,7 +3373,7 @@ func (e *engine) buildBoxConfig() []byte {
 	// startup and lower cwnd gain aggravate the
 	// under-fill symptom (seat7) for no measured saving.
 	// Full keeps aggressive.
-	if eff.PerfMode == "full" {
+	if eff.PerfMode == "full" && survivalTier(e.memLimit()) {
 		hy2["bbr_profile"] = "aggressive"
 	}
 	wsTr := func(path string) map[string]any { return vmessTransport(earlyData, path) }
@@ -4588,7 +4589,7 @@ type multiListener struct {
 }
 
 func newMultiListener(lns ...net.Listener) *multiListener {
-	m := &multiListener{lns: lns, queue: newChanListener(lns[0].Addr(), 16), alive: len(lns)}
+	m := &multiListener{lns: lns, queue: newChanListener(lns[0].Addr(), 256), alive: len(lns)}
 	for _, ln := range lns {
 		spawn("origin-accept", func() { m.acceptLoop(ln) })
 	}
@@ -4829,7 +4830,7 @@ func (e *engine) startFront() error {
 	e.mu.Lock()
 	e.frontLn = ln
 	e.mu.Unlock()
-	cl := newChanListener(ln.Addr(), 16)
+	cl := newChanListener(ln.Addr(), 256)
 	web := &http.Server{Handler: e.handler(), ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
 	e.mu.Lock()
 	oldSrv, oldCL := e.frontSrv, e.frontCL

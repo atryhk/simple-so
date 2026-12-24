@@ -1554,7 +1554,7 @@ func TestHTTPRequestBudgetResizesWithoutOversubscription(t *testing.T) {
 func TestRefreshHTTPBudgetFollowsSettingsLive(t *testing.T) {
 	e := testEngine()
 	e.memMu.Lock()
-	e.memLimitMB = 512
+	e.memLimitMB = 128
 	e.memMu.Unlock()
 	e.saved.PerfMode = "eco"
 	e.refreshHTTPBudget()
@@ -1565,19 +1565,25 @@ func TestRefreshHTTPBudgetFollowsSettingsLive(t *testing.T) {
 		t.Fatal("initial permit not admitted")
 	}
 	inUse, oldLimit := e.httpSem.snapshot()
-	if inUse != 1 || oldLimit != httpSemForMode("eco", 512) {
-		t.Fatalf("initial budget = %d/%d", inUse, oldLimit)
+	if inUse != 1 || oldLimit != 32 {
+		t.Fatalf("initial budget = %d/%d, want 1/32", inUse, oldLimit)
 	}
+	// 1982: above 128MB the pool gate is deleted (0 =
+	// unlimited), in-flight count preserved across retune.
 	e.memMu.Lock()
 	e.memLimitMB = 1024
 	e.memMu.Unlock()
 	e.saved.PerfMode = "full"
 	e.refreshHTTPBudget()
 	inUse, newLimit := e.httpSem.snapshot()
-	if inUse != 1 || newLimit != httpSemForMode("full", 1024) || newLimit <= oldLimit {
-		t.Fatalf("live budget retune = %d/%d, old limit %d", inUse, newLimit, oldLimit)
+	if inUse != 1 || newLimit != 0 {
+		t.Fatalf("live budget retune = %d/%d, want 1/0 (unlimited)", inUse, newLimit)
 	}
-	e.httpSem.release()
+	for i := 0; i < 100; i++ {
+		if !e.httpSem.tryAcquire() {
+			t.Fatal("unlimited pool must admit")
+		}
+	}
 }
 
 func TestCopyTarEntryRequiresExactLength(t *testing.T) {

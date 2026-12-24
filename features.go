@@ -1619,9 +1619,7 @@ func (b *httpRequestBudget) setLimit(limit int) {
 	if b == nil {
 		return
 	}
-	if limit < 1 {
-		limit = 1
-	}
+	// limit <= 0 means unlimited (1982 delimit: >128MB).
 	b.mu.Lock()
 	b.limit = limit
 	b.mu.Unlock()
@@ -1636,7 +1634,7 @@ func (b *httpRequestBudget) tryAcquire() bool {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.inUse >= b.limit {
+	if b.limit > 0 && b.inUse >= b.limit {
 		return false
 	}
 	b.inUse++
@@ -1670,10 +1668,7 @@ func (b *httpRequestBudget) snapshot() (inUse, limit int) {
 func (e *engine) refreshHTTPBudget() {
 	limit := e.memLimit()
 	mode := e.perfMode()
-	capacity := httpSemForMode(mode, limit)
-	if capacity < 1 {
-		capacity = 1
-	}
+	capacity := httpSemForMode(mode, limit) // 0 = unlimited >128MB
 	e.mu.Lock()
 	if e.httpSem == nil {
 		e.httpSem = &httpRequestBudget{}
@@ -1683,72 +1678,23 @@ func (e *engine) refreshHTTPBudget() {
 	budget.setLimit(capacity)
 }
 
-// ---------- memory tier table ----------
+// ---------- memory limits (1982 delimit phase 2) ----------
 //
-// One row per tier king asked for (128/256/512/1G/2G+,
-// doubling past 2G so GB-scale servers scale instead of
-// being squeezed into the 256MB form). A detected/manual
-// cap lands on the smallest tier at or above it (ceil:
-// 129-256MB is the 256 tier, 3222MB the 4G tier); unknown
-// (0) is the 128 floor tier. The table holds only the
-// knobs that are pure functions of the tier: the kernel
-// UDP buffer ceiling and the TCP autotune ceiling floor
-// (tcpMiB; its two raw gates -- survival <=160MB raises
-// nothing, the 32MiB step starts at raw 3222MB not at the
-// 4096 tier's 2049MB floor -- live in tcpBufferFloorBytes).
-// The GC target columns were deleted in 1979 (delimit):
-// above the survival gate auto/full run SetGCPercent(-1)
-// and the runtime paces GC from the soft limit alone, so
-// no tier GC table remains to drift against it. Knobs
-// proportional to the tier itself stay formulas at their
-// call sites (HTTP pool tier/2 capped 2048; the survival
-// and eco connection budgets), and knobs keyed on the raw
-// cap stay raw -- soft-limit headroom, balanced GC
-// (>=1024/>=2048), the per-source ceiling (>=1024/>=2048)
-// and browser install parallelism (<=512/<=1024)
-// deliberately do not ceil to the tier. Changing any of
-// that is a behaviour change, not a refactor.
-type memTierKnobs struct {
-	tierMB int
-	udpMiB int // kernel UDP buffer ceiling, MiB
-	tcpMiB int // TCP autotune ceiling floor, MiB (0 = stock)
-}
+// king's rule: above 128MB no automatic limits at all --
+// every tier table / mode branch that throttled 129MB+
+// panels is deleted. Only the 128MB survival form keeps
+// its caps, plus the true lifelines at every size: the
+// soft memory limit (GC pacing), the fd ceiling and the
+// anti-slowloris timeouts. Owner-set caps (max_conn,
+// MAX_CONN_PER_IP, HY2_AGG_STREAMS, TCP_SND_CAP_KIB)
+// still bind when explicitly set.
 
-var memTierTable = []memTierKnobs{
-	{128, 4, 0},
-	{256, 8, 4},
-	{512, 8, 8},
-	{1024, 16, 16},
-	{2048, 32, 16},
-	{4096, 64, 32},
-	{8192, 64, 32},
-	{16384, 64, 32},
-	{32768, 64, 32},
-	{65536, 64, 32},
-}
-
-func memTierKnobsFor(limitMB int) memTierKnobs {
-	for _, row := range memTierTable {
-		if limitMB <= row.tierMB {
-			return row
-		}
-	}
-	return memTierTable[len(memTierTable)-1]
-}
-
-func memTierMB(limitMB int) int { return memTierKnobsFor(limitMB).tierMB }
-
-// survivalMaxMB bounds the 128MB survival form: panels up
-// to 160MB (the 128 tier plus the 129-160MB panels whose
-// real allocation is a 128MB form with panel overhead)
-// keep the survival connection budget and HY2 aggregate
-// budget (stream cap 65, windows 2/5MiB); 161MB+ is off
-// the survival gate (king: survival only at 128, 256+
-// knobs open -- the 161-256MB range is the 256 tier with
-// the gate open). Unknown (0) counts as survival here;
-// maxConn additionally requires a known cap, preserving
-// its pre-table value for the not-yet-refreshed engine.
-const survivalMaxMB = 160
+// survivalMaxMB bounds the 128MB survival form. 1982:
+// the gate is exactly 128 -- 129-160MB panels (150MB
+// included) leave the survival form and run unlimited
+// like every bigger panel. Unknown (0) counts as
+// survival until the first budget refresh lands.
+const survivalMaxMB = 128
 
 func survivalTier(limitMB int) bool { return limitMB <= survivalMaxMB }
 
@@ -1771,7 +1717,7 @@ func perIPCeil(limitMB int, mode string) int {
 	case limitMB >= 1024:
 		ceil = 512
 	}
-	if normalizePerfMode(mode) == "full" {
+	if survivalTier(limitMB) && normalizePerfMode(mode) == "full" {
 		ceil *= 2
 	}
 	return ceil
@@ -1796,35 +1742,23 @@ func (e *engine) memHighSnapshot() int {
 }
 
 // maxConn is the connection budget; 0 means unlimited.
-// An explicit max_conn always wins (owner-set cap, with
-// the governor's per-source and HTTP sub-pool caps under
-// it). 1979 delimit: above the survival gate (>160MB,
-// the 256 tier and up) auto/balanced/full have no
-// automatic total cap -- the tier*2 table refused legal
-// NAT / multi-device / unmuxed load long before memory
-// bound anything, and fd + soft-limit GC are the physical
-// bounds that remain. Eco keeps its halved tier budget
-// (a self-selected power-saving cap, not an automatic
-// one), and the survival tier (incl. unknown 0, the
-// pre-refresh engine) keeps its exact pre-1979 values:
-// 128MB->128, eco 64, full 256, unknown auto 256.
+// An explicit max_conn always wins. 1982 delimit: above
+// 128MB there is no automatic cap in any mode (eco
+// included -- modes collapse to auto above the gate);
+// the survival form keeps 128 (eco 64, full 256) and the
+// unknown-cap pre-refresh engine keeps 256 (eco 128,
+// full 512).
 func (e *engine) maxConn() int {
 	if n, err := strconv.Atoi(e.cfg("max_conn")); err == nil && n > 0 {
 		return n
 	}
 	ml := e.memLimit()
-	if ml > survivalMaxMB && e.perfMode() != "eco" {
-		return 0 // unlimited above the survival gate
+	if ml > survivalMaxMB {
+		return 0
 	}
-	base := memTierMB(ml) * 2
-	if base < 128 {
-		base = 128
-	}
-	if ml > 0 && survivalTier(ml) {
-		base = 128
-	}
-	if base > 8192 {
-		base = 8192
+	base := 128
+	if ml == 0 {
+		base = 256
 	}
 	switch e.perfMode() {
 	case "eco":
@@ -1835,65 +1769,39 @@ func (e *engine) maxConn() int {
 	return base
 }
 
-// httpSemForMode sizes the origin-HTTP concurrency pool by
-// memory tier and performance mode; refreshHTTPBudget applies
-// the resulting cap live without losing the in-flight count.
+// httpSemForMode sizes the origin-HTTP concurrency pool;
+// 0 means unlimited. 1982 delimit: the pool gate is
+// deleted above 128MB (it refused the owner's own
+// console under flood while memory sat idle); the
+// survival form keeps 64 (eco 32, full 128).
 func httpSemForMode(mode string, limitMB int) int {
-	// Origin-HTTP pool scales with the tier too:
-	// 128MB->64, 256MB->128, 512MB->256, 1G->512,
-	// 2G->1024, 4G+->2048 cap; eco halves, full doubles.
-	base := memTierMB(limitMB) / 2
-	if base < 64 {
-		base = 64
-	}
-	if base > 2048 {
-		base = 2048
+	if limitMB > survivalMaxMB {
+		return 0
 	}
 	switch normalizePerfMode(mode) {
 	case "eco":
-		return base / 2
+		return 32
 	case "full":
-		return base * 2
+		return 128
 	}
-	return base
+	return 64
 }
 
 // hy2StreamCap caps concurrent QUIC streams per HY2
-// connection. Upstream defaults to 1<<60 streams, so one
-// connection could pin unbounded stream state. Measured
-// 2026-12-24 (sing-box v1.14.10 harness, loopback, two
-// passes): idle stream ~37KB heap + 3 goroutines + 1 fd;
-// active ping-pong heap is scale-dependent (~340KB/stream
-// at 16, ~165KB at 256, ~73KB at 1024 -- the connection
-// window amortises). The auth stream occupies one slot,
-// hence the +1 in the old tier+1 table. 1979 delimit:
-// above the survival gate the cap is a flat 2049 at every
-// tier (the old 257/513/1025 steps queued legal streams
-// on 256MB-1G panels for no survival gain -- one
-// connection's flood cost is window-bound, and the soft
-// limit bounds aggregate heap; past 2049 a single
-// connection is a flood shape and fd/goroutines bind
-// first). Exceeding the cap queues for stream credit, it
-// does not disconnect. Eco halves (self-selected); full
-// does not double.
+// connection; 0 means the field is omitted and upstream
+// runs unbounded. 1982 delimit: the flat 2049 cap above
+// 128MB is deleted (a stream flood is window-bound and
+// the soft limit bounds aggregate heap). The survival
+// form keeps 65 (auth stream included; eco 32) --
+// over-cap streams queue for credit, no disconnect.
 func hy2StreamCap(mode string, limitMB int) int {
-	// 128MB survival tier (incl. 129-160MB panels, aligned
-	// with maxConn): aggregate budget halves the per-
-	// connection stream cap to 65 -- pp-full per connection
-	// ~17MB instead of ~30MB, idle-full ~3MB; flood is
-	// window-bound and governed by hy2WindowMB. Over-cap
-	// streams queue for credit, no disconnect.
-	if survivalTier(limitMB) {
-		base := 65
-		if normalizePerfMode(mode) == "eco" {
-			return base / 2
-		}
-		return base
+	if limitMB > survivalMaxMB {
+		return 0
 	}
 	if normalizePerfMode(mode) == "eco" {
-		return 2049 / 2
+		return 32
 	}
-	return 2049
+	return 65
 }
 
 // hy2WindowMB is the HY2 QUIC receive window pair
@@ -1912,7 +1820,7 @@ func hy2StreamCap(mode string, limitMB int) int {
 // at RTT <=50ms or links <=~350Mbps where 8MiB does not
 // bind. Eco keeps upstream.
 //
-// 128MB survival tier (limit <=160, aligned with
+// 128MB survival tier (limit <=128, aligned with
 // maxConn): stream 2MiB / connection 5MiB, the aggregate
 // -budget component that bounds per-connection flood
 // live heap. Measured anchors: flood at 8/20MiB costs
@@ -1934,9 +1842,6 @@ func hy2WindowMB(mode string, limitMB int) (streamMB, connMB int) {
 	if survivalTier(limitMB) {
 		return 2, 5
 	}
-	if normalizePerfMode(mode) == "eco" {
-		return 0, 0
-	}
 	return 16, 0
 }
 
@@ -1956,7 +1861,7 @@ func hy2WindowMB(mode string, limitMB int) (streamMB, connMB int) {
 // are refused the same way. Only authenticated peers can reach
 // the budget, so the masquerade face is untouched.
 //
-// Tier values: aggregate streams = 96 at <=160MB
+// Tier values: aggregate streams = 96 at <=128MB
 // (survival, with the per-source sub-cap at the same 96;
 // 1979 seat5/8 agg96: flood peak headroom under the 128MB
 // hard cap at soft120, mix throughput re-measured, soft120
@@ -1982,7 +1887,7 @@ func hy2WindowMB(mode string, limitMB int) (streamMB, connMB int) {
 // too, or env 0/1000 still leaves a single source (the
 // normal one-user shape) pinned at 96 (1979 R3).
 func hy2AggCaps(limitMB int) (streams, perSource, sessions int) {
-	if limitMB <= 160 {
+	if survivalTier(limitMB) {
 		streams, perSource, sessions = 96, 96, 128
 	}
 	if v := strings.TrimSpace(envGet("HY2_AGG_STREAMS")); v != "" {
@@ -2085,7 +1990,7 @@ var hy2Agg = newAggBudget()
 
 // tcpSndCapBytes is the survival-tier TCP send-buffer cap:
 // set SO_SNDBUF=256KiB on both proxy legs (front-door accept
-// and direct outbound) at <=160MB only. Measured (seat2):
+// and direct outbound) at <=128MB only. Measured (seat2):
 // stalled connections pin txq 2.5MB/conn under autotune
 // (32 conns ~80MB, fatal at 128MB) vs 0.47MB/conn capped;
 // single-stream ceiling set*8/RTT ~26Mbps at RTT100ms.
@@ -2094,7 +1999,7 @@ var hy2Agg = newAggBudget()
 // SO_RCVBUF is clamped by the negotiated window scale.
 // TCP_SND_CAP_KIB overrides (0 = disabled, keep autotune).
 func tcpSndCapBytes(limitMB int) int {
-	if limitMB > 160 {
+	if limitMB > survivalMaxMB {
 		return 0
 	}
 	if v := strings.TrimSpace(envGet("TCP_SND_CAP_KIB")); v != "" {
@@ -2481,84 +2386,41 @@ func autoSoftMB(limitMB int) int {
 		return limitMB - min(max(limitMB/8, 18), 32)
 	case limitMB == 128:
 		return 120
-	case limitMB <= survivalMaxMB:
-		return limitMB - min(max(limitMB/16, 8), 32)
 	default:
-		return limitMB - min(max(limitMB/16, 10), 32)
+		// Headroom cap/16 clamped [8,32]MB, floored at
+		// 122MB so soft stays monotonic across the gate
+		// (128 full-mode soft is 122, 129 must not dip).
+		return max(limitMB-min(max(limitMB/16, 8), 32), 122)
 	}
 }
 
 func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
+	if limitMB > survivalMaxMB {
+		// 1982 delimit: eco/balanced/full collapse to
+		// auto above 128MB -- soft limit only, GC paced
+		// by it (GCPercent -1). Mode parsing/selection
+		// stays for compatibility and the survival form.
+		return autoSoftMB(limitMB), -1
+	}
 	switch normalizePerfMode(mode) {
 	case "eco":
 		softMB, gcPercent = limitMB*3/4, 50
 	case "balanced":
 		softMB, gcPercent = limitMB-min(max(limitMB/6, 18), 48), 75
-		// Never above auto: clamping to auto soft keeps
-		// balanced the smaller-footprint mode via its
-		// lower GC target and preserves the mode ordering
-		// eco <= balanced <= auto <= full.
 		if autoSoft := autoSoftMB(limitMB); softMB > autoSoft {
 			softMB = autoSoft
 		}
-		if limitMB >= 2048 {
-			gcPercent = 200
-		} else if limitMB >= 1024 {
-			gcPercent = 100
-		}
 	case "full":
-		// Soft form unchanged from pre-1979 at every cap
-		// (128MB survival 6MB margin; headroom cap/32
-		// clamped [6,24]MB, 256-tier soft capped at the
-		// auto 240MB -- 16-24MB headroom at 256MB+ caps).
-		if limitMB <= 128 {
-			softMB = limitMB - 6
-		} else {
-			softMB = limitMB - min(max(limitMB/32, 6), 24)
-		}
-		if memTierMB(limitMB) == 256 && softMB > 240 {
-			softMB = 240
-		}
-		// GC: survival tier keeps its table values
-		// (<=128MB GC150, 129-160MB GC300); above the
-		// gate the table is deleted (1979 delimit) --
-		// GCPercent -1, runtime paces from soft alone.
-		switch {
-		case limitMB > survivalMaxMB:
-			gcPercent = -1
-		case limitMB <= 128:
-			gcPercent = 150
-		default:
-			gcPercent = 300
-		}
+		softMB, gcPercent = limitMB-6, 150
 	default: // auto
 		softMB = autoSoftMB(limitMB)
-		// GC: survival tier unchanged (<128MB GC50,
-		// 128MB GC100, 129-160MB GC300); above the gate
-		// GCPercent -1 (1979 delimit, table deleted).
-		// GCPercent is relative to the live heap (~35MB
-		// idle), not to the cap, so the static table and
-		// the soft limit fought: 512-tier GC200 steady
-		// RSS hit 91% of soft (over the 85% gate top),
-		// 2G-tier GC400 used only 49% of soft (under the
-		// 50% floor), and the 256 tier was soft+GC gated
-		// at ~37% of big-tier throughput. With -1 the
-		// soft limit is the single binding gate and the
-		// runtime scales GC frequency to the real cap.
-		switch {
-		case limitMB > survivalMaxMB:
-			gcPercent = -1
-		case limitMB < 128:
+		if limitMB < 128 {
 			gcPercent = 50
-		case limitMB == 128:
+		} else {
 			gcPercent = 100
-		default:
-			gcPercent = 300
 		}
 	}
 	if softMB < 16 {
-		// A nonsense tiny cap must not become a zero soft
-		// limit: the runtime GCs nearly continuously at 0.
 		softMB = 16
 	}
 	return softMB, gcPercent
@@ -2592,9 +2454,6 @@ func meminfoLimitMB(content string) int {
 		mb := int(kb >> 10)
 		if mb <= 0 {
 			return 0
-		}
-		if mb > 1024 {
-			return 1024
 		}
 		return mb
 	}
@@ -2658,14 +2517,12 @@ func memNoteWithHigh(note string, limitMB, highMB int, intermediate bool) string
 // cgroup delegation in the test sandbox); this is the
 // GOMEMLIMIT-simulated result.
 func memBudgetWithHigh(limitMB, highMB int, mode string, manual bool) (softMB, gcPercent int) {
-	if manual || limitMB < 256 || highMB <= 0 || highMB >= limitMB/2 {
-		return memBudgetForMode(limitMB, mode)
-	}
-	softMB, gcPercent = memBudgetForMode(limitMB/2, mode)
-	if gcPercent > 150 {
-		gcPercent = 150
-	}
-	return softMB, gcPercent
+	// 1982 delimit: the memory.high half-cap budget is
+	// deleted -- A/B showed it matched by-max throughput
+	// (+0.03%) for only 2.5% RSS peak saving, another
+	// judgement layer throttling big panels. The
+	// throttle warning (memNoteWithHigh) stays.
+	return memBudgetForMode(limitMB, mode)
 }
 
 // applyMemoryBudget sets the Go memory limit from the real
@@ -2710,9 +2567,7 @@ func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 		mode = "auto"
 	}
 	highMB := cgroupHighMB()
-	intermediate := source != "manual" && limit >= 256 &&
-		highMB > 0 && highMB < limit/2
-	note = memNoteWithHigh(note, limit, highMB, intermediate)
+	note = memNoteWithHigh(note, limit, highMB, false)
 	softMB, gcPercent := memBudgetWithHigh(limit, highMB, mode, source == "manual")
 	debug.SetMemoryLimit(int64(softMB) << 20)
 	debug.SetGCPercent(gcPercent)
@@ -8922,12 +8777,12 @@ func (e *engine) consolePage() string {
 <label>REALITY 借用域名 <code>SNI</code></label><input id="sni" placeholder="没填默认 www.iij.ad.jp">
 <label>客户端指纹 <code>fp</code></label><input id="fp" placeholder="没填默认 chrome">
 <label>DNS 服务器</label><input id="dns" placeholder="没填默认 1.1.1.1，填 system 用系统解析">
-<label>最大连接数 <small>直连（REALITY）与隧道长连接上限，保存后立即生效；没填不限（128MB 生存档自动 128、省电档自动限流）；HY2 不计入此数（128MB 档聚合流 96 条，大档不限、单连接 2049 流）</small></label><input id="max_conn" inputmode="numeric" placeholder="没填不限">
+<label>最大连接数 <small>直连（REALITY）与隧道长连接上限，保存后立即生效；没填不限（128MB 生存档自动 128）；HY2 不计入此数（128MB 档聚合流 96 条，129MB 以上全不限）</small></label><input id="max_conn" inputmode="numeric" placeholder="没填不限">
 <div class="row" style="margin-top:10px"><span>性能/内存档位</span><select id="perf_mode"><option value="">自动（按内存，默认）</option><option value="eco">省电（省内存）</option><option value="balanced">均衡</option><option value="full">全速（吃满性能）</option></select></div>
-<div class="hint">保存立即生效。按探测到的内存上限自动选档（128/256/512MB、1G/2G/4G+）比例缩放：自动软上限 120/240/480/992/2016/4064MB，全速 122/240/496/1000/2024/4072MB；161MB 以上自动/均衡/全速连接不限，省电软上限为上限的 3/4 且连接数按档减半，128MB 生存档连接自动 128（省电 64、全速 256）。几 GB 的服务器不会被压进小面板档；探测不对时在下面手填实际规格（如 4096）。</div>
+<div class="hint">保存立即生效。129MB 以上不设自动限制：连接、流数、缓冲全放开，性能档位（省电/均衡/全速）与自动等同，只留软上限防爆；128MB 生存档保留限流（连接自动 128、省电 64、全速 256，软上限 120MB）。探测不对时在下面手填实际规格（如 4096）。</div>
 <label>内存上限 MB <small>手动峰值上限，保存后立即生效</small></label><input id="mem_limit_mb" inputmode="numeric" placeholder="没填自动探测">
 <div class="hint" id="memInfo">内存信息加载中…</div>
-<div class="hint">探测不到或探测不对时手填实际规格（如 256、1024、4096），软上限与连接数按档位比例自动算；清空保存恢复自动探测。无 cgroup 时系统内存总量只按最高 1G 预算，几 GB 的机器手填可吃满。</div>
+<div class="hint">探测不到或探测不对时手填实际规格（如 256、1024、4096），软上限与连接数按档位比例自动算；清空保存恢复自动探测。无 cgroup 时按系统内存总量预算。</div>
 </div>
 </section><section class="page" id="page-log"><div class="card"><h2>日志</h2><div class="log" id="log"></div></div>
 </section></main></div>
