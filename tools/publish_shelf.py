@@ -99,6 +99,9 @@ def main():
     try:
         with open(os.path.join(src, "manifest.json")) as fh:
             entries = json.load(fh).get("files")
+        # Manifest files is a dict keyed by arch, not a list.
+        if isinstance(entries, dict):
+            entries = entries.values()
         by_name = {e.get("file"): e for e in entries}
         for name in FILES[:2]:
             entry = by_name[name]
