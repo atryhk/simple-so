@@ -55,7 +55,7 @@ func mustOK(err error) {
 			break
 		}
 		name := runtime.FuncForPC(pc).Name()
-		if strings.HasSuffix(name, ".mustOK") || strings.Contains(name, ".must[") || strings.Contains(name, ".must2[") {
+		if strings.HasSuffix(name, ".mustOK") || strings.Contains(name, ".must[") || strings.Contains(name, ".must2[") || strings.HasSuffix(name, ".mustJSON") {
 			continue
 		}
 		panic(fmt.Errorf("%s:%d: %w", filepath.Base(file), line, err))
@@ -3067,7 +3067,7 @@ func TestGuardCoverRoutes(t *testing.T) {
 		}
 	}
 	var status map[string]any
-	mustOK(json.Unmarshal([]byte(statusJSONFor(e)), &status))
+	mustJSON([]byte(statusJSONFor(e)), &status)
 	if status["running"] != true || status["health"] != "ok" ||
 		status["count"] != float64(0) {
 		t.Fatalf("guard status wrong: %v", status)
@@ -3100,11 +3100,28 @@ func TestConsoleCopyFallback(t *testing.T) {
 }
 
 func TestMustPanicNamesCallSite1981(t *testing.T) {
-	defer func() {
-		rec := recover()
-		if rec == nil || !strings.Contains(fmt.Sprint(rec), "main_test.go:") {
-			t.Fatalf("must panic = %v, want call-site file:line", rec)
-		}
+	// Direct mustOK and the mustJSON wrapper must both name
+	// the caller line, not the helper's (review fix: mustJSON
+	// was missing from the skip list and reported its own line).
+	_, _, line, _ := runtime.Caller(0)
+	func() {
+		defer func() {
+			want := fmt.Sprintf("main_test.go:%d:", line+8)
+			if rec := fmt.Sprint(recover()); !strings.Contains(rec, want) {
+				t.Fatalf("mustOK panic = %v, want %s", rec, want)
+			}
+		}()
+		mustOK(fmt.Errorf("boom"))
 	}()
-	mustOK(fmt.Errorf("boom"))
+	_, _, line, _ = runtime.Caller(0)
+	func() {
+		defer func() {
+			want := fmt.Sprintf("main_test.go:%d:", line+9)
+			if rec := fmt.Sprint(recover()); !strings.Contains(rec, want) {
+				t.Fatalf("mustJSON panic = %v, want %s", rec, want)
+			}
+		}()
+		var v map[string]any
+		mustJSON([]byte("x"), &v)
+	}()
 }
