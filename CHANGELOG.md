@@ -1,5 +1,23 @@
 # 更新日志
 
+## 2026121986（2026-12-24）
+
+全仓审计第三轮（main/home、features、launcher/tools/loader/workflows 三席逐段读+引用计数，含 1985 记账未修低项逐项核真假）：真问题修、假的不改、特设不动、退休版逻辑不碰（仅版本行同步）。逐项：改了什么 / 为什么 / 明账 / 未验。
+
+- **publish_shelf 货架自检修复**：改了什么——manifest files 是 dict，publish_shelf 却按 list 迭代，e.get 必抛错被吞成自检失败；改 entries.values()。为什么——1985 新增自检后只要配 EDGE_TOKEN，Sync shelf 必红、货架停旧包。明账——货架自动同步恢复。未验——真货架推送待宝合并后 CI。
+- **首装 probation 漏洞修复（正常版双启动器）**：改了什么——probation 触发键从「备份与当前不同」改「本轮下载了新包」；首装无异体备份也武装 trial、60 秒后才抬 floor；recover 补 backup==trial 分支记 bad；首装下载包加载失败记 bad 不再同包循环。为什么——首装自备备份同 sha 使 trial 永不武装，坏包崩溃循环且虚高 build 毒化 floor 砖死；反面陈旧 .prev 会误 trial 长期好包。明账——人工换包不再因残留 .prev 进 probation；退休版同病未改（等批准）。未验——真机首装坏包、切网计时；正常版启动器逻辑改了，要拿到需覆盖 app.py/app.js。
+- **cronJobs 损坏保原文**：改了什么——cronJobsOK 区分空与损坏（解码失败/空 id/重复 id）；控制台 GET 明示损坏、变更类 op 拒绝写回；任务 id 进 onclick 前 esc 转义。为什么——损坏被吞错成空/残缺表，下一次 add/toggle 把残缺固化、任务悄悄丢/关。未验——无，回归覆盖损坏与重复 id。
+- **serveJoin 精确键集**：改了什么——照 serveScore 形只认单键小写 room，拒未知字段/大小写变体/尾随垃圾。为什么——宽容 JSON 与 1981 分数接口口径不一致。明账——页面只发 {room}，无兼容问题。未验——无。
+- **diag 超限保留尾部**：改了什么——>512KiB 时 tail-keep 64KiB，不再整表清零。为什么——最需要崩溃历史时全丢，与 cleanup 口径不一致。未验——无。
+- **资产缓存 key 带 body 全哈希**：改了什么——serveAsset 与 assetTagFace memo key 从 face|类型/长度+前64字节改全哈希。为什么——同类型第二资产会串内容、同长同头 body 撞 ETag（当前两资产不触发，潜伏）。未验——无。
+- **filteredLibDir 建链全失败回退**：改了什么——应建>0 且已建=0 时删空目录返回空，梯级回退完整 libs。为什么——空 filtered 目录必失败还挡回退。明账——应建=0 空目录合法保留。未验——真机浏览器。
+- **swapDirAtomic 断链 dest**：改了什么——存在性判断 Stat 改 Lstat。为什么——dest 是断链 symlink 时 Rename 永久失败只能手动删。未验——无。
+- **TG 分片不切实体、续发 key 含收件人**：改了什么——<pre> 分支补 &...; 边界避让；续发 key 并入 token/chat 哈希。为什么——实体切半致 HTML 解析永久失败；换收件人续发会跳过已发分片收残缺。未验——无，回归覆盖实体切分。
+- **loader jpeg_stop 不触发 init、删 g_handle 死字段**：改了什么——stop 只在已 init 时转发，未启动调 stop 不再解压/dlopen/disarm 换盘。为什么——清理调用把真包换 placeholder。明账——启动器从不调 stop，外部调用者受益。未验——真机 loader。
+- **死字段清理**：browserMgr.logTail 只写不读删字段（局部变量照常）。行为零变化。
+- **审计未报/假问题**：生产函数无整函数死代码；downloadBrowser 顶层 "." 换整 cache 不可能（found 是文件 rel 不为 "."，同族顶层文件/保留名记账）；资产缓存当前不撞 key；masquerade、守护关假活、墓碑、404 pad、控制台 404 登录特设不改。记账未修：deb closure 第一备选/Pre-Depends/Provides 第二 provider、installPkgs 首错继续下载、downloadBrowser 顶层文件与保留名、browserMgr.starting 只写不读与 stop/wipe 竞态、country 旧代际堵新代际、浏览器 script ID/shot 旧帧、fetchDeb 大包截断重试、login 桶满、JS 日志/UA 漂移、disarm 相对路径、build.sh arm64 ISA 地板、CI 缓存毒化/head gate/launcher-sync timeout、plain404 重复渲染、egress persist churn、wsPing deadline 竞态等低项，下一轮继续。
+- **未验总账**：本地无 Go 工具链，靠 CI 带 tag vet/test 双绿；真机五节点、128MB/arm64、首装 probation、浏览器、loader 待真机。正常版启动器逻辑改了（probation），覆盖 app.py/app.js 拿修复；退休版仅版本行。
+
 ## 2026121985（2026-12-24）
 
 全仓审计第二轮（main/home、features、launcher/tools/loader/workflows 三席逐段读+引用计数）：真问题修、假的不改、特设不动、退休版逻辑不碰（仅版本行同步，CI 版本门要求）。逐项：改了什么 / 为什么 / 明账 / 未验。

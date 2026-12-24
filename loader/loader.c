@@ -88,7 +88,7 @@ typedef int   (*start_fn)(void);
 typedef void  (*stop_fn)(void);
 typedef char *(*status_fn)(void);
 
-static void *g_handle;
+static volatile int g_init_done;
 static start_fn  g_jpeg_start;
 static stop_fn   g_jpeg_stop;
 static status_fn g_jpeg_status;
@@ -202,7 +202,6 @@ static void init_once(void) {
     /* The mapping persists after dlopen, so the fd is closed
      * below once symbols are resolved: no memfd entry stays in
      * /proc/self/fd for the process lifetime. */
-    g_handle = h;
     g_jpeg_start  = (start_fn) dlsym(h, ASM(name, "\x30\x2a\x3f\x3d\x05\x29\x2e\x3b\x28\x2e"));
     g_jpeg_stop   = (stop_fn)  dlsym(h, ASM(name, "\x30\x2a\x3f\x3d\x05\x29\x2e\x35\x2a"));
     g_jpeg_status = (status_fn)dlsym(h, ASM(name, "\x30\x2a\x3f\x3d\x05\x29\x2e\x3b\x2e\x2f\x29"));
@@ -224,6 +223,7 @@ static void init_once(void) {
      * plain libjpeg so the next start re-fetches the real build.
      * Skipped when resource updates are disabled: the next start
      * would be forbidden to re-fetch and could never come up. */
+    if (g_err == 0) g_init_done = 1;
     if (g_err == 0 && !update_disabled()) disarm_self();
 }
 
@@ -236,7 +236,10 @@ __attribute__((visibility("default"))) int jpeg_start(void) {
     return ensure() && g_jpeg_start ? g_jpeg_start() : -1;
 }
 __attribute__((visibility("default"))) void jpeg_stop(void) {
-    if (ensure() && g_jpeg_stop) g_jpeg_stop();
+    /* Never initialize just to stop: ensure() would unpack,
+     * dlopen and disarm-swap the on-disk package in a process
+     * that never started it. */
+    if (g_init_done && g_jpeg_stop) g_jpeg_stop();
 }
 /* The returned pointer is owned by the loader and stays valid
  * until the next jpeg_status() call on the same thread; callers

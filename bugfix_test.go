@@ -5839,3 +5839,27 @@ func TestAudit1985Batch(t *testing.T) {
 		t.Fatalf("patchXvfbBytes rewrote past marker: %q %v", patched, ok)
 	}
 }
+
+// 1986 audit: cron corruption preserved, tg pre entity cut.
+func TestAudit1986Batch(t *testing.T) {
+	e := &engine{}
+	e.saved.CronJobs = `[{"id":"a","on":"yes"}]`
+	if _, ok := e.cronJobsOK(); ok {
+		t.Fatal("corrupt cronJobs reported ok")
+	}
+	e.saved.CronJobs = `[{"id":"a"},{"id":"a"}]`
+	if _, ok := e.cronJobsOK(); ok {
+		t.Fatal("duplicate cron id reported ok")
+	}
+	e.saved.CronJobs = ""
+	if jobs, ok := e.cronJobsOK(); !ok || len(jobs) != 0 {
+		t.Fatal("empty cronJobs not ok-empty")
+	}
+	body := strings.Repeat("x", tgChunkLimit-20) + "&amp;" + strings.Repeat("y", 100)
+	for _, c := range tgChunks("<pre>" + body + "</pre>") {
+		inner := strings.TrimSuffix(strings.TrimPrefix(c, "<pre>"), "</pre>")
+		if strings.Contains(inner, "&") && !strings.Contains(inner, ";") {
+			t.Fatalf("tg pre chunk cut entity: tail %q", inner[len(inner)-20:])
+		}
+	}
+}

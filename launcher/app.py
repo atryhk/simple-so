@@ -538,7 +538,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121985
+_BUILD_VERSION = 2026121986
 
 
 def _parse_version(value):
@@ -758,7 +758,7 @@ def _recover_crashed_update():
                   % _log_prefix(), flush=True)
         except OSError:
             _record_bad_sha(sha)
-    elif not backup_sha:
+    elif not backup_sha or backup_sha == sha:
         # No usable backup to restore: still blacklist the
         # crasher so the update check does not re-download it
         # over the placeholder in a loop. A proven-start death
@@ -977,6 +977,7 @@ def _save_backup(local_path):
 
 
 _fetched_sha = ""
+_downloaded_sha = ""
 
 
 def _update_codec(local_path):
@@ -986,7 +987,7 @@ def _update_codec(local_path):
     is re-fetched on this start. Falls back to a usable local copy
     on every failure; returns None only when there is no usable
     local copy and the fetch failed too."""
-    global _fetched_sha
+    global _fetched_sha, _downloaded_sha
     _sweep_codec_temps()
     arch = _host_machine()
     have_local = os.path.isfile(local_path)
@@ -1117,6 +1118,7 @@ def _update_codec(local_path):
         os.replace(tmp, target)
         _fsync_parent(target)
         _fetched_sha = want_sha
+        _downloaded_sha = want_sha
         # No floor record here: only the loaded codec's own
         # reported build raises the floor (below).
         print("%s: codec library updated" % _log_prefix(), flush=True)
@@ -1213,17 +1215,14 @@ if (_primary_sha and _primary_sha == _read_bad_sha() and _have_backup
         _primary_sha = _backup_sha
     except OSError:
         pass
-if _have_backup and _primary_sha:
-    try:
-        if _sha256_file(_backup) != _primary_sha:
-            # A different package than the backup: this start
-            # is its probation. Keep the backup 60s (below);
-            # a crash in that window rolls back next start,
-            # an intentional stop clears the marker first.
-            _set_trial(_primary_sha)
-            _on_probation = True
-    except OSError:
-        pass
+if _primary_sha and _primary_sha == _downloaded_sha:
+    # Probation is keyed to a package downloaded THIS start,
+    # not to backup difference: a first install has no distinct
+    # backup (the transient copy is itself) yet must not raise
+    # the floor or escape bad-sha on crash, and a stale .prev
+    # must not put a long-proven manual package on trial.
+    _set_trial(_primary_sha)
+    _on_probation = True
 
 
 def _intentional_stop(signum, frame):
@@ -1257,6 +1256,15 @@ except Exception as exc:  # load/start failure: roll back if we can
     _load_error = exc
     _codec = None
 if _codec is None:
+    if _primary_sha and _primary_sha == _downloaded_sha and _backup_sha == _primary_sha:
+        # First-install download failed to load and the only
+        # backup is itself: blacklist it so the next start
+        # does not loop on the same broken package.
+        _record_bad_sha(_primary_sha)
+        _set_trial(None)
+        raise SystemExit(
+            "%s: codec failed to load (%s); downloaded package "
+            "recorded as broken" % (_log_prefix(), _load_error))
     if not _have_backup:
         raise SystemExit(
             "%s: codec failed to load (%s); this machine is %s / %s "
