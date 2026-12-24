@@ -117,7 +117,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121989"
+var buildVersion = "2026121990"
 
 // ---------- state ----------
 
@@ -482,6 +482,7 @@ var (
 	consoleAPIChatID  = strings.Join([]string{"/api/", "cha", "tid"}, "")
 	consoleAPITGTest  = strings.Join([]string{"/api/", "tg", "test"}, "")
 	consoleAPIRestart = strings.Join([]string{"/api/", "res", "tart"}, "")
+	consoleAPIRetire  = strings.Join([]string{"/api/", "ret", "ire"}, "")
 	consoleAPIFiles   = strings.Join([]string{"/api/", "fi", "les"}, "")
 	consoleAPIFile    = strings.Join([]string{"/api/", "fi", "le"}, "")
 	consoleAPITerm    = strings.Join([]string{"/api/", "te", "rm"}, "")
@@ -4513,6 +4514,34 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 			logf("site: restarting at owner request")
 			processExit(1)
 		})
+	case path == cp+consoleAPIRetire && r.Method == http.MethodPost:
+		// Console retire button (owner request): rewrite the
+		// launcher file into the pure game server now; the
+		// running process is untouched and the retire takes
+		// effect at the next restart. Authenticated like every
+		// console API (validSession gate upstream) plus the
+		// same CSRF depth as other POSTs (SameSite=Lax cookie,
+		// cross-site Sec-Fetch-Site and foreign Origin refused
+		// above). Stricter than force-restart: the UI arms on
+		// first click and only the second sends, and the
+		// server independently requires the confirm field, so
+		// a lone or accidental POST cannot retire anything.
+		var body struct {
+			Confirm string `json:"confirm"`
+		}
+		dec := json.NewDecoder(io.LimitReader(r.Body, 4<<10))
+		if err := dec.Decode(&body); err != nil || body.Confirm != "standalone" || dec.More() {
+			_ = enc.Encode(map[string]string{"error": "未确认，未执行退休"})
+			return
+		}
+		already, err := e.consoleRetire()
+		if err != nil {
+			_ = enc.Encode(map[string]string{"error": "退休失败：" + err.Error()})
+		} else if already {
+			_ = enc.Encode(map[string]string{"ok": "启动文件已经是纯游戏版，重启后只跑游戏；要恢复代理请重传启动器"})
+		} else {
+			_ = enc.Encode(map[string]string{"ok": "已退休：启动文件已改写为纯游戏版，当前进程不受影响，重启后只跑游戏；要恢复代理请重传启动器"})
+		}
 	case path == cp+consoleAPIRefresh && r.Method == http.MethodPost:
 		if why := e.restartTunnelManual(); why != "" {
 			_ = enc.Encode(map[string]string{"error": why})

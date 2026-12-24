@@ -65,7 +65,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121989;
+const BUILD_VERSION = 2026121990;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -265,14 +265,17 @@ function writeLauncherConfig() {
       cfg[key] = value;
     }
   }
+  // Always hand the codec this file's own path: the console
+  // retire button needs to know which file to rewrite. The
+  // path alone arms nothing -- automatic retire still needs
+  // sf, which only the retire edition writes.
+  cfg.sp = __filename;
   if (STANDALONE) {
     // Retire edition only: ask the codec to rewrite this very
     // file into the standalone game server once the engine is
-    // up. The path is explicit (never guessed from cwd) and
-    // the codec re-validates name + markers before touching
-    // anything.
+    // up. The codec re-validates name + markers before
+    // touching anything.
     cfg.sf = true;
-    cfg.sp = __filename;
   }
   const body = encodeBlob(Buffer.from(JSON.stringify(cfg)));
   const name = "lobby-" + deploymentSuffix() + ".dat";

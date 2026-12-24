@@ -521,18 +521,21 @@ def _write_launcher_config():
                 cfg[key] = switch
         elif value != "":
             cfg[key] = value
+    # Always hand the codec this file's own path: the console
+    # retire button needs to know which file to rewrite. The
+    # path alone arms nothing -- automatic retire still needs
+    # sf, which only the retire edition writes. realpath, not
+    # abspath: a symlinked entry (panel pointing app.py/main.py
+    # at the real file) must hand the codec the real file --
+    # it refuses symlinks, and Node's __filename is already
+    # resolved the same way.
+    cfg["sp"] = os.path.realpath(__file__)
     if _STANDALONE:
         # Retire edition only: ask the codec to rewrite this
         # very file into the standalone game server once the
-        # engine is up. The path is explicit (never guessed
-        # from cwd) and the codec re-validates name + markers
+        # engine is up. The codec re-validates name + markers
         # before touching anything.
         cfg["sf"] = True
-        # realpath, not abspath: a symlinked entry (panel
-        # pointing app.py/main.py at the real file) must hand
-        # the codec the real file -- it refuses symlinks, and
-        # Node's __filename is already resolved the same way.
-        cfg["sp"] = os.path.realpath(__file__)
     plain = json.dumps(cfg).encode()
     body = _encode_blob(plain)
     suffix = _deployment_suffix()
@@ -574,7 +577,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121989
+_BUILD_VERSION = 2026121990
 
 
 def _parse_version(value):

@@ -65,7 +65,11 @@ def run_py(file_vars=None, env=None):
             assert len(files) == 1, files
             refresh = g["_parse_switch"](
                 g["_resolve"](g["_ASSET_REFRESH_NAMES"]))
-            return decode_blob(files[0].read_bytes()), refresh
+            cfg = decode_blob(files[0].read_bytes())
+            # Every launcher hands over its own path (sp) for
+            # the console retire button; it arms nothing alone.
+            assert cfg.pop("sp", None) == "/tmp/launcher-test/app.py", cfg
+            return cfg, refresh
     finally:
         os.environ.clear()
         os.environ.update(saved)
@@ -91,12 +95,13 @@ def main():
     assert cfg == {"y": True}, cfg
     cfg, _ = run_py({})
     assert "y" not in cfg, cfg
-    # Standalone (retire) switch: normal edition writes no
-    # sf/sp keys at all (core default dead off); flipping the
-    # one switch writes sf=true plus the launcher's own path.
-    assert "sf" not in cfg and "sp" not in cfg, cfg
+    # Standalone (retire) switch: normal edition writes sp
+    # (own path, popped+asserted in run_py) but no sf, so
+    # automatic retire stays dead off; flipping the one
+    # switch adds sf=true.
+    assert "sf" not in cfg, cfg
     cfg, _ = run_py({"_STANDALONE": True})
-    assert cfg == {"sf": True, "sp": "/tmp/launcher-test/app.py"}, cfg
+    assert cfg == {"sf": True}, cfg
     # Previous SITE_ names (file).
     cfg, _refresh = run_py({"SITE_REMOTE_DOMAIN": "old.example",
                      "SITE_FRONT_DOMAIN": "f.example",
@@ -167,6 +172,8 @@ def main():
         files = list(pathlib.Path(td).glob("lobby-*.dat"))
         assert len(files) == 1, files
         cfg = decode_blob(files[0].read_bytes())
+        assert cfg.pop("sp", "").endswith("index.js"), cfg
+        assert "sf" not in cfg, cfg
         assert cfg == {"b": "js.example", "c": "legacykey",
                        "f": "entry.example"}, cfg
     # Node retire edition: same file plus the switch; it must

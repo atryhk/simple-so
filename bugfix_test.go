@@ -6299,3 +6299,163 @@ func TestStandaloneRetireCRLFAndMainPy(t *testing.T) {
 		t.Fatal("over-cap payload blob decoded, want refusal")
 	}
 }
+
+// 1990: console retire button. The normal launcher now always
+// hands over sp (its own path) but never sf, so automatic
+// retire stays dead off; the authenticated, double-confirmed
+// console button is the one new trigger and accepts the
+// normal edition's switch-off marker through the same gate.
+func retireFakeNormalLauncher(t *testing.T, dir, name string) string {
+	t.Helper()
+	var body string
+	switch name {
+	case "app.py", "main.py":
+		body = "_STANDALONE = False\n_BUILD_VERSION = 2026121990\n" +
+			"# jpeg_start\n"
+	case "index.js":
+		body = "const STANDALONE = false;\n" +
+			"const BUILD_VERSION = 2026121990;\n// jpeg_start\n"
+	default:
+		t.Fatalf("bad fake name %s", name)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestConsoleRetireButton(t *testing.T) {
+	dir := t.TempDir()
+	path := retireFakeNormalLauncher(t, dir, "app.py")
+	orig, _ := os.ReadFile(path)
+	e := testEngine()
+	e.launcher.StandalonePath = path
+	h := e.handler()
+	auth := func(r *http.Request) {
+		r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: newSession()})
+	}
+	post := func(body string, mods ...func(*http.Request)) *httptest.ResponseRecorder {
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		return serveReq(h, "POST", consoleBase+"/api/retire", rd, mods...)
+	}
+	// Unauthenticated: ordinary 404, file untouched.
+	if rec := post(`{"confirm":"standalone"}`); rec.Code != 404 {
+		t.Fatalf("unauth retire -> %d, want 404", rec.Code)
+	}
+	// Authenticated but missing/wrong confirm: refused.
+	for _, body := range []string{"", `{}`, `{"confirm":"yes"}`,
+		`{"confirm":true}`, `{"confirm":"standalone"}garbage`, `not json`} {
+		rec := post(body, auth)
+		if !strings.Contains(rec.Body.String(), "未确认") {
+			t.Fatalf("confirm %q body: %s", body, rec.Body)
+		}
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != string(orig) {
+		t.Fatal("refused console retire modified the launcher")
+	}
+	// Cross-site POST refused by the shared CSRF depth.
+	rec := post(`{"confirm":"standalone"}`, auth, func(r *http.Request) {
+		r.Header.Set("Sec-Fetch-Site", "cross-site")
+	})
+	if !strings.Contains(rec.Body.String(), "来源不对") {
+		t.Fatalf("cross-site retire body: %s", rec.Body)
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != string(orig) {
+		t.Fatal("cross-site console retire modified the launcher")
+	}
+	// Confirmed: rewrites to payload, process keeps running
+	// (handler still answers), message says restart-effective.
+	rec = post(`{"confirm":"standalone"}`, auth)
+	if !strings.Contains(rec.Body.String(), "已退休") ||
+		!strings.Contains(rec.Body.String(), "重启后只跑游戏") {
+		t.Fatalf("confirmed retire body: %s", rec.Body)
+	}
+	want, _ := os.ReadFile(filepath.Join("tools", "retire_payload.py"))
+	if raw, _ := os.ReadFile(path); string(raw) != string(want) {
+		t.Fatal("console retire did not land the payload")
+	}
+	// Idempotent re-click: already-face, not an error, no rewrite.
+	rec = post(`{"confirm":"standalone"}`, auth)
+	if !strings.Contains(rec.Body.String(), "已经是纯游戏版") {
+		t.Fatalf("re-click retire body: %s", rec.Body)
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != string(want) {
+		t.Fatal("idempotent re-click changed the payload file")
+	}
+	if page := e.consolePage(); !strings.Contains(page, "退休（变纯游戏）") ||
+		!strings.Contains(page, "再点一次确认退休（不可撤销）") ||
+		!strings.Contains(page, "须重传启动器才能恢复") {
+		t.Fatal("console page missing retire double-confirm button")
+	}
+}
+
+func TestConsoleRetireBothLanguagesAndRefusals(t *testing.T) {
+	for _, name := range []string{"app.py", "index.js"} {
+		dir := t.TempDir()
+		path := retireFakeNormalLauncher(t, dir, name)
+		e := &engine{quit: make(chan struct{}),
+			launcher: settings{StandalonePath: path}}
+		// sp alone never arms the automatic retire.
+		e.scheduleStandaloneRetire()
+		if e.retireScheduled.Load() {
+			t.Fatalf("%s: sp alone scheduled automatic retire", name)
+		}
+		already, err := e.consoleRetire()
+		if err != nil || already {
+			t.Fatalf("%s: consoleRetire already=%v err=%v", name, already, err)
+		}
+		want, _ := os.ReadFile(filepath.Join("tools",
+			map[string]string{"app.py": "retire_payload.py",
+				"index.js": "retire_payload.js"}[name]))
+		if raw, _ := os.ReadFile(path); string(raw) != string(want) {
+			t.Fatalf("%s: console retire file != payload", name)
+		}
+		smokeStandalonePayload(t, dir, name)
+		if already, err := e.consoleRetire(); err != nil || !already {
+			t.Fatalf("%s: re-click already=%v err=%v", name, already, err)
+		}
+	}
+	// Refusals leave the file byte-identical.
+	dir := t.TempDir()
+	good := retireFakeNormalLauncher(t, dir, "app.py")
+	orig, _ := os.ReadFile(good)
+	wrong := filepath.Join(dir, "evil.py")
+	_ = os.WriteFile(wrong, orig, 0o644)
+	bare := filepath.Join(dir, "bare", "app.py")
+	_ = os.MkdirAll(filepath.Dir(bare), 0o755)
+	_ = os.WriteFile(bare, []byte(
+		"_STANDALONE = False\n_BUILD_VERSION = 2026121990\n"), 0o644)
+	link := filepath.Join(dir, "link", "app.py")
+	_ = os.MkdirAll(filepath.Dir(link), 0o755)
+	cases := map[string]string{
+		"relative": "app.py", "wrong basename": wrong,
+		"no marker": bare, "missing": filepath.Join(dir, "no", "app.py"),
+	}
+	if err := os.Symlink(good, link); err == nil {
+		cases["symlink"] = link
+	}
+	for name, p := range cases {
+		e := &engine{launcher: settings{StandalonePath: p}}
+		if _, err := e.consoleRetire(); err == nil {
+			t.Fatalf("%s: console retire accepted, want refusal", name)
+		}
+	}
+	// No sp (old launcher): honest error, nothing touched.
+	e := &engine{}
+	if _, err := e.consoleRetire(); err == nil ||
+		!strings.Contains(err.Error(), "旧版启动器") {
+		t.Fatalf("no-sp consoleRetire err=%v", err)
+	}
+	// Saved layer path is never consulted.
+	e = &engine{saved: settings{StandalonePath: good}}
+	if _, err := e.consoleRetire(); err == nil {
+		t.Fatal("saved-layer sp armed console retire")
+	}
+	if raw, _ := os.ReadFile(good); string(raw) != string(orig) {
+		t.Fatal("refused console retire modified the launcher")
+	}
+}

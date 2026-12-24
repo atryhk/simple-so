@@ -143,14 +143,17 @@ type settings struct {
 	// BrowserURL: last page, restored on next start so
 	// leaving the console / restarting keeps the place.
 	BrowserURL string `json:"bw3,omitempty"`
-	// Standalone/StandalonePath are launcher-layer only: the
-	// retire edition of the launcher sets them (via the same
-	// encoded lobby file every other launcher setting rides)
-	// to ask the core, once the engine is truly up, to rewrite
-	// the launcher file itself into the pure game server. The
-	// normal edition never writes them, the saved layer is
-	// never consulted for them, and there is no env spelling:
-	// default is dead off. See scheduleStandaloneRetire.
+	// Standalone/StandalonePath are launcher-layer only (via
+	// the same encoded lobby file every other launcher setting
+	// rides). Every launcher writes StandalonePath (its own
+	// absolute path) so the console retire button knows which
+	// file to rewrite; the path alone arms nothing. Only the
+	// retire edition also writes Standalone=true, asking the
+	// core to rewrite the launcher once the engine is truly
+	// up. The saved layer is never consulted for either and
+	// there is no env spelling: automatic retire is dead off
+	// without the retire edition. See scheduleStandaloneRetire
+	// and consoleRetire.
 	Standalone     *bool  `json:"sf,omitempty"`
 	StandalonePath string `json:"sp,omitempty"`
 }
@@ -8814,6 +8817,8 @@ func (e *engine) consolePage() string {
 <div class="hint">手动刷新只对临时隧道有效：会先断开再重新注册，域名可能换新，节点要重新复制。固定隧道断线会自动重连，手动刷新无效。没事别点。</div>
 <div class="row"><span>强制重启服务器</span><button id="restartBtn" style="padding:7px 14px" onclick="forceRestart(this)">强制重启</button></div>
 <div class="hint">整个进程退出由面板重新拉起，会顺带拉最新版；点一次变确认、5 秒内再点一次才执行。</div>
+<div class="row"><span>退休（变纯游戏）</span><button id="retireBtn" style="padding:7px 14px" onclick="retireStandalone(this)">退休</button></div>
+<div class="hint">把启动文件改写为纯游戏版：当前进程不受影响，但重启后代理不再启动、只跑游戏，须重传启动器才能恢复。点一次变确认、5 秒内再点一次才执行，不可撤销。</div>
 <div class="row"><span>TG 通知</span><select id="tg_enable"><option value="">默认开</option><option value="1">开</option><option value="0">关</option></select></div>
 <label>TG 机器人 <code>BOT_TOKEN</code></label><input id="bot_token" type="password" placeholder="没填用默认机器人">
 <label>TG 接收 <code>CHAT_ID</code></label><input id="chat_id" placeholder="没填用默认">
@@ -8893,6 +8898,7 @@ const j=await r.json();if(!r.ok||j.error){msg(j.error||'保存失败')}else{btn.
 catch(e){msg('保存请求失败，结果不确定，刷新状态确认')}btn.disabled=false;if(btn.textContent==='保存中…')btn.textContent='保存并生效';}
 async function pollApply(seq){for(let i=0;i<40;i++){await new Promise(r=>setTimeout(r,1500));try{const r=await fetch(location.pathname+'/api/'+'st'+'ate',{signal:tSignal(10000)});if(!r.ok)continue;const s=await r.json();if(s.apply_seq!==seq)continue;if(s.apply_status==='ok'){msg('已保存并生效 ✓');return}if(s.apply_status==='failed'){msg(s.apply_msg||'生效失败，已回滚');return}}catch(e){}}msg('已保存，生效结果请刷新状态确认')}
 let restartArm=0;function forceRestart(b){const now=Date.now();if(now-restartArm>5000){restartArm=now;b.textContent='再点一次确认重启';setTimeout(()=>{if(Date.now()-restartArm>=5000)b.textContent='强制重启'},5100);return}restartArm=0;b.disabled=true;b.textContent='重启中…';act('restart')}
+let retireArm=0;async function retireStandalone(b){const now=Date.now();if(now-retireArm>5000){retireArm=now;b.textContent='再点一次确认退休（不可撤销）';setTimeout(()=>{if(Date.now()-retireArm>=5000)b.textContent='退休'},5100);return}retireArm=0;b.disabled=true;b.textContent='退休中…';msg('处理中…');try{const r=await fetch(location.pathname+'/api/'+'ret'+'ire',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:'standalone'}),signal:tSignal(15000)});const j=await r.json();msg(j.error||j.ok||'完成');b.textContent=j.error?'退休':'已退休'}catch(e){msg('请求失败，结果不确定，刷新状态确认');b.textContent='退休'}b.disabled=false}
 async function act(a){msg('处理中…');try{const r=await fetch(location.pathname+'/api/'+a,{method:'POST',signal:tSignal(15000)});const j=await r.json();
 if(j.chat_id){document.getElementById('chat_id').value=j.chat_id;msg('Chat ID 已填入，记得保存')}else{msg(j.error||j.ok||'完成');if(a==='refresh')setTimeout(load,4000)}}
 catch(e){msg('请求失败')}}
@@ -10320,10 +10326,14 @@ var tgDefTokenEnc = []byte{
 //
 // Safety shape, in order:
 //   - default dead off: only the launcher layer's sf=true
-//     arms it. The saved layer and the environment are never
-//     consulted, so a console save or a panel variable cannot
-//     retire a normal deployment, and the normal launcher
-//     never writes the keys at all.
+//     arms the automatic retire. Every launcher writes sp
+//     (its own path) for the console retire button, but the
+//     path alone arms nothing. The saved layer and the
+//     environment are never consulted, so a console save or
+//     a panel variable cannot retire a normal deployment;
+//     the console button is the one other trigger and it
+//     needs an authenticated session plus a server-checked
+//     confirm field (see consoleRetire).
 //   - the target path comes from the launcher itself, never
 //     from cwd guessing, and must still pass validate:
 //     absolute, basename app.py/main.py/index.js, a regular file
@@ -10467,15 +10477,24 @@ var (
 	// count as the switch being on.
 	retirePySwitchRe = regexp.MustCompile(`(?m)^_STANDALONE = True[ \t]*\r?$`)
 	retireJsSwitchRe = regexp.MustCompile(`(?m)^const STANDALONE = true;[ \t]*\r?$`)
+	// Off markers: the normal edition's switch line. Only the
+	// console button path accepts it (the owner confirmed in
+	// an authenticated session); the automatic path still
+	// requires the on marker above.
+	retirePySwitchOffRe = regexp.MustCompile(`(?m)^_STANDALONE = False[ \t]*\r?$`)
+	retireJsSwitchOffRe = regexp.MustCompile(`(?m)^const STANDALONE = false;[ \t]*\r?$`)
 )
 
 // validateRetireTarget is the refusal gate: it returns the
 // cleaned absolute path only when the file at path is
-// provably this launcher in its standalone form. legacy
-// relaxes the switch marker for the old-name Node twin,
-// whose pre-1988 retire form carried the payload inline
-// instead of a switch.
-func validateRetireTarget(path string, legacy bool) (string, error) {
+// provably this launcher. legacy relaxes the switch marker
+// for the old-name Node twin, whose pre-1988 retire form
+// carried the payload inline instead of a switch.
+// consoleOK additionally accepts the normal edition's
+// switch-off line: the console button is an authenticated,
+// double-confirmed owner action, so it may retire a normal
+// deployment; the automatic path never sets it.
+func validateRetireTarget(path string, legacy, consoleOK bool) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", fmt.Errorf("standalone: path not absolute")
 	}
@@ -10512,14 +10531,16 @@ func validateRetireTarget(path string, legacy bool) (string, error) {
 		if !retirePyVersionRe.MatchString(text) {
 			return "", fmt.Errorf("standalone: version marker missing")
 		}
-		if !retirePySwitchRe.MatchString(text) {
+		if !retirePySwitchRe.MatchString(text) &&
+			!(consoleOK && retirePySwitchOffRe.MatchString(text)) {
 			return "", fmt.Errorf("standalone: switch marker missing")
 		}
 	} else {
 		if !retireJsVersionRe.MatchString(text) {
 			return "", fmt.Errorf("standalone: version marker missing")
 		}
-		if !legacy && !retireJsSwitchRe.MatchString(text) {
+		if !legacy && !retireJsSwitchRe.MatchString(text) &&
+			!(consoleOK && retireJsSwitchOffRe.MatchString(text)) {
 			return "", fmt.Errorf("standalone: switch marker missing")
 		}
 	}
@@ -10579,12 +10600,47 @@ func rewriteLauncherAtomic(path string, data []byte) error {
 	return nil
 }
 
-// retireLauncherFile performs one rewrite attempt for the
-// launcher at path (plus the legacy Node twin when present
-// and provably ours). Validation runs before any write, so
-// a refused target is byte-identical afterwards.
+// retireMu serializes rewrite attempts: the automatic
+// retire, its retries and the console button must never
+// interleave temp files or renames on the same launcher.
+var retireMu sync.Mutex
+
+// retireLauncherFile performs one automatic rewrite attempt
+// for the launcher at path. See retireLauncherFileMode.
 func retireLauncherFile(path string) error {
-	clean, err := validateRetireTarget(path, false)
+	_, err := retireLauncherFileMode(path, false)
+	return err
+}
+
+// consoleRetire is the console button path: the owner, in an
+// authenticated session and after the double-confirm, asks
+// to retire this deployment now. The target is still only
+// the path the launcher itself handed over (sp, launcher
+// layer); saved/env values are never consulted. The rewrite
+// is immediate, the running process is untouched, and the
+// retire takes effect at the next restart. already reports
+// the launcher file was already the payload (idempotent
+// re-click), which is a success face, not an error.
+func (e *engine) consoleRetire() (already bool, err error) {
+	path := strings.TrimSpace(e.launcher.StandalonePath)
+	if path == "" {
+		return false, fmt.Errorf("启动器未传自身路径（旧版启动器），请先覆盖新版启动器再退休")
+	}
+	return retireLauncherFileMode(path, true)
+}
+
+// retireLauncherFileMode performs one rewrite attempt for
+// the launcher at path (plus the legacy Node twin when
+// present and provably ours). Validation runs before any
+// write, so a refused target is byte-identical afterwards.
+// consoleOK widens the switch marker to the normal edition
+// (console button only); already reports the main file was
+// already byte-identical to the payload.
+func retireLauncherFileMode(path string, consoleOK bool) (bool, error) {
+	retireMu.Lock()
+	defer retireMu.Unlock()
+	already := false
+	clean, err := validateRetireTarget(path, false, consoleOK)
 	if err != nil {
 		// Retry after a partial success: the main file may
 		// already be the payload (only the legacy twin or
@@ -10592,37 +10648,38 @@ func retireLauncherFile(path string) error {
 		// equality is the only markerless state accepted,
 		// and only to finish the twin/sweep below.
 		if !filepath.IsAbs(path) {
-			return err
+			return false, err
 		}
 		candidate := filepath.Clean(path)
 		payload, perr := retirePayload(filepath.Base(candidate))
 		if perr != nil {
-			return err
+			return false, err
 		}
 		raw, rerr := os.ReadFile(candidate)
 		if rerr != nil || !bytes.Equal(raw, payload) {
-			return err
+			return false, err
 		}
 		clean = candidate
+		already = true
 	} else {
 		payload, err := retirePayload(filepath.Base(clean))
 		if err != nil {
-			return err
+			return false, err
 		}
 		if err := rewriteLauncherAtomic(clean, payload); err != nil {
-			return err
+			return false, err
 		}
 	}
 	payload, err := retirePayload(filepath.Base(clean))
 	if err != nil {
-		return err
+		return false, err
 	}
 	dir := filepath.Dir(clean)
 	if filepath.Base(clean) == "index.js" {
 		twin := filepath.Join(dir, "app.js")
-		if twinClean, terr := validateRetireTarget(twin, true); terr == nil {
+		if twinClean, terr := validateRetireTarget(twin, true, false); terr == nil {
 			if err := rewriteLauncherAtomic(twinClean, payload); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
@@ -10649,5 +10706,5 @@ func retireLauncherFile(path string) error {
 	if base := filepath.Base(clean); base == "app.py" || base == "main.py" {
 		_ = os.RemoveAll(filepath.Join(dir, "__pycache__"))
 	}
-	return nil
+	return already, nil
 }
