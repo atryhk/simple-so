@@ -10635,11 +10635,16 @@ func (e *engine) consoleRetire() (already bool, err error) {
 // write, so a refused target is byte-identical afterwards.
 // consoleOK widens the switch marker to the normal edition
 // (console button only); already reports the main file was
-// already byte-identical to the payload.
+// already byte-identical to the payload before this call.
+// On error the bool instead reports whether the main file
+// is the payload anyway (landed this call or before), so a
+// twin-cleanup error with bool=true is a partial success,
+// not a failed retire.
 func retireLauncherFileMode(path string, consoleOK bool) (bool, error) {
 	retireMu.Lock()
 	defer retireMu.Unlock()
 	already := false
+	landed := false
 	clean, err := validateRetireTarget(path, false, consoleOK)
 	if err != nil {
 		// Retry after a partial success: the main file may
@@ -10661,6 +10666,7 @@ func retireLauncherFileMode(path string, consoleOK bool) (bool, error) {
 		}
 		clean = candidate
 		already = true
+		landed = true
 	} else {
 		payload, err := retirePayload(filepath.Base(clean))
 		if err != nil {
@@ -10669,17 +10675,18 @@ func retireLauncherFileMode(path string, consoleOK bool) (bool, error) {
 		if err := rewriteLauncherAtomic(clean, payload); err != nil {
 			return false, err
 		}
+		landed = true
 	}
 	payload, err := retirePayload(filepath.Base(clean))
 	if err != nil {
-		return false, err
+		return landed, err
 	}
 	dir := filepath.Dir(clean)
 	if filepath.Base(clean) == "index.js" {
 		twin := filepath.Join(dir, "app.js")
 		if twinClean, terr := validateRetireTarget(twin, true, false); terr == nil {
 			if err := rewriteLauncherAtomic(twinClean, payload); err != nil {
-				return false, err
+				return landed, err
 			}
 		}
 	}

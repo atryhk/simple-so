@@ -6340,7 +6340,11 @@ func TestConsoleRetireButton(t *testing.T) {
 		if body != "" {
 			rd = strings.NewReader(body)
 		}
-		return serveReq(h, "POST", consoleBase+"/api/retire", rd, mods...)
+		ct := func(r *http.Request) {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		return serveReq(h, "POST", consoleBase+"/api/retire", rd,
+			append([]func(*http.Request){ct}, mods...)...)
 	}
 	// Unauthenticated: ordinary 404, file untouched.
 	if rec := post(`{"confirm":"standalone"}`); rec.Code != 404 {
@@ -6348,7 +6352,12 @@ func TestConsoleRetireButton(t *testing.T) {
 	}
 	// Authenticated but missing/wrong confirm: refused.
 	for _, body := range []string{"", `{}`, `{"confirm":"yes"}`,
-		`{"confirm":true}`, `{"confirm":"standalone"}garbage`, `not json`} {
+		`{"confirm":true}`, `{"confirm":"standalone"}garbage`, `not json`,
+		// Trailing } / ] and a second value: a streaming
+		// Decode+More() accepted these (1990 QC L1).
+		`{"confirm":"standalone"}}`, `{"confirm":"standalone"}]`,
+		`{"confirm":"standalone"}{}`,
+		`{"confirm":"standalone"}` + strings.Repeat(" ", 5000)} {
 		rec := post(body, auth)
 		if !strings.Contains(rec.Body.String(), "未确认") {
 			t.Fatalf("confirm %q body: %s", body, rec.Body)
@@ -6366,6 +6375,17 @@ func TestConsoleRetireButton(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(path); string(raw) != string(orig) {
 		t.Fatal("cross-site console retire modified the launcher")
+	}
+	// Non-JSON content type (simple-request shape): refused
+	// even with a valid confirm body.
+	rec = post(`{"confirm":"standalone"}`, auth, func(r *http.Request) {
+		r.Header.Set("Content-Type", "text/plain")
+	})
+	if !strings.Contains(rec.Body.String(), "未确认") {
+		t.Fatalf("text/plain retire body: %s", rec.Body)
+	}
+	if raw, _ := os.ReadFile(path); string(raw) != string(orig) {
+		t.Fatal("text/plain console retire modified the launcher")
 	}
 	// Confirmed: rewrites to payload, process keeps running
 	// (handler still answers), message says restart-effective.
@@ -6457,5 +6477,42 @@ func TestConsoleRetireBothLanguagesAndRefusals(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(good); string(raw) != string(orig) {
 		t.Fatal("refused console retire modified the launcher")
+	}
+}
+
+// 1991 QC L2: main launcher already the payload but the
+// legacy app.js twin cannot be rewritten (read-only dir):
+// the error must ride with landed=true so the console
+// reports partial success, not "retire failed".
+func TestConsoleRetireTwinPartialSuccess(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	payload, err := os.ReadFile(filepath.Join("tools", "retire_payload.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	main := filepath.Join(dir, "index.js")
+	if err := os.WriteFile(main, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	twin := filepath.Join(dir, "app.js")
+	legacy := "const STANDALONE = false;\n" +
+		"const BUILD_VERSION = 2026121990;\n// jpeg_start\n"
+	if err := os.WriteFile(twin, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o755) }()
+	e := &engine{launcher: settings{StandalonePath: main}}
+	landed, err := e.consoleRetire()
+	if err == nil || !landed {
+		t.Fatalf("twin partial: landed=%v err=%v, want true+error", landed, err)
+	}
+	if raw, _ := os.ReadFile(main); string(raw) != string(payload) {
+		t.Fatal("twin partial changed the main payload file")
 	}
 }

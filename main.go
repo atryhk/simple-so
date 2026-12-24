@@ -117,7 +117,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121990"
+var buildVersion = "2026121991"
 
 // ---------- state ----------
 
@@ -4529,13 +4529,30 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		var body struct {
 			Confirm string `json:"confirm"`
 		}
-		dec := json.NewDecoder(io.LimitReader(r.Body, 4<<10))
-		if err := dec.Decode(&body); err != nil || body.Confirm != "standalone" || dec.More() {
+		// Read the whole capped body and Unmarshal it: a
+		// streaming Decode + More() lets a trailing } or ]
+		// (and anything past the cap) slip by, so the
+		// "any trailing garbage refused" promise needs the
+		// strict whole-body parse. The JSON content type is
+		// required too, closing the text/plain simple-request
+		// shape for this one irreversible action; the console
+		// UI already sends it.
+		raw, rerr := io.ReadAll(io.LimitReader(r.Body, 4<<10+1))
+		if rerr != nil || len(raw) > 4<<10 ||
+			!strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") ||
+			json.Unmarshal(raw, &body) != nil || body.Confirm != "standalone" {
 			_ = enc.Encode(map[string]string{"error": "未确认，未执行退休"})
 			return
 		}
 		already, err := e.consoleRetire()
-		if err != nil {
+		if err != nil && already {
+			// Main launcher already landed as the payload;
+			// only the legacy twin cleanup failed. Say so:
+			// reporting plain failure would tell the owner
+			// nothing retired when the restart already
+			// brings up the pure game server.
+			_ = enc.Encode(map[string]string{"ok": "主启动文件已退休，重启后只跑游戏；旧名 app.js 清理失败：" + err.Error() + "（要恢复代理请重传启动器）"})
+		} else if err != nil {
 			_ = enc.Encode(map[string]string{"error": "退休失败：" + err.Error()})
 		} else if already {
 			_ = enc.Encode(map[string]string{"ok": "启动文件已经是纯游戏版，重启后只跑游戏；要恢复代理请重传启动器"})
