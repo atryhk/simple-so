@@ -2894,9 +2894,10 @@ func TestMemBudgetTiers(t *testing.T) {
 		{96, 78, 50},
 		{127, 109, 50},
 		{128, 120, 100},
-		{129, 122, -1}, // 1982: gate is exactly 128
-		{150, 141, -1},
-		{160, 150, -1},
+		{129, 120, 100}, // 1993: survival band to 160
+		{140, 120, 100},
+		{150, 130, 100},
+		{160, 140, 100},
 		{161, 151, -1}, // above the gate: GC table deleted
 		{192, 180, -1},
 		{256, 240, -1},
@@ -3049,9 +3050,9 @@ func TestPerfModes(t *testing.T) {
 	if got := e.maxConn(); got != 42 {
 		t.Fatalf("explicit max_conn must win over tier: %d", got)
 	}
-	// 1982 delimit: above 128MB every mode (eco included)
+	// Delimit: above 160MB every mode (eco included)
 	// has no automatic connection cap.
-	for _, limit := range []int{129, 150, 161, 256, 512, 1024, 2048, 4096, 8192} {
+	for _, limit := range []int{161, 256, 512, 1024, 2048, 4096, 8192} {
 		for _, mode := range []string{"", "auto", "balanced", "full", "eco"} {
 			e := &engine{memLimitMB: limit, saved: settings{PerfMode: mode}}
 			if got := e.maxConn(); got != 0 {
@@ -3063,7 +3064,7 @@ func TestPerfModes(t *testing.T) {
 		mode  string
 		limit int
 		want  int
-	}{{"auto", 128, 64}, {"eco", 128, 32}, {"full", 128, 128}, {"auto", 129, 0}, {"auto", 256, 0}, {"eco", 4096, 0}, {"full", 2048, 0}} {
+	}{{"auto", 128, 64}, {"eco", 128, 32}, {"full", 128, 128}, {"auto", 140, 64}, {"auto", 161, 0}, {"auto", 256, 0}, {"eco", 4096, 0}, {"full", 2048, 0}} {
 		if got := httpSemForMode(tc.mode, tc.limit); got != tc.want {
 			t.Fatalf("httpSemForMode(%q,%d) = %d, want %d", tc.mode, tc.limit, got, tc.want)
 		}
@@ -3922,7 +3923,7 @@ func TestFDLimitTarget(t *testing.T) {
 
 func TestUDPBufferCapTiers(t *testing.T) {
 	for limit, want := range map[int]int{
-		0: 4 << 20, 128: 4 << 20, 129: 64 << 20, 256: 64 << 20,
+		0: 4 << 20, 128: 4 << 20, 140: 4 << 20, 160: 4 << 20, 161: 64 << 20, 256: 64 << 20,
 		512: 64 << 20, 1024: 64 << 20, 3222: 64 << 20,
 	} {
 		if got := udpBufferCapBytes(limit); got != want {
@@ -3953,8 +3954,8 @@ func TestRaiseSysctlFloorOnlyRaises(t *testing.T) {
 
 func TestTCPBufferFloorTiers(t *testing.T) {
 	for limit, want := range map[int]int{
-		0: 0, 128: 0,
-		129: 32 << 20, 150: 32 << 20, 256: 32 << 20,
+		0: 0, 128: 0, 140: 0, 160: 0,
+		161: 32 << 20, 256: 32 << 20,
 		1024: 32 << 20, 3222: 32 << 20, 8192: 32 << 20,
 	} {
 		if got := tcpBufferFloorBytes(limit); got != want {
@@ -4745,8 +4746,8 @@ func TestAudit1976HY2StreamCapByTier(t *testing.T) {
 		want  int
 	}{
 		{"auto", 0, 65}, {"auto", 128, 65}, {"eco", 128, 32}, {"full", 128, 65},
-		// 1982 delimit: no stream cap above 128MB (0 = field omitted).
-		{"auto", 129, 0}, {"auto", 256, 0}, {"eco", 256, 0},
+		// Delimit: no stream cap above 160MB (0 = field omitted).
+		{"auto", 140, 65}, {"auto", 161, 0}, {"auto", 256, 0}, {"eco", 256, 0},
 		{"full", 3222, 0}, {"balanced", 512, 0},
 	} {
 		if got := hy2StreamCap(tc.mode, tc.limit); got != tc.want {
@@ -4830,7 +4831,7 @@ func TestAudit1977Knobs(t *testing.T) {
 		mode         string
 		limit        int
 		wantS, wantC int
-	}{{"auto", 128, 2, 5}, {"auto", 129, 16, 0}, {"eco", 128, 2, 5},
+	}{{"auto", 128, 2, 5}, {"auto", 140, 2, 5}, {"auto", 160, 2, 5}, {"auto", 161, 16, 0}, {"eco", 128, 2, 5},
 		{"auto", 256, 16, 0}, {"auto", 3222, 16, 0},
 		{"eco", 3222, 16, 0}, {"full", 256, 16, 0}} {
 		gs, gc := hy2WindowMB(tc.limit)
@@ -5023,11 +5024,10 @@ func TestUDPBufferRebuildAndLiveTier(t *testing.T) {
 	}
 }
 
-// 1982 delimit phase 2: above 128MB no automatic limits
-// and no mode branches; the 128MB survival form and the
-// unknown-cap form keep their exact values.
+// Delimit: above 160MB no automatic limits and no mode
+// branches (1993 gate move; 1982 form kept above 160).
 func TestDelimit1982(t *testing.T) {
-	for _, ml := range []int{129, 150, 160, 256, 512, 1024, 3222, 8192, 65536} {
+	for _, ml := range []int{161, 256, 512, 1024, 3222, 8192, 65536} {
 		for _, mode := range []string{"auto", "eco", "balanced", "full", ""} {
 			e := &engine{memLimitMB: ml, saved: settings{PerfMode: mode}}
 			if got := e.maxConn(); got != 0 {
@@ -5060,7 +5060,31 @@ func TestDelimit1982(t *testing.T) {
 			t.Fatalf("hy2AggCaps(%d) = %d/%d/%d, want unlimited", ml, s, ps, sess)
 		}
 	}
-	// Survival form unchanged.
+	// Survival form: 128 unchanged, 129-160 band same caps.
+	for _, ml := range []int{129, 140, 150, 160} {
+		e := &engine{memLimitMB: ml}
+		if got := e.maxConn(); got != 128 {
+			t.Fatalf("maxConn(auto,%d) = %d, want 128", ml, got)
+		}
+		if got := httpSemForMode("auto", ml); got != 64 {
+			t.Fatalf("httpSemForMode(auto,%d) = %d, want 64", ml, got)
+		}
+		if got := hy2StreamCap("auto", ml); got != 65 {
+			t.Fatalf("hy2StreamCap(auto,%d) = %d, want 65", ml, got)
+		}
+		if s, c := hy2WindowMB(ml); s != 2 || c != 5 {
+			t.Fatalf("hy2WindowMB(%d) = %d/%d, want 2/5", ml, s, c)
+		}
+		if s, ps, sess := hy2AggCaps(ml); s != 96 || ps != 96 || sess != 128 {
+			t.Fatalf("hy2AggCaps(%d) = %d/%d/%d, want 96/96/128", ml, s, ps, sess)
+		}
+		if got := udpBufferCapBytes(ml); got != 4<<20 {
+			t.Fatalf("udpBufferCapBytes(%d) = %d, want 4MiB", ml, got)
+		}
+		if got := tcpBufferFloorBytes(ml); got != 0 {
+			t.Fatalf("tcpBufferFloorBytes(%d) = %d, want 0", ml, got)
+		}
+	}
 	for mode, want := range map[string]int{"eco": 64, "balanced": 128, "auto": 128, "full": 256} {
 		e := &engine{memLimitMB: 128, saved: settings{PerfMode: mode}}
 		if got := e.maxConn(); got != want {
@@ -5105,7 +5129,9 @@ func TestMemBudgetMonotonicOrdering(t *testing.T) {
 		mode  string
 		soft  int
 	}{
-		{128, "auto", 120}, {160, "auto", 150}, {161, "auto", 151},
+		{128, "auto", 120}, {129, "auto", 120}, {140, "auto", 120},
+		{150, "auto", 130}, {160, "auto", 140}, {161, "auto", 151},
+		{160, "full", 151}, {161, "full", 151},
 		{256, "auto", 240}, {3222, "auto", 3190},
 		{2047, "auto", 2015}, {2048, "auto", 2016}, {4096, "auto", 4064},
 		{3222, "balanced", 3190}, {4096, "balanced", 4064}, {8192, "balanced", 8160},
@@ -5121,7 +5147,7 @@ func TestMemBudgetMonotonicOrdering(t *testing.T) {
 func TestHY2AggCapsTiers(t *testing.T) {
 	t.Setenv("HY2_AGG_STREAMS", "")
 	for _, tc := range []struct{ limit, streams, perSource, sessions int }{
-		{96, 96, 96, 128}, {128, 96, 96, 128}, {129, 0, 0, 0}, {160, 0, 0, 0},
+		{96, 96, 96, 128}, {128, 96, 96, 128}, {129, 96, 96, 128}, {160, 96, 96, 128},
 		// 1979 delimit: aggregate cap deleted above the gate
 		// (0 = unlimited), not flattened to 8192.
 		{161, 0, 0, 0}, {256, 0, 0, 0}, {512, 0, 0, 0},
@@ -5261,8 +5287,11 @@ func TestTCPSndCapProbeAndTiers(t *testing.T) {
 	if got := tcpSndCapBytes(128); got != 256<<10 {
 		t.Fatalf("128 tier cap = %d, want %d", got, 256<<10)
 	}
-	if got := tcpSndCapBytes(129); got != 0 {
-		t.Fatalf("129 must be off survival cap, got %d", got)
+	if got := tcpSndCapBytes(140); got != 256<<10 {
+		t.Fatalf("140 survival band cap = %d, want %d", got, 256<<10)
+	}
+	if got := tcpSndCapBytes(161); got != 0 {
+		t.Fatalf("161 must be off survival cap, got %d", got)
 	}
 	if got := tcpSndCapBytes(3222); got != 0 {
 		t.Fatalf("big tier must not cap, got %d", got)
@@ -5445,7 +5474,7 @@ func TestDelimit1979ConnGovernor(t *testing.T) {
 	// Console copy states the new semantics truthfully.
 
 	page := testEngine().consolePage()
-	for _, want := range []string{"没填不限", "129MB 以上全不限", "mem_gc<0?'自动'"} {
+	for _, want := range []string{"没填不限", "161MB 以上全不限", "mem_gc<0?'自动'"} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("console page missing %q", want)
 		}

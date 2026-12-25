@@ -116,7 +116,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121992"
+var buildVersion = "2026121993"
 
 // ---------- state ----------
 
@@ -830,7 +830,7 @@ func udpBufferCapBytes(limitMB int) int {
 	if survivalTier(limitMB) {
 		return 4 << 20
 	}
-	return 64 << 20 // 1982: flat above 128MB, tier table deleted
+	return 64 << 20 // flat above 160MB, tier table deleted
 }
 
 // raiseSysctlFloor writes value to a numeric sysctl only when
@@ -863,14 +863,14 @@ func raiseUDPBuffers(limitMB int) {
 // Raising only the sysctl ceiling lets autotuning grow
 // into high-BDP paths where the panel allows the write,
 // and changes nothing where it does not. The survival form
-// (<=128MB) keeps the stock ceiling; its per-connection
+// (<=160MB) keeps the stock ceiling; its per-connection
 // send cap is the aggregate stage-one item
-// (tcpSndCapBytes). 1982 delimit: flat 32MiB above 128MB.
+// (tcpSndCapBytes). Delimit: flat 32MiB above 160MB.
 func tcpBufferFloorBytes(limitMB int) int {
 	if survivalTier(limitMB) {
 		return 0
 	}
-	return 32 << 20 // 1982: flat ceiling floor above 128MB
+	return 32 << 20 // flat ceiling floor above 160MB
 }
 
 // parseTCPTriple parses a tcp_rmem/tcp_wmem "min default
@@ -3355,7 +3355,7 @@ func (e *engine) buildBoxConfig() []byte {
 	// (+28% single-stream at RTT ~100ms), connection
 	// window stays upstream 20MiB (doubling it gained
 	// <5% and doubled flood memory in 1975, reverted
-	// 1976); 128MB survival tier cuts to 2/5MiB as the
+	// 1976); survival tier cuts to 2/5MiB as the
 	// aggregate-budget flood bound. Per-connection
 	// stream cap by memory tier
 	// (upstream default is effectively unbounded); see
