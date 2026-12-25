@@ -2468,6 +2468,33 @@ func memNoteWithHigh(note string, limitMB, highMB int) string {
 // diag), never silently, and the 128MB floor stays the last
 // resort. The applied tier is always recorded in the
 // console diag ring so the budget in force is checkable.
+// validGoMemLimit reports whether v is a GOMEMLIMIT value
+// the runtime would accept: "off", a byte count, or a count
+// with a B/KiB/MiB/GiB/TiB suffix.
+func validGoMemLimit(v string) bool {
+	if v == "off" {
+		return true
+	}
+	for _, suf := range []string{"KiB", "MiB", "GiB", "TiB", "B"} {
+		if strings.HasSuffix(v, suf) {
+			v = strings.TrimSuffix(v, suf)
+			break
+		}
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	return err == nil && n >= 0
+}
+
+// validGoGC reports whether v is a GOGC value the runtime
+// would accept: "off" or a non-negative integer percent.
+func validGoGC(v string) bool {
+	if v == "off" {
+		return true
+	}
+	n, err := strconv.Atoi(v)
+	return err == nil && n >= 0
+}
+
 func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 	limit := cgroupLimitMB()
 	note := ""
@@ -2519,17 +2546,24 @@ func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 	note = memNoteWithHigh(note, limit, highMB)
 	softMB, gcPercent := memBudgetForMode(limit, mode)
 	// Owner-set GOMEMLIMIT/GOGC in the environment are
-	// explicit: respect them instead of silently
-	// overwriting on every refresh (1994). The console
-	// note says which knob is in force.
-	if strings.TrimSpace(envGet("GOMEMLIMIT")) != "" {
+	// explicit: respect valid values instead of silently
+	// overwriting on every refresh (1994). An invalid value
+	// is ignored by the runtime, so fall back to the budget
+	// and say so rather than leaving both knobs unset.
+	if v := strings.TrimSpace(envGet("GOMEMLIMIT")); v != "" && validGoMemLimit(v) {
 		note = note + " 环境变量 GOMEMLIMIT 已设置，软上限以它为准（控制台显示为预算值）。"
 	} else {
+		if v != "" {
+			note = note + " 环境变量 GOMEMLIMIT 值无效，已按预算软上限执行。"
+		}
 		debug.SetMemoryLimit(int64(softMB) << 20)
 	}
-	if strings.TrimSpace(envGet("GOGC")) != "" {
+	if v := strings.TrimSpace(envGet("GOGC")); v != "" && validGoGC(v) {
 		note = note + " 环境变量 GOGC 已设置，GC 节奏以它为准。"
 	} else {
+		if v != "" {
+			note = note + " 环境变量 GOGC 值无效，已按预算 GC 节奏执行。"
+		}
 		debug.SetGCPercent(gcPercent)
 	}
 	recordConsoleDiag(fmt.Sprintf(

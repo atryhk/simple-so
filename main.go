@@ -1920,6 +1920,7 @@ func loadState(sni string) (*state, error) {
 		// (migration), even when nothing else changed.
 		changed = true
 	}
+	writeFailed := false
 	if changed {
 		st.Gen++
 		raw, _ := json.Marshal(st)
@@ -1931,6 +1932,7 @@ func loadState(sni string) (*state, error) {
 			// 1994: identity is already in memory; a full
 			// or read-only disk must not brick startup.
 			// Run degraded, next start retries the write.
+			writeFailed = true
 			logf("site: saved data write failed, continuing in memory")
 			recordConsoleDiag("identity: state write failed, running degraded: " + err.Error())
 		}
@@ -1944,6 +1946,12 @@ func loadState(sni string) (*state, error) {
 		}
 	}
 	_ = os.Chmod(finalPath, 0o600)
+	if writeFailed {
+		// Canonical file not in place: the old copies may be
+		// the only identity on disk. Skip migration cleanup
+		// so the next start can still load and retry.
+		return st, nil
+	}
 	// Migration cleanup: previous-generation, legacy plaintext
 	// and stale suffixed identity copies are set aside as .bad-*
 	// evidence once the canonical file is in place, never
@@ -7200,11 +7208,18 @@ func buildContext(ctx context.Context) context.Context {
 // for the fixed form reaches it either way.
 func (e *engine) tunnelArgs(fixed bool, token, configPath string, jsonForm bool) []string {
 	if jsonForm {
-		return []string{
+		args := []string{
 			"cloudflared", "tunnel",
 			"--edge-ip-version", "auto",
-			"--config", configPath, "run",
 		}
+		if survivalTier(e.memLimit()) {
+			// Same survival QUIC queue caps as the token
+			// form below; the yml protocol may be quic.
+			args = append(args,
+				"--quic-connection-level-flow-control-limit", "4194304",
+				"--quic-stream-level-flow-control-limit", "1048576")
+		}
+		return append(args, "--config", configPath, "run")
 	}
 	args := []string{
 		"cloudflared", "tunnel",

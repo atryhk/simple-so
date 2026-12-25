@@ -361,9 +361,22 @@ func TestTunnelArgs(t *testing.T) {
 		t.Fatalf("fixed args = %q, want %q", fixed, wantFixed)
 	}
 	jsonForm := strings.Join(e.tunnelArgs(true, "", "/tmp/x/tunnel.yml", true), " ")
-	wantJSON := "cloudflared tunnel --edge-ip-version auto --config /tmp/x/tunnel.yml run"
+	wantJSON := "cloudflared tunnel --edge-ip-version auto " +
+		"--quic-connection-level-flow-control-limit 4194304 " +
+		"--quic-stream-level-flow-control-limit 1048576 " +
+		"--config /tmp/x/tunnel.yml run"
 	if jsonForm != wantJSON {
 		t.Fatalf("json args = %q, want %q", jsonForm, wantJSON)
+	}
+	// Above the survival gate no flow-control caps ride along.
+	e.memLimitMB = 256
+	for _, form := range []string{
+		strings.Join(e.tunnelArgs(false, "", "", false), " "),
+		strings.Join(e.tunnelArgs(true, "", "/tmp/x/tunnel.yml", true), " "),
+	} {
+		if strings.Contains(form, "flow-control") {
+			t.Fatalf("256MB args must not cap QUIC queues: %q", form)
+		}
 	}
 }
 
