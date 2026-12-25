@@ -138,6 +138,7 @@ jobs:
           sha256sum -c /tmp/retire-before.sha
           python3 tools/gen_retire.py --check
           sh tools/prepare_cf.sh
+          (cd .build/cloudflared && go test ./packet/)
           go vet -modfile=cf.mod -tags "with_utls with_quic" ./...
           if ! go test -modfile=cf.mod -tags "with_utls with_quic" -skip '^TestRealityInjectEndToEnd$' ./... > /tmp/gotest.log 2>&1; then
             grep -E '^(---|=== RUN|    .*_test\.go|FAIL|panic)' /tmp/gotest.log | head -n 40 | while IFS= read -r l; do echo "::error::$l"; done

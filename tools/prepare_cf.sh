@@ -27,17 +27,17 @@ STAMP=.build/.cf-trim-stamp
 
 CF_VERSION=$(awk '$1 == "github.com/cloudflare/cloudflared" {print $2}' go.mod)
 [ -n "$CF_VERSION" ] || { echo "prepare_cf: cloudflared not in go.mod" >&2; exit 1; }
-PATCH_HASH=$(python3 -c "import hashlib;print(hashlib.sha256(open('$PATCH','rb').read()).hexdigest())")
+PATCH_HASH=$(python3 -c "import hashlib;h=hashlib.sha256();[h.update(open(p,'rb').read()) for p in ('$PATCH','go.mod','go.sum')];print(h.hexdigest())")
 WANT="$CF_VERSION $PATCH_HASH"
 
-if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ] && [ -f cf.mod ]; then
+if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ] && [ -f cf.mod ] && [ -f cf.sum ] && [ -f "$DEST/cfmetrics/cfmetrics.go" ] && [ -f "$DEST/packet/decoder.go" ]; then
   echo "prepare_cf: trimmed cloudflared up to date ($CF_VERSION)"
   exit 0
 fi
 
 echo "prepare_cf: materialising trimmed cloudflared $CF_VERSION"
-"$GO" mod download github.com/cloudflare/cloudflared
-MODCACHE=$("$GO" env GOMODCACHE)
+GOFLAGS= "$GO" mod download github.com/cloudflare/cloudflared
+MODCACHE=$(GOFLAGS= "$GO" env GOMODCACHE)
 SRC="$MODCACHE/github.com/cloudflare/cloudflared@$CF_VERSION"
 [ -d "$SRC" ] || { echo "prepare_cf: module dir missing: $SRC" >&2; exit 1; }
 
@@ -48,11 +48,17 @@ chmod -R u+w "$DEST"
 # Apply with patch(1): git apply inside a subdirectory of a
 # checkout silently applies relative to the repo root (or not
 # at all), which CI caught. Verify a sentinel file afterwards.
-(cd "$DEST" && patch -p1 --no-backup-if-mismatch -s < "../../$PATCH")
-[ -f "$DEST/cfmetrics/cfmetrics.go" ] || {
-  echo "prepare_cf: patch did not apply (cfmetrics sentinel missing)" >&2
+(cd "$DEST" && patch -p1 --fuzz=0 --no-backup-if-mismatch -s < "../../$PATCH")
+for sentinel in cfmetrics/cfmetrics.go packet/decoder.go; do
+  [ -f "$DEST/$sentinel" ] || {
+    echo "prepare_cf: patch did not apply ($sentinel missing)" >&2
+    exit 1
+  }
+done
+if grep -rq 'sentry-go\|opentelemetry' "$DEST/connection" "$DEST/supervisor" 2>/dev/null; then
+  echo "prepare_cf: trim incomplete (telemetry imports remain)" >&2
   exit 1
-}
+fi
 
 cp go.mod cf.mod
 cp go.sum cf.sum

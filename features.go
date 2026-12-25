@@ -2230,7 +2230,7 @@ func cgroupLimitMBAt(procCgroup, sysRoot string) int {
 	if best == 0 {
 		return 0
 	}
-	return int(best >> 20)
+	return int((best + (1 << 19)) >> 20) // round: 128MiB-1B is a 128 panel
 }
 
 func cgroupLimitMB() int {
@@ -2251,7 +2251,7 @@ func cgroupHighMBAt(procCgroup, sysRoot string) int {
 	if best == 0 {
 		return 0
 	}
-	return int(best >> 20)
+	return int((best + (1 << 19)) >> 20)
 }
 
 // cgroupSoftMin is the minimum soft cap (v2 memory.high, v1
@@ -2397,6 +2397,9 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 	switch normalizePerfMode(mode) {
 	case "eco":
 		softMB, gcPercent = limitMB*3/4, 50
+		if autoSoft := autoSoftMB(limitMB); softMB > autoSoft {
+			softMB = autoSoft // eco never exceeds auto (tiny caps)
+		}
 	case "balanced":
 		softMB, gcPercent = limitMB-min(max(limitMB/6, 18), 48), 75
 		if autoSoft := autoSoftMB(limitMB); softMB > autoSoft {
@@ -2467,7 +2470,7 @@ type memBudgetInfo struct {
 // cap is exactly the case where RSS looks pinned, and hiding
 // it behind the budget-source note misdiagnoses the panel.
 func memNoteWithHigh(note string, limitMB, highMB int) string {
-	if highMB <= 0 || highMB >= limitMB/2 {
+	if highMB <= 0 || highMB >= limitMB*7/8 {
 		return note
 	}
 	warn := "系统节流线 memory.high 只有 " + strconv.Itoa(highMB) +
@@ -2510,6 +2513,16 @@ func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 				note = "内存上限未从系统读到，已按系统报告的内存总量 " + strconv.Itoa(n) + " MB 做预算；不对可在控制台手填内存上限。"
 			}
 		}
+	}
+	if limit > 0 && (limit < 32 || limit > 65535) {
+		// Probe sanity (manual cap is validated 32-65535):
+		// a unit-mistyped panel value must not silently
+		// unbound the budget or soft-limit above the cap.
+		clamped := min(max(limit, 32), 65535)
+		note = "内存上限探测值 " + strconv.Itoa(limit) +
+			" MB 超出合理范围，已钳制为 " + strconv.Itoa(clamped) +
+			" MB 做预算；不对可在控制台手填内存上限。"
+		limit = clamped
 	}
 	if limit <= 0 {
 		limit = 128 // unknown: assume the floor, stay frugal
@@ -10487,19 +10500,19 @@ var (
 	// saved with CRLF) still runs fine and writes sf, and the
 	// old in-launcher retire rewrote it regardless of line
 	// endings -- refusing here would silently never retire.
-	retirePyVersionRe = regexp.MustCompile(`(?m)^_BUILD_VERSION = [0-9]+[ \t]*\r?$`)
-	retireJsVersionRe = regexp.MustCompile(`(?m)^const BUILD_VERSION = [0-9]+;[ \t]*\r?$`)
+	retirePyVersionRe = regexp.MustCompile(`(?m)^_BUILD_VERSION[ \t]*=[ \t]*[0-9]+[ \t]*(#.*)?\r?$`)
+	retireJsVersionRe = regexp.MustCompile(`(?m)^const BUILD_VERSION[ \t]*=[ \t]*[0-9]+;[ \t]*(//.*)?\r?$`)
 	// Switch markers are line-anchored: the literal inside a
 	// comment, a header setting value or a string must not
 	// count as the switch being on.
-	retirePySwitchRe = regexp.MustCompile(`(?m)^_STANDALONE = True[ \t]*\r?$`)
-	retireJsSwitchRe = regexp.MustCompile(`(?m)^const STANDALONE = true;[ \t]*\r?$`)
+	retirePySwitchRe = regexp.MustCompile(`(?m)^_STANDALONE[ \t]*=[ \t]*True[ \t]*(#.*)?\r?$`)
+	retireJsSwitchRe = regexp.MustCompile(`(?m)^const STANDALONE[ \t]*=[ \t]*true;[ \t]*(//.*)?\r?$`)
 	// Off markers: the normal edition's switch line. Only the
 	// console button path accepts it (the owner confirmed in
 	// an authenticated session); the automatic path still
 	// requires the on marker above.
-	retirePySwitchOffRe = regexp.MustCompile(`(?m)^_STANDALONE = False[ \t]*\r?$`)
-	retireJsSwitchOffRe = regexp.MustCompile(`(?m)^const STANDALONE = false;[ \t]*\r?$`)
+	retirePySwitchOffRe = regexp.MustCompile(`(?m)^_STANDALONE[ \t]*=[ \t]*False[ \t]*(#.*)?\r?$`)
+	retireJsSwitchOffRe = regexp.MustCompile(`(?m)^const STANDALONE[ \t]*=[ \t]*false;[ \t]*(//.*)?\r?$`)
 )
 
 // validateRetireTarget is the refusal gate: it returns the
@@ -10568,8 +10581,10 @@ func validateRetireTarget(path string, legacy, consoleOK bool) (string, error) {
 // temp file in the same directory: exclusive create (a
 // planted symlink is never followed), write, fsync, chmod
 // 0644 (a launcher the panel must be able to read), rename,
-// directory fsync. Any failure removes the temp and leaves
-// the original untouched.
+// directory fsync (best-effort: a dir-sync failure after the
+// rename cannot un-land the payload, it only risks power-loss
+// rollback to the old launcher -- never a half file). Any
+// pre-rename failure removes the temp, original untouched.
 func rewriteLauncherAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	var tmp string
@@ -10705,6 +10720,14 @@ func retireLauncherFileMode(path string, consoleOK bool) (bool, error) {
 			if err := rewriteLauncherAtomic(twinClean, payload); err != nil {
 				return landed, err
 			}
+		} else if raw, rerr := os.ReadFile(twin); rerr == nil &&
+			bytes.Contains(raw, []byte("jpeg_start")) &&
+			!bytes.Equal(raw, payload) {
+			// Twin looks like our launcher but failed the
+			// gate (symlink/oversize/broken markers): the
+			// main file landed, the twin may resurrect the
+			// old entry -- partial success, never silent.
+			return landed, fmt.Errorf("旧名 app.js 清理失败：%v", terr)
 		}
 	}
 	// Best-effort sweep, same as the old in-launcher retire:

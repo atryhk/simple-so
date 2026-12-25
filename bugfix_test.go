@@ -37,9 +37,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudflare/cloudflared/cfmetrics"
 	"github.com/cloudflare/cloudflared/ingress/origins"
 	v3 "github.com/cloudflare/cloudflared/quic/v3"
-	"github.com/cloudflare/cloudflared/cfmetrics"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/certificate"
@@ -6543,5 +6543,59 @@ func TestConsoleRetireTwinPartialSuccess(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(main); string(raw) != string(payload) {
 		t.Fatal("twin partial changed the main payload file")
+	}
+}
+
+// 1993 QA round (seat B): guard-off must not resurrect a
+// withdrawn host; quick host extraction label-anchored;
+// 429 needs status context; locations prune per conn.
+func TestQA1993TunnelGuards(t *testing.T) {
+	e := &engine{tunnelHost: "old.trycloudflare.com"}
+	e.verifyOnProbeOff()
+	if e.tunnelUp || e.tunnelVerified {
+		t.Fatal("guard-off resurrected a down tunnel host")
+	}
+	for line, want := range map[string]string{
+		"visit https://abc-def.trycloudflare.com now": "abc-def.trycloudflare.com",
+		"a.b.trycloudflare.com":                       "",
+		"abc.trycloudflare.com.evil.com":              "",
+		"abc.trycloudflare.comm":                      "",
+		"https://api.trycloudflare.com/tunnel":        "",
+	} {
+		got := ""
+		if hm := quickHostRe.FindStringSubmatch(line); hm != nil &&
+			!strings.HasPrefix(hm[1], "api.") {
+			got = hm[1]
+		}
+		if got != want {
+			t.Fatalf("quick host %q = %q, want %q", line, got, want)
+		}
+	}
+	for s, want := range map[string]bool{
+		`error="429 Too Many Requests"`: true,
+		"port 4291 open":                false,
+		"too many open files":           false,
+		"status 429":                    true,
+	} {
+		if got := isRateLimitLine(s); got != want {
+			t.Fatalf("isRateLimitLine(%q) = %v, want %v", s, got, want)
+		}
+	}
+	e2 := &engine{}
+	e2.addTunnelLocationLocked("hkg01", 0, true)
+	e2.addTunnelLocationLocked("lax01", 1, true)
+	delete(e2.tunnelConnLoc, 0)
+	if got := e2.tunnelLocationsList(); len(got) != 1 || got[0] != "lax01" {
+		t.Fatalf("locations after prune = %v, want [lax01]", got)
+	}
+	// Marker tolerance: spacing/comment variants count,
+	// comment forgery still refused by line anchor.
+	for _, s := range []string{"_STANDALONE=True\n", "_STANDALONE = True # x\n"} {
+		if !retirePySwitchRe.MatchString(s) {
+			t.Fatalf("switch marker %q must match", s)
+		}
+	}
+	if retirePySwitchRe.MatchString("# _STANDALONE = True\n") {
+		t.Fatal("comment forgery must not match switch marker")
 	}
 }

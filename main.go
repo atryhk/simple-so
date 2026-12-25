@@ -2103,9 +2103,10 @@ type engine struct {
 	// Registered lines, deduplicated; console-state only, never
 	// logged. Cleared on disconnect/restart/form switch so the
 	// console never shows a stale registration point.
-	tunnelLocations map[string]bool
-	tunnelConnMask  map[int]bool // live edge connIndex set
-	tunnelConnAnon  int          // live edge conns registered without a connIndex
+	tunnelLocations map[string]bool // anonymous-conn points
+	tunnelConnLoc   map[int]string  // connIndex -> point, pruned on death
+	tunnelConnMask  map[int]bool    // live edge connIndex set
+	tunnelConnAnon  int             // live edge conns registered without a connIndex
 	// tunnelVerified: the data plane answered our own probe
 	// for the current host/epoch. Registration alone no longer
 	// publishes tunnel nodes or fires TG (see verifyTunnel).
@@ -2301,6 +2302,10 @@ var (
 	nodeLinkRe  = regexp.MustCompile(`(?i)\b(vless|vmess|hysteria2|hy2|trojan)://\S+`)
 	protoWordRe = regexp.MustCompile(`(?i)\b(sing-cloudflared|sing-box|cloudflared|cloudflare|trycloudflare|hysteria2|hysteria|reality|vless|vmess|argo|tunnel|hy2|simple-so|connector|dashboard|registered|registration|quick|edge)\b`)
 	quickURLRe  = regexp.MustCompile(`[a-z0-9-]+\.trycloudflare\.com`)
+	// Host extraction is label-anchored: a stray log line
+	// (a.b.trycloudflare.com, ....com.evil.com, api.*)
+	// must not plant a truncated/reserved tunnelDomain.
+	quickHostRe = regexp.MustCompile(`(?:^|[^a-z0-9.-])([a-z0-9-]+\.trycloudflare\.com)(?:[^a-z0-9.-]|$)`)
 	// tunnelLocationRe accepts only the exact data-center code
 	// shape (hkg01) as a whole field, so a malformed or injected
 	// log line cannot plant arbitrary text in the console.
@@ -4538,7 +4543,7 @@ func (e *engine) serveConsole(w http.ResponseWriter, r *http.Request, cp string)
 		// UI already sends it.
 		raw, rerr := io.ReadAll(io.LimitReader(r.Body, 4<<10+1))
 		if rerr != nil || len(raw) > 4<<10 ||
-			!strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") ||
+			!strings.EqualFold(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]), "application/json") ||
 			json.Unmarshal(raw, &body) != nil || body.Confirm != "standalone" {
 			_ = enc.Encode(map[string]string{"error": "未确认，未执行退休"})
 			return
@@ -6287,11 +6292,14 @@ func (e *engine) verifyOnProbeOff() {
 	// Guard off: fixed data-plane alarm episode is over;
 	// nodes publish on registration, warning must not linger.
 	e.tunnelDataFails, e.tunnelDataAlarm = 0, false
-	if e.tunnelHost == "" || (e.tunnelUp && e.tunnelVerified) {
+	if e.tunnelHost == "" || !e.tunnelUp || e.tunnelVerified {
+		// No-op while the tunnel is down: a retained host
+		// from a withdrawn/rotating round must not be
+		// resurrected and republished by guard-off.
 		e.mu.Unlock()
 		return
 	}
-	e.tunnelUp, e.tunnelVerified = true, true
+	e.tunnelVerified = true
 	e.tunnelVerifyKey = ""
 	e.mu.Unlock()
 	e.publishNodes()
@@ -6363,7 +6371,7 @@ func (e *engine) tunnelSupervisor() {
 		if wasUp && !keepPublished {
 			e.publishNodes()
 		}
-		if strings.Contains(terr, "429") || strings.Contains(strings.ToLower(terr), "too many") {
+		if isRateLimitLine(terr) {
 			if backoff < 5*time.Minute {
 				backoff = 5 * time.Minute
 			}
@@ -7316,6 +7324,13 @@ func parseConnIndex(line string) (int, bool) {
 	return n, err == nil && n <= 255
 }
 
+var rateLimitRe = regexp.MustCompile(`(?i)\b429\b|too many requests`)
+
+// isRateLimitLine: status-code context only -- a bare
+// "429" substring (port/byte counts) or "too many open
+// files" must not stretch supervisor backoff to 5m.
+func isRateLimitLine(s string) bool { return rateLimitRe.MatchString(s) }
+
 func parseTunnelLocation(line string) string {
 	m := tunnelLocationRe.FindStringSubmatch(line)
 	if m == nil {
@@ -7327,8 +7342,15 @@ func parseTunnelLocation(line string) string {
 // addTunnelLocationLocked records one registration point.
 // Caller holds e.mu. Location changes never publish nodes or
 // notify: they only feed the console state line.
-func (e *engine) addTunnelLocationLocked(loc string) {
+func (e *engine) addTunnelLocationLocked(loc string, idx int, indexed bool) {
 	if loc == "" {
+		return
+	}
+	if indexed {
+		if e.tunnelConnLoc == nil {
+			e.tunnelConnLoc = map[int]string{}
+		}
+		e.tunnelConnLoc[idx] = loc
 		return
 	}
 	if e.tunnelLocations == nil {
@@ -7341,6 +7363,7 @@ func (e *engine) addTunnelLocationLocked(loc string) {
 // point. Caller holds e.mu.
 func (e *engine) clearTunnelLocationsLocked() {
 	e.tunnelLocations = nil
+	e.tunnelConnLoc = nil
 }
 
 // tunnelLocationsList returns the sorted registration points
@@ -7348,8 +7371,15 @@ func (e *engine) clearTunnelLocationsLocked() {
 func (e *engine) tunnelLocationsList() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	out := make([]string, 0, len(e.tunnelLocations))
+	seen := map[string]bool{}
 	for loc := range e.tunnelLocations {
+		seen[loc] = true
+	}
+	for _, loc := range e.tunnelConnLoc {
+		seen[loc] = true
+	}
+	out := make([]string, 0, len(seen))
+	for loc := range seen {
 		out = append(out, loc)
 	}
 	sort.Strings(out)
@@ -7393,7 +7423,12 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 	if stale {
 		return false
 	}
-	if host := quickURLRe.FindString(line); host != "" {
+	host := ""
+	if hm := quickHostRe.FindStringSubmatch(line); hm != nil &&
+		!strings.HasPrefix(hm[1], "api.") {
+		host = hm[1]
+	}
+	if host != "" {
 		if !e.lockEpoch(epoch) {
 			return false
 		}
@@ -7430,7 +7465,8 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 			return false
 		}
 		wasUp, prevHost := e.tunnelUp, e.tunnelHost
-		if idx, ok := parseConnIndex(line); ok {
+		idx, indexed := parseConnIndex(line)
+		if indexed {
 			if e.tunnelConnMask == nil {
 				e.tunnelConnMask = map[int]bool{}
 			}
@@ -7443,7 +7479,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 		}
 		e.tunnelUp = true
 		e.tunnelErr = ""
-		e.addTunnelLocationLocked(parseTunnelLocation(line))
+		e.addTunnelLocationLocked(parseTunnelLocation(line), idx, indexed)
 		if e.tunnelDomain != "" {
 			if e.tunnelHost != e.tunnelDomain {
 				e.tunnelVerified = false
@@ -7479,6 +7515,7 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 		}
 		wasUp := e.tunnelUp
 		if idx, ok := parseConnIndex(line); ok {
+			delete(e.tunnelConnLoc, idx)
 			if e.tunnelConnMask[idx] {
 				delete(e.tunnelConnMask, idx)
 			} else if e.tunnelConnAnon > 0 {
@@ -7489,11 +7526,12 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 		} else {
 			for idx := range e.tunnelConnMask {
 				delete(e.tunnelConnMask, idx)
+				delete(e.tunnelConnLoc, idx)
 				break
 			}
 		}
 		if e.tunnelLiveLocked() > 0 {
-			if strings.Contains(line, "429") {
+			if isRateLimitLine(line) {
 				e.tunnelErr = e.redactTunnelLocked(line)
 			}
 			e.mu.Unlock()
@@ -7528,16 +7566,16 @@ func (e *engine) handleTunnelLogLineEpoch(line string, epoch uint64) (registered
 		if !e.lockEpoch(epoch) {
 			return false
 		}
-		if e.tunnelErr == "" || strings.Contains(line, "429") {
+		if e.tunnelErr == "" || isRateLimitLine(line) {
 			e.tunnelErr = e.redactTunnelLocked(line)
 		}
 		e.mu.Unlock()
-	case strings.Contains(line, "429") || strings.Contains(line, "Too Many Requests") ||
+	case isRateLimitLine(line) ||
 		strings.Contains(line, "ERR"):
 		if !e.lockEpoch(epoch) {
 			return false
 		}
-		if e.tunnelErr == "" || strings.Contains(line, "429") {
+		if e.tunnelErr == "" || isRateLimitLine(line) {
 			e.tunnelErr = e.redactTunnelLocked(line)
 		}
 		throttle := time.Since(e.lastProblemLog) < 5*time.Minute

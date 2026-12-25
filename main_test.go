@@ -2839,8 +2839,11 @@ func TestTunnelLocationsDedupAndClear(t *testing.T) {
 	testStateDir(t)
 	e := testEngine()
 	e.tunnelDomain = "fixed.example.com"
+	idx := 0
 	reg := func(loc string) {
-		line := "INF Registered tunnel connection connIndex=0 location=" + loc + " protocol=http2"
+		line := "INF Registered tunnel connection connIndex=" +
+			strconv.Itoa(idx) + " location=" + loc + " protocol=http2"
+		idx++
 		if !e.handleTunnelLogLine(line) {
 			t.Fatalf("registered line %q not reported", line)
 		}
@@ -2862,9 +2865,18 @@ func TestTunnelLocationsDedupAndClear(t *testing.T) {
 	// registration point shown, tunnel withdraws.
 	on := true
 	e.saved.TunnelProbe = &on
+	// One death prunes only its point (1993 QA); the rest
+	// stay live and shown.
 	e.handleTunnelLogLine("ERR Connection terminated connIndex=0 error=\"connection closed\"")
+	if got := e.tunnelLocationsList(); !reflect.DeepEqual(got, []string{"hkg01", "hkg02"}) {
+		t.Fatalf("locations after one disconnect = %v, want [hkg01 hkg02]", got)
+	}
+	for _, i := range []int{1, 2, 3, 4} {
+		e.handleTunnelLogLine("ERR Connection terminated connIndex=" +
+			strconv.Itoa(i) + " error=\"connection closed\"")
+	}
 	if got := e.tunnelLocationsList(); len(got) != 0 {
-		t.Fatalf("locations after disconnect = %v, want empty", got)
+		t.Fatalf("locations after all disconnect = %v, want empty", got)
 	}
 	if e.tunnelUp {
 		t.Fatal("tunnelUp must clear on disconnect")
