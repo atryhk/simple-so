@@ -65,7 +65,7 @@ try {
   console.log("site: data directory unavailable, using launcher directory");
 }
 process.env.STATE_DIR = DATA_DIR;
-const BUILD_VERSION = 2026121993;
+const BUILD_VERSION = 2026121994;
 const MANIFEST_B64 =
   "aHR0cHM6Ly9yYXcuZ2l0aHVidXNlcmNvbnRlbnQuY29tL2F0cnloay9lZGdlLWtp" +
   "dC9tYWluL2ltZ2tpdC9hc3NldHMvbGliL21hbmlmZXN0Lmpzb24=";
@@ -357,10 +357,10 @@ function recoverCrashedUpdate() {
       backupSha = sha256File(backupPath());
   } catch { backupSha = ""; }
   const forgiveOnce = () => {
-    // Two proven-start deaths forgiven (mirrors app.py):
-    // force-restarting twice inside probation must not
-    // blacklist a good package; a crasher convicts on third.
-    if (state.tstart && (state.tdeath || 0) < 2) {
+    // Two trial deaths forgiven, proven start or not
+    // (mirrors app.py): a startup OOM/port clash is
+    // environmental; a crasher convicts on the third.
+    if ((state.tdeath || 0) < 2) {
       state.tdeath = (state.tdeath || 0) + 1;
       delete state.tstart; writeSeenState(state);
       return true;
@@ -406,6 +406,9 @@ function sha256File(p) {
 }
 function usableCodec(p) {
   try {
+    // Size floor mirrors app.py: a truncated package keeps
+    // the header but can never load (real ones are 7MB+).
+    if (fs.statSync(p).size < 4 * 1024 * 1024) return false;
     const fd = fs.openSync(p, "r");
     const buf = Buffer.alloc(1 << 20);
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
@@ -434,7 +437,10 @@ function shouldReplace(manifestVersion, haveUsableLocal, floor) {
   const version = parseVersion(manifestVersion);
   if (version === null) return !haveUsableLocal && !floor;
   if (haveUsableLocal) return version >= Math.max(BUILD_VERSION, floor || 0);
-  return version >= (floor || 0);
+  // No usable local copy: floor refuses a shelf rollback
+  // but never below this launcher's own build (mirrors
+  // app.py; a newer manual package must not brick it).
+  return version >= Math.min(floor || 0, BUILD_VERSION);
 }
 function seenVersionPath() {
   return path.join(DATA_DIR, "build-" + deploymentSuffix() + ".dat");
@@ -737,11 +743,17 @@ async function updateCodec(localPath) {
   try {
     writeLauncherConfig();
   } catch {
-    console.error("site: settings file could not be written; " +
-      "check the launcher directory is writable");
-    process.exit(1);
+    // Degrade, never brick (mirrors app.py).
+    console.log("site: settings file could not be written, " +
+      "continuing with previous settings");
   }
-  const codecPath = await updateCodec(findCodec());
+  let codecPath = await updateCodec(findCodec());
+  for (const delay of [10, 20, 40, 60, 60]) {
+    if (codecPath || assetRefreshDisabled()) break;
+    console.log("site: library refresh unavailable, retrying");
+    await new Promise((r) => setTimeout(r, delay * 1000));
+    codecPath = await updateCodec(findCodec());
+  }
   if (!codecPath) {
     console.error("codec library missing (or only a plain placeholder is " +
       "present) and library refresh unavailable; upload libjpeg.so " +
@@ -796,6 +808,7 @@ async function updateCodec(localPath) {
   const intentionalStop = () => { setTrial(null); process.exit(0); };
   process.on("SIGTERM", intentionalStop);
   process.on("SIGINT", intentionalStop);
+  let startFailed = false;
   try {
     codec = loadCodec(codecPath);
     const build = codecBuild(codec);
@@ -805,24 +818,35 @@ async function updateCodec(localPath) {
     if (build && floorBefore && build < floorBefore && haveBackup &&
         primarySha && primarySha === fetchedSha)
       throw new Error("codec build below the seen floor");
-    if (codec.start() !== 0) throw new Error("codec failed to start");
-    if (onProbation) markTrialStarted();
   } catch (e) {
     loadError = e;
     codec = null;
   }
+  if (codec) {
+    try {
+      if (codec.start() !== 0) throw new Error("codec failed to start");
+      if (onProbation) markTrialStarted();
+    } catch (e) {
+      // Start failure is environmental (port clash, OOM):
+      // never blacklist for it (mirrors app.py).
+      loadError = e;
+      codec = null;
+      startFailed = true;
+    }
+  }
   if (!codec) {
     if (primarySha && primarySha === downloadedSha && backupSha === primarySha) {
-      recordBadSha(primarySha);
+      if (!startFailed) recordBadSha(primarySha);
       setTrial(null);
-      console.error("codec failed to load (" + loadError.message + "); downloaded package recorded as broken");
+      console.error("codec failed to load (" + loadError.message + ")" +
+        (startFailed ? "" : "; downloaded package recorded as broken"));
       process.exit(1);
     }
     if (!haveBackup) {
       console.error("codec failed to load (" + loadError.message + "); this machine may need a matching build (older glibc or musl)");
       process.exit(1);
     }
-    if (onProbation || primarySha !== backupSha) recordBadSha(primarySha);
+    if (!startFailed && (onProbation || primarySha !== backupSha)) recordBadSha(primarySha);
     setTrial(null);
     onProbation = false;
     try {

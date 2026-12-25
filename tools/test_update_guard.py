@@ -105,6 +105,8 @@ def main():
             # Persisted floor (disarm placeholder, no usable local):
             (local - 1, False, local, False),  # shelf rollback refused
             (local, False, local, True),       # same build re-fetch ok
+            (local, False, local + 5, True),   # 1994: floor escape at launcher build, no brick
+            (local - 1, False, local + 5, False),  # below launcher build still refused
             (local + 5, False, local, True),
             (None, False, local, False),       # unparseable vs floor: refuse
             # Usable local newer than shelf (launcher older):
@@ -121,15 +123,23 @@ def main():
         assert parse("20261218x") is None and parse(1.5) is None
 
         # P0 probation state machine: disarm swapped the disk
-        # file to a placeholder, trial crasher must still roll
-        # back to backup and be blacklisted.
+        # file to a placeholder. 1994: two trial deaths are
+        # forgiven even without a proven start (startup OOM /
+        # port clash is environmental; blacklisting the only
+        # shelf package bricks the deployment); the third
+        # death rolls back to backup and blacklists.
         target = os.path.join(data_dir, "libjpeg.so")
         backup = os.path.join(data_dir, "libjpeg.so.prev")
         open(backup, "wb").write(b"good jpeg_status")
         open(target, "wb").write(b"plain placeholder")
         crasher = "b" * 64
         ns["_set_trial"](crasher)
-        ns["_recover_crashed_update"]()
+        ns["_recover_crashed_update"]()  # death 1, unproven: forgiven
+        assert open(target, "rb").read() == b"plain placeholder"
+        assert ns["_read_bad_sha"]() != crasher
+        ns["_recover_crashed_update"]()  # death 2: forgiven
+        assert ns["_read_bad_sha"]() != crasher
+        ns["_recover_crashed_update"]()  # death 3: convict
         assert open(target, "rb").read() == b"good jpeg_status"
         assert ns["_read_bad_sha"]() == crasher
         assert "trial" not in ns["_read_seen_state"]()

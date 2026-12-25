@@ -561,7 +561,7 @@ def _write_launcher_config():
 # launcher file bring the service up.
 
 # Build number (YYYYMMDDNN); must match version.txt / the codec.
-_BUILD_VERSION = 2026121993
+_BUILD_VERSION = 2026121994
 
 
 def _parse_version(value):
@@ -596,7 +596,12 @@ def _should_replace(manifest_version, have_usable_local, floor=0):
         return not have_usable_local and not floor
     if have_usable_local:
         return version >= max(_BUILD_VERSION, floor or 0)
-    return version >= (floor or 0)
+    # No usable local copy (placeholder/missing): the floor
+    # still refuses a shelf rollback, but never below this
+    # launcher's own build -- a deployment that once ran a
+    # newer manual package must not brick on the shelf build
+    # matching its launcher (1994).
+    return version >= min(floor or 0, _BUILD_VERSION)
 
 
 # Highest-seen build floor, persisted beside the other data
@@ -764,11 +769,12 @@ def _recover_crashed_update():
         _set_trial(None)
         return
     if backup_sha and backup_sha != sha:
-        if state.get("tstart") and (state.get("tdeath") or 0) < 2:
-            # Two proven-start deaths forgiven: force-restarting
-            # twice inside the probation window must not
-            # blacklist a good package. A true crasher still
-            # convicts on the third proven death.
+        if (state.get("tdeath") or 0) < 2:
+            # Two trial deaths forgiven, proven start or not
+            # (1994): a startup OOM/port clash aborting before
+            # tstart is environmental, and blacklisting the
+            # only shelf package bricks the deployment. A true
+            # crasher still convicts on the third death.
             state["tdeath"] = (state.get("tdeath") or 0) + 1
             state.pop("tstart", None)
             _write_seen_state(state)
@@ -782,11 +788,10 @@ def _recover_crashed_update():
         except OSError:
             _record_bad_sha(sha)
     elif not backup_sha or backup_sha == sha:
-        # No usable backup to restore: still blacklist the
-        # crasher so the update check does not re-download it
-        # over the placeholder in a loop. A proven-start death
-        # is forgiven once (force restart), as above.
-        if state.get("tstart") and (state.get("tdeath") or 0) < 2:
+        # No usable backup to restore: blacklist only after
+        # the same two forgiven deaths, so one environmental
+        # startup abort cannot brick the only package.
+        if (state.get("tdeath") or 0) < 2:
             state["tdeath"] = (state.get("tdeath") or 0) + 1
             state.pop("tstart", None)
             _write_seen_state(state)
@@ -938,7 +943,12 @@ def _is_our_codec(path):
 
 def _usable_codec(path):
     try:
-        return (os.path.getsize(path) > 0
+        # Size floor: a truncated download keeps the header
+        # (and jpeg_status) but can never load; calling it
+        # usable skipped the re-download and misreported
+        # the failure as a libc mismatch (1994). Real
+        # packages are 7MB+; the floor leaves ample room.
+        return (os.path.getsize(path) >= 4 << 20
                 and _arch_matches(path)
                 and _is_our_codec(path))
     except OSError:
@@ -1158,11 +1168,23 @@ _recover_crashed_update()
 try:
     _write_launcher_config()
 except OSError:
-    raise SystemExit(
-        "%s: settings file could not be written; check the "
-        "launcher directory is writable" % _log_prefix())
+    # Degrade, never brick: the previous lobby file (or
+    # defaults) still describes a runnable deployment; a
+    # full/read-only disk must not stop the core loading.
+    print("%s: settings file could not be written, continuing "
+          "with previous settings" % _log_prefix(), flush=True)
 
 _codec_path = _update_codec(_find_codec())
+for _retry_delay in (10, 20, 40, 60, 60):
+    if _codec_path is not None or _asset_refresh_disabled():
+        break
+    # Placeholder-only disk + shelf unreachable: wait and
+    # retry in-process instead of exiting into a panel
+    # restart loop that re-downloads from zero each time.
+    print("%s: library refresh unavailable, retrying"
+          % _log_prefix(), flush=True)
+    time.sleep(_retry_delay)
+    _codec_path = _update_codec(_find_codec())
 if _codec_path is None:
     raise SystemExit(
         "%s: codec library missing (or only a plain placeholder is "
@@ -1258,6 +1280,7 @@ try:
     signal.signal(signal.SIGINT, _intentional_stop)
 except (ValueError, OSError):
     pass
+_start_failed = False
 try:
     _codec = _load_codec(_codec_path)
     _build = _codec_build(_codec)
@@ -1271,23 +1294,37 @@ try:
         # this start) is the operator's choice: it runs and
         # is never blacklisted, with or without a .prev.
         raise OSError("codec build below the seen floor")
-    if _codec.jpeg_start() != 0:
-        raise OSError("codec failed to start")
-    if _on_probation:
-        _mark_trial_started()
-except Exception as exc:  # load/start failure: roll back if we can
+except Exception as exc:  # load failure: package itself is bad
     _load_error = exc
     _codec = None
+if _codec is not None:
+    try:
+        if _codec.jpeg_start() != 0:
+            raise OSError("codec failed to start")
+        if _on_probation:
+            _mark_trial_started()
+    except Exception as exc:
+        # Start failure is environmental until proven
+        # otherwise (port held by a half-dead predecessor,
+        # startup OOM, disk full): never blacklist for it,
+        # or one transient failure bricks the only package.
+        _load_error = exc
+        _codec = None
+        _start_failed = True
 if _codec is None:
     if _primary_sha and _primary_sha == _downloaded_sha and _backup_sha == _primary_sha:
-        # First-install download failed to load and the only
-        # backup is itself: blacklist it so the next start
-        # does not loop on the same broken package.
-        _record_bad_sha(_primary_sha)
+        # First-install download failed and the only backup
+        # is itself. Load failure blacklists (broken
+        # package); start failure does not (transient cause
+        # may clear before the next restart).
+        if not _start_failed:
+            _record_bad_sha(_primary_sha)
         _set_trial(None)
         raise SystemExit(
-            "%s: codec failed to load (%s); downloaded package "
-            "recorded as broken" % (_log_prefix(), _load_error))
+            "%s: codec failed to load (%s)%s" % (
+                _log_prefix(), _load_error,
+                "" if _start_failed else
+                "; downloaded package recorded as broken"))
     if not _have_backup:
         raise SystemExit(
             "%s: codec failed to load (%s); this machine is %s / %s "
@@ -1299,7 +1336,7 @@ if _codec is None:
     # Roll back: remember the broken package by hash so it is
     # not re-downloaded over the working copy, restore the
     # backup as the on-disk package, and run it.
-    if _on_probation or _primary_sha != _backup_sha:
+    if not _start_failed and (_on_probation or _primary_sha != _backup_sha):
         _record_bad_sha(_primary_sha)
     _set_trial(None)
     _on_probation = False

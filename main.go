@@ -116,7 +116,7 @@ func init() { stdlog.SetOutput(io.Discard) }
 // The launcher replaces the local library with a newer manifest
 // version (or an equal one whose hash differs), so this number
 // must rise every release.
-var buildVersion = "2026121993"
+var buildVersion = "2026121994"
 
 // ---------- state ----------
 
@@ -1928,8 +1928,11 @@ func loadState(sni string) (*state, error) {
 			rotateKnownGood(finalPath, sni)
 		}
 		if err := writeFileAtomic(finalPath, enc); err != nil {
-			logf("site: saved data write failed")
-			return nil, err
+			// 1994: identity is already in memory; a full
+			// or read-only disk must not brick startup.
+			// Run degraded, next start retries the write.
+			logf("site: saved data write failed, continuing in memory")
+			recordConsoleDiag("identity: state write failed, running degraded: " + err.Error())
 		}
 	}
 	// First envelope-era start (or a deleted backup): seed the
@@ -4698,10 +4701,28 @@ func (m *multiListener) Close() error {
 func (m *multiListener) Addr() net.Addr { return m.lns[0].Addr() }
 
 func (e *engine) startHTTP() error {
-	srv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", e.currentArgoPort()), Handler: e.originHandler(), ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
+	srv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", e.currentArgoPort()), Handler: e.originHandler(), ReadHeaderTimeout: readHeaderTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			// 1994: cap the loopback origin leg both ways
+			// on the survival tier. It was the one data
+			// leg with unbounded autotune queues (the
+			// front-door send cap exempts loopback); at
+			// RTT~0 a 256KiB window still allows GB/s.
+			if survivalTier(e.memLimit()) {
+				if sc, ok := c.(syscall.Conn); ok {
+					if raw, err := sc.SyscallConn(); err == nil {
+						_ = raw.Control(func(fd uintptr) {
+							_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 256<<10)
+							_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 256<<10)
+						})
+					}
+				}
+			}
+			return ctx
+		}}
 	ln, err := listenLoopback(e.currentArgoPort())
 	if err != nil {
-		logf("site: local port unavailable, retrying")
+		logf("site: local port unavailable")
 		return err
 	}
 	e.mu.Lock()
@@ -5011,10 +5032,11 @@ func (e *engine) acquireConnKey(key string) bool {
 		return true
 	}
 	limit := e.maxConn() // 0 = unlimited (1979 delimit)
-	// Per-source ceiling (perIPCeil), binding only under a
-	// total cap; MAX_CONN_PER_IP overrides and binds even
-	// when the total is unlimited (owner-set escape).
-	perCeil := perIPCeil(e.memLimit(), e.perfMode())
+	// Per-source cap is half the total (floor 16, ceiling
+	// 256 so an owner-raised total cannot unbound one
+	// source), binding only on the survival tier;
+	// MAX_CONN_PER_IP overrides and binds even when the
+	// total is unlimited (owner-set escape).
 	perOverride := envInt("MAX_CONN_PER_IP", 0)
 	// Registered before the lock so it runs after unlock:
 	// refusal logging must not happen under g.mu, and a
@@ -5045,8 +5067,8 @@ func (e *engine) acquireConnKey(key string) bool {
 		if perCap < 16 {
 			perCap = 16
 		}
-		if perCap > perCeil {
-			perCap = perCeil
+		if perCap > 256 {
+			perCap = 256
 		}
 	}
 	if perOverride > 0 {
@@ -7189,6 +7211,16 @@ func (e *engine) tunnelArgs(fixed bool, token, configPath string, jsonForm bool)
 		"--edge-ip-version", "auto",
 		"--no-autoupdate",
 		"--protocol", e.tunnelProtocolFor(fixed),
+	}
+	if survivalTier(e.memLimit()) {
+		// 1994: official QUIC flow-control flags (not a
+		// code change): upstream defaults queue up to
+		// 30MB per HA connection x4 on a fixed+quic
+		// tunnel; the survival tier caps the queue at
+		// 4MB/1MB. http2 runs ignore these flags.
+		args = append(args,
+			"--quic-connection-level-flow-control-limit", "4194304",
+			"--quic-stream-level-flow-control-limit", "1048576")
 	}
 	if configPath != "" {
 		args = append(args, "--config", configPath)

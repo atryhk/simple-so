@@ -359,7 +359,7 @@ func TestTunnelProtocolEscape(t *testing.T) {
 		t.Fatal("saved quic not honoured")
 	}
 	args := strings.Join(e.tunnelArgs(false, "", "", false), " ")
-	if !strings.Contains(args, "--protocol http2") || strings.Contains(args, "quic") {
+	if !strings.Contains(args, "--protocol http2") || strings.Contains(args, "--protocol quic") {
 		t.Fatalf("quick must force http2: %s", args)
 	}
 	args = strings.Join(e.tunnelArgs(true, "tok", "", false), " ")
@@ -1565,8 +1565,8 @@ func TestRefreshHTTPBudgetFollowsSettingsLive(t *testing.T) {
 		t.Fatal("initial permit not admitted")
 	}
 	inUse, oldLimit := e.httpSem.snapshot()
-	if inUse != 1 || oldLimit != 32 {
-		t.Fatalf("initial budget = %d/%d, want 1/32", inUse, oldLimit)
+	if inUse != 1 || oldLimit != 16 {
+		t.Fatalf("initial budget = %d/%d, want 1/16 (eco survival)", inUse, oldLimit)
 	}
 	// 1982: above 128MB the pool gate is deleted (0 =
 	// unlimited), in-flight count preserved across retune.

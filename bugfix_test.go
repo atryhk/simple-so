@@ -2893,11 +2893,11 @@ func TestMemBudgetTiers(t *testing.T) {
 		{64, 46, 50},
 		{96, 78, 50},
 		{127, 109, 50},
-		{128, 120, 100},
-		{129, 120, 100}, // 1993: survival band to 160
-		{140, 120, 100},
-		{150, 130, 100},
-		{160, 140, 100},
+		{128, 120, 50},
+		{129, 120, 50}, // 1993: survival band to 160
+		{140, 120, 50},
+		{150, 130, 50},
+		{160, 140, 50},
 		{161, 151, -1}, // above the gate: GC table deleted
 		{192, 180, -1},
 		{256, 240, -1},
@@ -2999,9 +2999,9 @@ func TestPerfModes(t *testing.T) {
 		soft, gc int
 	}{
 		{128, "eco", 96, 50},
-		{128, "balanced", 107, 75},
-		{128, "auto", 120, 100},
-		{128, "", 120, 100},
+		{128, "balanced", 120, 50}, // 1994: balanced maps to auto,
+		{128, "auto", 120, 50},
+		{128, "", 120, 50},
 		{128, "full", 122, 150},
 		{256, "eco", 240, -1},
 		{256, "balanced", 240, -1},
@@ -3032,7 +3032,7 @@ func TestPerfModes(t *testing.T) {
 	for in, want := range map[string]string{
 		"": "auto", "auto": "auto", "自动": "auto",
 		"eco": "eco", "省电": "eco", "省内存": "eco",
-		"balanced": "balanced", "均衡": "balanced",
+		"balanced": "auto", "均衡": "auto",
 		"FULL": "full", "全速": "full", "bogus": "",
 	} {
 		if got := normalizePerfMode(in); got != want {
@@ -3040,7 +3040,7 @@ func TestPerfModes(t *testing.T) {
 		}
 	}
 	// Connection budget by tier; explicit max_conn wins.
-	for mode, want := range map[string]int{"eco": 64, "balanced": 128, "": 128, "full": 256} {
+	for mode, want := range map[string]int{"eco": 32, "balanced": 64, "": 64, "full": 128} {
 		e := &engine{memLimitMB: 128, saved: settings{PerfMode: mode}}
 		if got := e.maxConn(); got != want {
 			t.Fatalf("maxConn 128MB mode %q = %d, want %d", mode, got, want)
@@ -3064,7 +3064,7 @@ func TestPerfModes(t *testing.T) {
 		mode  string
 		limit int
 		want  int
-	}{{"auto", 128, 64}, {"eco", 128, 32}, {"full", 128, 128}, {"auto", 140, 64}, {"auto", 161, 0}, {"auto", 256, 0}, {"eco", 4096, 0}, {"full", 2048, 0}} {
+	}{{"auto", 128, 32}, {"eco", 128, 16}, {"full", 128, 64}, {"auto", 140, 32}, {"auto", 161, 0}, {"auto", 256, 0}, {"eco", 4096, 0}, {"full", 2048, 0}} {
 		if got := httpSemForMode(tc.mode, tc.limit); got != tc.want {
 			t.Fatalf("httpSemForMode(%q,%d) = %d, want %d", tc.mode, tc.limit, got, tc.want)
 		}
@@ -3104,7 +3104,7 @@ func TestPerfModes(t *testing.T) {
 	}
 	// Console page carries the tier select with auto default.
 	page := te.consolePage()
-	for _, want := range []string{`id="perf_mode"`, "自动（按内存，默认）", "省电", "均衡", "全速"} {
+	for _, want := range []string{`id="perf_mode"`, "自动（按内存，默认）", "省电", "全速"} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("console page missing %q", want)
 		}
@@ -4575,8 +4575,8 @@ func TestAudit1975BigTierScaling(t *testing.T) {
 		t.Fatalf("3222 auto = %d/gc%d, want 3190/gc-1 (1979 delimit)", soft, gc)
 	}
 	// Small tiers unchanged (128MB survival form intact).
-	if soft, gc := memBudgetForMode(128, "auto"); soft != 120 || gc != 100 {
-		t.Fatalf("128 auto = %d/gc%d, want 120/gc100", soft, gc)
+	if soft, gc := memBudgetForMode(128, "auto"); soft != 120 || gc != 50 {
+		t.Fatalf("128 auto = %d/gc%d, want 120/gc50", soft, gc)
 	}
 	if soft, gc := memBudgetForMode(1024, "auto"); soft != 992 || gc != -1 {
 		t.Fatalf("1024 auto = %d/gc%d, want 992/gc-1 (1979 delimit)", soft, gc)
@@ -4780,7 +4780,7 @@ func TestAudit1976HY2StreamCapByTier(t *testing.T) {
 // queue/high RTT/low-rate boundaries unmeasured).
 func TestAudit1977Knobs(t *testing.T) {
 	for _, tc := range []struct{ limit, soft, gc int }{
-		{128, 120, 100}, {256, 240, -1}, {512, 480, -1},
+		{128, 120, 50}, {256, 240, -1}, {512, 480, -1},
 		{1024, 992, -1}, {2048, 2016, -1}, {3222, 3190, -1},
 		{4096, 4064, -1},
 	} {
@@ -5063,11 +5063,11 @@ func TestDelimit1982(t *testing.T) {
 	// Survival form: 128 unchanged, 129-160 band same caps.
 	for _, ml := range []int{129, 140, 150, 160} {
 		e := &engine{memLimitMB: ml}
-		if got := e.maxConn(); got != 128 {
-			t.Fatalf("maxConn(auto,%d) = %d, want 128", ml, got)
+		if got := e.maxConn(); got != 64 {
+			t.Fatalf("maxConn(auto,%d) = %d, want 64", ml, got)
 		}
-		if got := httpSemForMode("auto", ml); got != 64 {
-			t.Fatalf("httpSemForMode(auto,%d) = %d, want 64", ml, got)
+		if got := httpSemForMode("auto", ml); got != 32 {
+			t.Fatalf("httpSemForMode(auto,%d) = %d, want 32", ml, got)
 		}
 		if got := hy2StreamCap("auto", ml); got != 65 {
 			t.Fatalf("hy2StreamCap(auto,%d) = %d, want 65", ml, got)
@@ -5075,8 +5075,8 @@ func TestDelimit1982(t *testing.T) {
 		if s, c := hy2WindowMB(ml); s != 2 || c != 5 {
 			t.Fatalf("hy2WindowMB(%d) = %d/%d, want 2/5", ml, s, c)
 		}
-		if s, ps, sess := hy2AggCaps(ml); s != 96 || ps != 96 || sess != 128 {
-			t.Fatalf("hy2AggCaps(%d) = %d/%d/%d, want 96/96/128", ml, s, ps, sess)
+		if s, ps, sess := hy2AggCaps(ml); s != 48 || ps != 32 || sess != 64 {
+			t.Fatalf("hy2AggCaps(%d) = %d/%d/%d, want 48/32/64", ml, s, ps, sess)
 		}
 		if got := udpBufferCapBytes(ml); got != 4<<20 {
 			t.Fatalf("udpBufferCapBytes(%d) = %d, want 4MiB", ml, got)
@@ -5085,14 +5085,14 @@ func TestDelimit1982(t *testing.T) {
 			t.Fatalf("tcpBufferFloorBytes(%d) = %d, want 0", ml, got)
 		}
 	}
-	for mode, want := range map[string]int{"eco": 64, "balanced": 128, "auto": 128, "full": 256} {
+	for mode, want := range map[string]int{"eco": 32, "balanced": 64, "auto": 64, "full": 128} {
 		e := &engine{memLimitMB: 128, saved: settings{PerfMode: mode}}
 		if got := e.maxConn(); got != want {
 			t.Fatalf("maxConn(%q,128) = %d, want %d", mode, got, want)
 		}
 	}
-	if soft, gc := memBudgetForMode(128, "auto"); soft != 120 || gc != 100 {
-		t.Fatalf("128 auto = %d/%d, want 120/100", soft, gc)
+	if soft, gc := memBudgetForMode(128, "auto"); soft != 120 || gc != 50 {
+		t.Fatalf("128 auto = %d/%d, want 120/50", soft, gc)
 	}
 }
 
@@ -5147,7 +5147,7 @@ func TestMemBudgetMonotonicOrdering(t *testing.T) {
 func TestHY2AggCapsTiers(t *testing.T) {
 	t.Setenv("HY2_AGG_STREAMS", "")
 	for _, tc := range []struct{ limit, streams, perSource, sessions int }{
-		{96, 96, 96, 128}, {128, 96, 96, 128}, {129, 96, 96, 128}, {160, 96, 96, 128},
+		{96, 48, 32, 64}, {128, 48, 32, 64}, {129, 48, 32, 64}, {160, 48, 32, 64},
 		// 1979 delimit: aggregate cap deleted above the gate
 		// (0 = unlimited), not flattened to 8192.
 		{161, 0, 0, 0}, {256, 0, 0, 0}, {512, 0, 0, 0},
@@ -5180,7 +5180,7 @@ func TestHY2AggCapsTiers(t *testing.T) {
 		t.Fatalf("HY2_AGG_STREAMS=1000 big tier = %d/%d/%d, want 1000/1000/1000", s, p, sess)
 	}
 	t.Setenv("HY2_AGG_STREAMS", "junk")
-	if s, _, _ := hy2AggCaps(128); s != 96 {
+	if s, _, _ := hy2AggCaps(128); s != 48 {
 		t.Fatalf("junk env must fall back to tier value, got %d", s)
 	}
 	// Owner-set cap binds above the gate too, per-source
@@ -5441,16 +5441,16 @@ func TestDelimit1979ConnGovernor(t *testing.T) {
 		t.Fatal("other source must pass under per-IP override")
 	}
 	t.Setenv("MAX_CONN_PER_IP", "")
-	// Survival tier unchanged: total 128, per-source 64,
-	// HTTP sub-pool 96, loopback reserve 8.
+	// Survival tier (1994): total 64, per-source 32,
+	// HTTP sub-pool 48, loopback reserve 8.
 	e3 := &engine{memLimitMB: 128, connGov: newConnGovernor()}
-	for i := 0; i < 64; i++ {
+	for i := 0; i < 32; i++ {
 		if !e3.acquireConnKey("peer:203.0.113.1") {
 			t.Fatalf("survival per-source acquire %d must succeed", i)
 		}
 	}
 	if e3.acquireConnKey("peer:203.0.113.1") {
-		t.Fatal("survival per-source cap 64 must refuse")
+		t.Fatal("survival per-source cap 32 must refuse")
 	}
 	for i := 0; i < 8; i++ {
 		if !e3.acquireConnKey("loop") {

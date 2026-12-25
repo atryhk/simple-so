@@ -1543,7 +1543,10 @@ func (e *engine) fp() string {
 // normalizePerfMode is the one spelling rule for the
 // performance/memory tier: console select values, env
 // PERF_MODE and the Chinese labels all land on
-// auto/eco/balanced/full; anything else is invalid ("").
+// auto/eco/full (balanced/均衡 retired in 1994, mapped to
+// auto: its caps equalled auto and only soft/GC squeezed
+// the same direction, a form no measurement backed);
+// anything else is invalid ("").
 // Empty means auto -- the placeholder default.
 func normalizePerfMode(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
@@ -1552,7 +1555,7 @@ func normalizePerfMode(v string) string {
 	case "eco", "省电", "省内存":
 		return "eco"
 	case "balanced", "均衡":
-		return "balanced"
+		return "auto" // 1994: balanced retired, see above
 	case "full", "全速", "性能":
 		return "full"
 	}
@@ -1719,19 +1722,6 @@ const survivalMaxMB = 160
 
 func survivalTier(limitMB int) bool { return limitMB <= survivalMaxMB }
 
-// perIPCeil is the automatic per-source connection
-// ceiling on the survival tier (before the governor's
-// half-of-total cap). 1983: above the gate it no longer
-// binds at all -- an owner-set max_conn alone must not
-// surprise with a per-IP cap; MAX_CONN_PER_IP is the
-// explicit knob there. Survival full mode doubles it.
-func perIPCeil(limitMB int, mode string) int {
-	ceil := 256 // 1984: >=1024 branches dead (survival-only caller)
-	if survivalTier(limitMB) && normalizePerfMode(mode) == "full" {
-		ceil *= 2
-	}
-	return ceil
-}
 
 func (e *engine) memLimit() int {
 	e.memMu.RLock()
@@ -1752,12 +1742,15 @@ func (e *engine) memHighSnapshot() int {
 }
 
 // maxConn is the connection budget; 0 means unlimited.
-// An explicit max_conn always wins. 1982 delimit: above
-// 160MB there is no automatic cap in any mode (eco
-// included -- modes collapse to auto above the gate);
-// the survival form keeps 128 (eco 64, full 256) and the
-// unknown-cap pre-refresh engine keeps 256 (eco 128,
-// full 512).
+// An explicit max_conn always wins. Above 160MB there is
+// no automatic cap in any mode (eco included -- modes
+// collapse to auto above the gate); the survival form
+// keeps 64 (eco 32, full 128). 1994: halved from 128 --
+// at 128 sessions the heap+kernel-queue product alone
+// (modelled 64-100MB) exceeded the whole soft headroom
+// of a 128/140MB panel, and the HY2 aggregate budget is a
+// separate ledger on top. 64 sessions still covers a
+// 32-connection speed test plus normal use.
 func (e *engine) maxConn() int {
 	if n, err := strconv.Atoi(e.cfg("max_conn")); err == nil && n > 0 {
 		return n
@@ -1766,10 +1759,7 @@ func (e *engine) maxConn() int {
 	if ml > survivalMaxMB {
 		return 0
 	}
-	base := 128
-	if ml == 0 {
-		base = 256
-	}
+	base := 64
 	switch e.perfMode() {
 	case "eco":
 		return base / 2
@@ -1780,21 +1770,22 @@ func (e *engine) maxConn() int {
 }
 
 // httpSemForMode sizes the origin-HTTP concurrency pool;
-// 0 means unlimited. 1982 delimit: the pool gate is
-// deleted above 160MB (it refused the owner's own
-// console under flood while memory sat idle); the
-// survival form keeps 64 (eco 32, full 128).
+// 0 means unlimited. The pool gate is deleted above
+// 160MB (it refused the owner's own console under flood
+// while memory sat idle); on the survival form it is
+// half the connection budget (eco 16, auto 32, full 64),
+// derived so the two tables cannot drift apart.
 func httpSemForMode(mode string, limitMB int) int {
 	if limitMB > survivalMaxMB {
 		return 0
 	}
 	switch normalizePerfMode(mode) {
 	case "eco":
-		return 32
+		return 16
 	case "full":
-		return 128
+		return 64
 	}
-	return 64
+	return 32
 }
 
 // hy2StreamCap caps concurrent QUIC streams per HY2
@@ -1872,13 +1863,13 @@ func hy2WindowMB(limitMB int) (streamMB, connMB int) {
 // are refused the same way. Only authenticated peers can reach
 // the budget, so the masquerade face is untouched.
 //
-// Tier values: aggregate streams = 96 at <=160MB
-// (survival, with the per-source sub-cap at the same 96;
-// 1979 seat5/8 agg96: flood peak headroom under the 128MB
-// hard cap at soft120, mix throughput re-measured, soft120
-// itself unchanged; UDP sessions stay 128 on the survival
-// tier -- different cost shape, tightening unmeasured),
-// unlimited (0) above the survival gate. 1979 delimit
+// Tier values (1994): aggregate streams 48, per-source
+// 32, UDP sessions 64 at <=160MB, unlimited (0) above
+// the survival gate. Halved from 96/96/128: the old
+// per-source sub-cap equalled the total and could never
+// bind, and 96 active streams at the measured cost
+// ceiling (~340KB) pin ~33MB on top of the WS ledger.
+// 48 streams still covers a 32-stream speed test. 1979 delimit
 // chose deletion over a flat 8192 by the per-stream cost
 // data (hy2StreamCap: idle ~37KB, active ~73-340KB): 8192
 // streams pin ~300MB idle / ~600MB+ active heap, so on a
@@ -1896,10 +1887,10 @@ func hy2WindowMB(limitMB int) (streamMB, connMB int) {
 // at any tier (0 = unlimited, >0 = owner-set cap): the
 // escape hatch must move the survival per-source sub-cap
 // too, or env 0/1000 still leaves a single source (the
-// normal one-user shape) pinned at 96 (1979 R3).
+// normal one-user shape) pinned at 32.
 func hy2AggCaps(limitMB int) (streams, perSource, sessions int) {
 	if survivalTier(limitMB) {
-		streams, perSource, sessions = 96, 96, 128
+		streams, perSource, sessions = 48, 32, 64
 	}
 	if v := strings.TrimSpace(envGet("HY2_AGG_STREAMS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
@@ -2356,33 +2347,23 @@ func readCPUMax(path string) float64 {
 //	collapses to auto: GCPercent -1 paced by the soft
 //	limit alone, headroom cap/16 clamped [8,32]MB.
 //	On the survival tier (<=160MB) the modes keep their
-//	forms: auto soft per autoSoftMB/GC100 (GC50 below
-//	128MB), eco soft
-//	3/4 cap/GC50, balanced headroom cap/6 clamped
-//	[18,48]MB/GC75 clamped to auto, full soft cap-6/
-//	GC150.
+//	forms: auto soft per autoSoftMB/GC50, eco soft
+//	3/4 cap/GC50, full soft cap-6/GC150. (balanced
+//	retired 1994: caps equalled auto, soft/GC squeezed
+//	the same direction, no measured form behind it.)
 //
 // autoSoftMB is the auto-mode soft limit, monotonic in
 // the cap: below 128MB headroom cap/8 clamped [18,32]MB,
-// 128MB exactly 120MB, 129-160MB survival band
-// max(120, cap-20), above the gate headroom cap/16
-// clamped [8,32]MB floored at 122MB so a bigger panel
-// never gets a smaller limit.
+// survival band max(120, cap-20) (128MB lands on 120),
+// above the gate headroom cap/16 clamped [8,32]MB.
 func autoSoftMB(limitMB int) int {
 	switch {
 	case limitMB < 128:
 		return limitMB - min(max(limitMB/8, 18), 32)
-	case limitMB == 128:
-		return 120
 	case limitMB <= survivalMaxMB:
-		// 1993 survival band: 20MB headroom, floored at
-		// the 128MB soft so soft never dips across 128.
 		return max(120, limitMB-20)
 	default:
-		// Headroom cap/16 clamped [8,32]MB, floored at
-		// 122MB so soft stays monotonic across the gate
-		// (128 full-mode soft is 122, 129 must not dip).
-		return max(limitMB-min(max(limitMB/16, 8), 32), 122)
+		return limitMB - min(max(limitMB/16, 8), 32)
 	}
 }
 
@@ -2400,11 +2381,6 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 		if autoSoft := autoSoftMB(limitMB); softMB > autoSoft {
 			softMB = autoSoft // eco never exceeds auto (tiny caps)
 		}
-	case "balanced":
-		softMB, gcPercent = limitMB-min(max(limitMB/6, 18), 48), 75
-		if autoSoft := autoSoftMB(limitMB); softMB > autoSoft {
-			softMB = autoSoft
-		}
 	case "full":
 		softMB, gcPercent = limitMB-6, 150
 		if limitMB > 128 && softMB > 151 {
@@ -2415,11 +2391,12 @@ func memBudgetForMode(limitMB int, mode string) (softMB, gcPercent int) {
 		}
 	default: // auto
 		softMB = autoSoftMB(limitMB)
-		if limitMB < 128 {
-			gcPercent = 50
-		} else {
-			gcPercent = 100
-		}
+		// 1994: GC50 across the survival tier (was 100 at
+		// >=128MB). The soft limit stays 120 -- what bites
+		// under flood is the GC heap target (2x live at
+		// GC100), whose garbage headroom alone could add
+		// 15-25MB of peak. GC50 caps it at 1.5x live.
+		gcPercent = 50
 	}
 	if softMB < 16 {
 		softMB = 16
@@ -2495,6 +2472,11 @@ func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 	limit := cgroupLimitMB()
 	note := ""
 	source := "cgroup"
+	if manualMB > 0 && limit > 0 && manualMB > 2*limit {
+		note = "手填内存上限 " + strconv.Itoa(manualMB) +
+			" MB 是系统探测硬顶 " + strconv.Itoa(limit) +
+			" MB 的两倍以上：限流会按手填值放开，测速峰值可能顶穿真实规格被系统杀掉；填错了改回自动。"
+	}
 	if manualMB > 0 {
 		// Owner-set cap wins over every probe: it exists
 		// precisely for panels whose real allocation the
@@ -2536,8 +2518,20 @@ func applyMemoryBudget(mode string, manualMB int) (memBudgetInfo, string) {
 	highMB := cgroupHighMB()
 	note = memNoteWithHigh(note, limit, highMB)
 	softMB, gcPercent := memBudgetForMode(limit, mode)
-	debug.SetMemoryLimit(int64(softMB) << 20)
-	debug.SetGCPercent(gcPercent)
+	// Owner-set GOMEMLIMIT/GOGC in the environment are
+	// explicit: respect them instead of silently
+	// overwriting on every refresh (1994). The console
+	// note says which knob is in force.
+	if strings.TrimSpace(envGet("GOMEMLIMIT")) != "" {
+		note = note + " 环境变量 GOMEMLIMIT 已设置，软上限以它为准（控制台显示为预算值）。"
+	} else {
+		debug.SetMemoryLimit(int64(softMB) << 20)
+	}
+	if strings.TrimSpace(envGet("GOGC")) != "" {
+		note = note + " 环境变量 GOGC 已设置，GC 节奏以它为准。"
+	} else {
+		debug.SetGCPercent(gcPercent)
+	}
 	recordConsoleDiag(fmt.Sprintf(
 		"memory budget limit=%dMB soft=%dMB gc=%d high=%dMB mode=%s source=%s",
 		limit, softMB, gcPercent, highMB, mode, source))
@@ -8874,9 +8868,9 @@ func (e *engine) consolePage() string {
 <label>REALITY 借用域名 <code>SNI</code></label><input id="sni" placeholder="没填默认 www.iij.ad.jp">
 <label>客户端指纹 <code>fp</code></label><input id="fp" placeholder="没填默认 chrome">
 <label>DNS 服务器</label><input id="dns" placeholder="没填默认 1.1.1.1，填 system 用系统解析">
-<label>最大连接数 <small>直连（REALITY）与隧道长连接上限，保存后立即生效；没填不限（160MB 及以下生存档自动 128）；HY2 不计入此数（生存档聚合流 96 条，161MB 以上全不限）</small></label><input id="max_conn" inputmode="numeric" placeholder="没填不限">
-<div class="row" style="margin-top:10px"><span>性能/内存档位</span><select id="perf_mode"><option value="">自动（按内存，默认）</option><option value="eco">省电（省内存）</option><option value="balanced">均衡</option><option value="full">全速（吃满性能）</option></select></div>
-<div class="hint">保存立即生效。161MB 以上不设自动限制：连接、流数、缓冲全放开，性能档位（省电/均衡/全速）与自动等同，只留软上限防爆；160MB 及以下生存档保留限流（连接自动 128、省电 64、全速 256，128MB 软上限 120MB、129–160MB 软上限为规格减 20MB）。探测不对时在下面手填实际规格（如 4096）。</div>
+<label>最大连接数 <small>直连（REALITY）与隧道长连接上限，保存后立即生效；没填不限（160MB 及以下生存档自动 64）；HY2 不计入此数（生存档聚合流 48 条，161MB 以上全不限）</small></label><input id="max_conn" inputmode="numeric" placeholder="没填不限">
+<div class="row" style="margin-top:10px"><span>性能/内存档位</span><select id="perf_mode"><option value="">自动（按内存，默认）</option><option value="eco">省电（省内存）</option><option value="full">全速（吃满性能）</option></select></div>
+<div class="hint">保存立即生效。161MB 以上不设自动限制：连接、流数、缓冲全放开，性能档位（省电/全速）与自动等同，只留软上限防爆；160MB 及以下生存档保留限流（连接自动 64、省电 32、全速 128，128MB 软上限 120MB、129–160MB 软上限为规格减 20MB）。探测不对时在下面手填实际规格（如 4096）。</div>
 <label>内存上限 MB <small>手动峰值上限，保存后立即生效</small></label><input id="mem_limit_mb" inputmode="numeric" placeholder="没填自动探测">
 <div class="hint" id="memInfo">内存信息加载中…</div>
 <div class="hint">探测不到或探测不对时手填实际规格（如 256、1024、4096），软上限与连接数按档位比例自动算；清空保存恢复自动探测。无 cgroup 时按系统内存总量预算。</div>
@@ -9229,7 +9223,7 @@ func (e *engine) consoleState() map[string]any {
 		"mem_high_mb": e.memHighSnapshot(),
 		"mem_gc":      memGC, "mem_mode": memMode,
 		"mem_mode_label": map[string]string{"auto": "自动", "eco": "省电",
-			"balanced": "均衡", "full": "全速"}[memMode],
+			"full": "全速"}[memMode],
 		"mem_source": memSource,
 		"mem_source_label": map[string]string{"cgroup": "系统探测", "panel": "面板上报",
 			"meminfo": "系统总量", "manual": "手动设置", "fallback": "保守假设"}[memSource],
@@ -9358,7 +9352,7 @@ func validateSettings(s, old settings, e *engine) string {
 		return "隧道协议只能填 http2 或 quic"
 	}
 	if s.PerfMode != "" && s.PerfMode != old.PerfMode && normalizePerfMode(s.PerfMode) == "" {
-		return "性能档位只能选自动/省电/均衡/全速"
+		return "性能档位只能选自动/省电/全速"
 	}
 	if s.FP != "" && s.FP != old.FP && !validFP(s.FP) {
 		return "指纹 fp 不支持，填 chrome/firefox/safari 等"
@@ -9537,6 +9531,18 @@ func (e *engine) applySettings(old, next settings, seq int64) {
 		old.ArgoAuthCleared != next.ArgoAuthCleared ||
 		old.ArgoPort != next.ArgoPort || old.TunnelProtocol != next.TunnelProtocol
 	coreChanged := settingsCoreChanged(old, next)
+	if coreChanged && old.PerfMode != next.PerfMode &&
+		old.MemLimitMB == next.MemLimitMB &&
+		old.ArgoPort == next.ArgoPort && boolStr(old.EarlyData) == boolStr(next.EarlyData) &&
+		old.HY2Up == next.HY2Up && old.HY2Down == next.HY2Down &&
+		old.HY2Obfs == next.HY2Obfs && old.HY2ObfsCleared == next.HY2ObfsCleared &&
+		old.SNI == next.SNI && old.DNS == next.DNS &&
+		e.memLimit() > survivalMaxMB {
+		// 1994: above the gate every mode collapses to
+		// auto -- window/stream/BBR/soft are identical, so
+		// a perf-only save must not rebuild the core.
+		coreChanged = false
+	}
 	// Perf tier applies live: soft limit + GC retarget now
 	// (connection budget is live-read in maxConn), and the
 	// core rebuild below picks up the HY2 BBR profile.

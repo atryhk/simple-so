@@ -342,8 +342,12 @@ func TestSubTokenWeakEnvIgnored(t *testing.T) {
 func TestTunnelArgs(t *testing.T) {
 	e := testEngine() // vmessPort 18081
 	quick := strings.Join(e.tunnelArgs(false, "", "", false), " ")
+	// testEngine memLimitMB=0 counts as survival, so the
+	// QUIC flow-control caps ride along (1994).
 	wantQuick := "cloudflared tunnel --edge-ip-version auto --no-autoupdate " +
-		"--protocol http2 --loglevel info --url http://127.0.0.1:18081"
+		"--protocol http2 --quic-connection-level-flow-control-limit 4194304 " +
+		"--quic-stream-level-flow-control-limit 1048576 " +
+		"--loglevel info --url http://127.0.0.1:18081"
 	if quick != wantQuick {
 		t.Fatalf("quick args = %q, want %q", quick, wantQuick)
 	}
@@ -351,7 +355,8 @@ func TestTunnelArgs(t *testing.T) {
 	// dashboard's job (sbx-native template).
 	fixed := strings.Join(e.tunnelArgs(true, "tok123", "", false), " ")
 	wantFixed := "cloudflared tunnel --edge-ip-version auto --no-autoupdate " +
-		"--protocol http2 run --token tok123"
+		"--protocol http2 --quic-connection-level-flow-control-limit 4194304 " +
+		"--quic-stream-level-flow-control-limit 1048576 run --token tok123"
 	if fixed != wantFixed {
 		t.Fatalf("fixed args = %q, want %q", fixed, wantFixed)
 	}
